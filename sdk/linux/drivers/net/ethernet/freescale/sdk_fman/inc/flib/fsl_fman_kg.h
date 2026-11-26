@@ -404,7 +404,7 @@ void fman_kg_write_cpp(struct fman_kg_regs *regs, uint32_t cpp);
 void fman_kg_get_event(struct fman_kg_regs *regs,
 			uint32_t *event,
 			uint32_t *scheme_idx);
-void fman_kg_init(struct fman_kg_regs *regs,
+int fman_kg_init(struct fman_kg_regs *regs,
 			uint32_t exceptions,
 			uint32_t dflt_nia);
 void fman_kg_enable_scheme_interrupts(struct fman_kg_regs *regs);

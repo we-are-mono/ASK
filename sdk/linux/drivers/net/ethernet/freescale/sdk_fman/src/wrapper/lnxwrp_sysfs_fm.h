@@ -104,13 +104,15 @@ int fm_profile_dump_regs(void *h_pcd, int ppnum, char *buf, int nn);
 		n = m; \
 	} while (0)
 
-#define FM_DMP_MEM_32(buf, n, addr) \
+/* The _VAL forms print a register by its address with a value read before,
+ * for a dump that reads under a lock and formats after it. */
+#define FM_DMP_MEM_32_VAL(buf, n, addr, value) \
 	{ \
 		uint32_t val; \
 		phys_addr_t pa; \
 		int k, m = n; \
 		pa = virt_to_phys(addr); \
-		val = ioread32be((addr)); \
+		val = (value); \
 		do { \
 			m += k = snprintf(&buf[m], \
 				PAGE_SIZE - m, "0x%010llX: 0x%08x\n", \
@@ -121,16 +123,22 @@ int fm_profile_dump_regs(void *h_pcd, int ppnum, char *buf, int nn);
 		} while (0) ;\
 	}
 
-#define FM_DMP_V32(buf, n, st, phrase) \
+#define FM_DMP_MEM_32(buf, n, addr) \
+	FM_DMP_MEM_32_VAL(buf, n, addr, ioread32be((addr)))
+
+#define FM_DMP_V32_VAL(buf, n, st, phrase, value) \
 	do { \
 		int k, m = n; \
 		phys_addr_t pa = virt_to_phys(&((st)->phrase)); \
 		k = snprintf(&buf[m], PAGE_SIZE - m, \
 		"0x%010llX: 0x%08x%8s\t%s\n", (unsigned long long) pa, \
-		ioread32be((uint32_t *)&((st)->phrase)), "", #phrase); \
+		(uint32_t)(value), "", #phrase); \
 		if (k < 0 || m > PAGE_SIZE - 90) \
 			FM_DMP_PGSZ_ERR \
 		n += k; \
 	} while (0)
+
+#define FM_DMP_V32(buf, n, st, phrase) \
+	FM_DMP_V32_VAL(buf, n, st, phrase, ioread32be((uint32_t *)&((st)->phrase)))
 
 #endif /* LNXWRP_SYSFS_FM_H_ */

@@ -85,6 +85,8 @@ t_Error     FmHcPcdSync(t_Handle h_FmHc);
 
 t_Error     FmAllowHcUsage(t_Handle h_FmHc, bool allow);
 bool     	FmIsHcUsageAllowed(t_Handle h_FmHc);
+t_Error     FmHcDirectAccessLock(t_Handle h_FmHc, uint32_t *p_Flags);
+void        FmHcDirectAccessUnlock(t_Handle h_FmHc, uint32_t flags);
 
 
 

@@ -365,9 +365,10 @@ static ssize_t show_fm_port_qmi_regs(struct device *dev,
 	return n;
 }
 
-static DEVICE_ATTR(fm_port_regs, S_IRUGO | S_IRUSR, show_fm_port_regs, NULL);
-static DEVICE_ATTR(fm_port_qmi_regs, S_IRUGO | S_IRUSR, show_fm_port_qmi_regs, NULL);
-static DEVICE_ATTR(fm_port_bmi_regs, S_IRUGO | S_IRUSR, show_fm_port_bmi_regs, NULL);
+/* Register dumps are root's, as the FMan's own (lnxwrp_sysfs_fm.c). */
+static DEVICE_ATTR(fm_port_regs, 0400, show_fm_port_regs, NULL);
+static DEVICE_ATTR(fm_port_qmi_regs, 0400, show_fm_port_qmi_regs, NULL);
+static DEVICE_ATTR(fm_port_bmi_regs, 0400, show_fm_port_bmi_regs, NULL);
 static DEVICE_ATTR(fm_port_ipv4_opt, S_IRUGO | S_IRUSR, show_fm_port_ipv4_options, NULL);
 
 int fm_port_sysfs_create(struct device *dev)

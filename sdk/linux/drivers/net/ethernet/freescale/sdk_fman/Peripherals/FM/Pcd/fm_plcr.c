@@ -332,6 +332,9 @@ static void CalcRates(uint32_t                              bitFor1Micro,
     *fpp = CalcFPP(fppShift);
 }
 
+/* Unbounded, unlike KeyGen's fman_kg_write_ar_wait(), which init and the
+ * sysfs dumps share: only the direct path calls this, and no Linux PCD takes
+ * it -- each has an HC, whose use nothing disallows (FmIsHcUsageAllowed()). */
 static void WritePar(t_FmPcd *p_FmPcd, uint32_t par)
 {
     t_FmPcdPlcrRegs *p_FmPcdPlcrRegs    = p_FmPcd->p_FmPcdPlcr->p_FmPcdPlcrRegs;

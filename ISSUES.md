@@ -205,6 +205,9 @@ result independently of those temporary files.
 - [x] **A471 — a received frame was charged its length, not the 10.5 KiB buffer it pinned.** Incomplete fragments held
   10-14 times the reassembly limits; the buffer is charged, a frame up to 256 bytes copied (_:/^sdk_dpaa: charge a received frame/_).
 
+- [x] **A470 — the FMan's sysfs register dumps were anyone's, and raced host commands on their registers.** KeyGen and
+  policer dumps now run with no command in flight, root only, their waits bounded (_:/^sdk_fman: make the sysfs register dumps/_).
+
 - [x] **A469 — a route, policy, SA or device event walked every offloaded flow under ft_watch_lock, bottom halves off.**
   Device and SA records now link their flows; route and policy changes are noted and matched by the retire worker (_:/^cdx: reach the flows a dependency change_/).
 

@@ -98,10 +98,15 @@ static t_Error WriteKgarWait(t_FmPcd *p_FmPcd, uint32_t fmkg_ar)
 
     struct fman_kg_regs *regs = p_FmPcd->p_FmPcdKg->p_FmPcdKgRegs;
 
-    if (fman_kg_write_ar_wait(regs, fmkg_ar))
-        RETURN_ERROR(MINOR, E_INVALID_STATE, ("Keygen scheme access violation"));
-
-    return E_OK;
+    switch (fman_kg_write_ar_wait(regs, fmkg_ar))
+    {
+        case 0:
+            return E_OK;
+        case -ETIMEDOUT:
+            RETURN_ERROR(MAJOR, E_TIMEOUT, ("Keygen indirect access did not complete"));
+        default:
+            RETURN_ERROR(MINOR, E_INVALID_STATE, ("Keygen scheme access violation"));
+    }
 }
 
 static e_FmPcdKgExtractDfltSelect GetGenericSwDefault(t_FmPcdKgExtractDflt swDefaults[], uint8_t numOfSwDefaults, uint8_t code)
@@ -961,7 +966,8 @@ static t_Error KgInitMaster(t_FmPcd *p_FmPcd)
     if (p_FmPcd->exceptions & FM_EX_KG_DOUBLE_ECC)
         FmEnableRamsEcc(p_FmPcd->h_Fm);
 
-    fman_kg_init(p_Regs, p_FmPcd->exceptions, GET_NIA_BMI_AC_ENQ_FRAME(p_FmPcd));
+    if (fman_kg_init(p_Regs, p_FmPcd->exceptions, GET_NIA_BMI_AC_ENQ_FRAME(p_FmPcd)))
+        RETURN_ERROR(MAJOR, E_TIMEOUT, ("Keygen indirect access did not complete"));
 
     /* register even if no interrupts enabled, to allow future enablement */
     FmRegisterIntr(p_FmPcd->h_Fm,
@@ -2396,8 +2402,11 @@ t_Error KgInit(t_FmPcd *p_FmPcd)
 
     if (err != E_OK)
     {
+        /* The PCD stays published when its init fails: what reads the
+         * lock afterwards (the sysfs dumps, KgFree()) must find none. */
         if (p_FmPcd->p_FmPcdKg->h_HwSpinlock)
             XX_FreeSpinlock(p_FmPcd->p_FmPcdKg->h_HwSpinlock);
+        p_FmPcd->p_FmPcdKg->h_HwSpinlock = NULL;
     }
 
     return err;

@@ -33,6 +33,7 @@
 #define __ERR_MODULE__  MODULE_FM
 
 #include <linux/jiffies.h>
+#include <linux/lockdep.h>
 #include <linux/printk.h>
 
 #include "std_ext.h"
@@ -1364,4 +1365,38 @@ bool FmIsHcUsageAllowed(t_Handle h_FmHc)
 	allowed = p_FmHc->usageAllowed || HcUnanswered(p_FmHc);
 	HcUnlock(p_FmHc, flags);
 	return allowed;
+}
+
+/* For a CPU access to a register window commands drive too -- KeyGen's and
+ * the policer's indirect access registers, which the FMan controller selects
+ * entries through for a command as the CPU does for its own, nothing in the
+ * hardware keeping the two apart. E_OK: no command is inside the port, and
+ * none enters it until FmHcDirectAccessUnlock(), the HC lock being held with
+ * interrupts off; the access must be short and bounded. E_BUSY: a command
+ * is in flight, or one that timed out is not yet answered; nothing is held,
+ * and the caller may try again once it may have been answered. Taken under
+ * the window's own HW spinlock: every XX spinlock is one lockdep class, so
+ * this one nests. */
+t_Error FmHcDirectAccessLock(t_Handle h_FmHc, uint32_t *p_Flags)
+{
+    t_FmHc *p_FmHc = (t_FmHc *)h_FmHc;
+
+    *p_Flags = 0;
+    if (!p_FmHc)
+        return E_OK;
+    *p_Flags = XX_LockIntrSpinlockNested(p_FmHc->h_Spinlock, SINGLE_DEPTH_NESTING);
+    if (HcOutstanding(p_FmHc))
+    {
+        HcUnlock(p_FmHc, *p_Flags);
+        return ERROR_CODE(E_BUSY);
+    }
+    return E_OK;
+}
+
+void FmHcDirectAccessUnlock(t_Handle h_FmHc, uint32_t flags)
+{
+    t_FmHc *p_FmHc = (t_FmHc *)h_FmHc;
+
+    if (p_FmHc)
+        HcUnlock(p_FmHc, flags);
 }

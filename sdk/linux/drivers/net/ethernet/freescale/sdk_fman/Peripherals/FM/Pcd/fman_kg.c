@@ -35,9 +35,29 @@
 #include "error_ext.h"
 #include "fsl_fman_kg.h"
 
+/* How long an indirect access may keep the action register's GO set, polled
+ * each microsecond: ten times what NXP's policer dump allows its own. Most
+ * callers wait under the KeyGen HW spinlock, interrupts off, so a KeyGen that
+ * never completes one must not hold the CPU forever. */
+#define FM_KG_AR_WAIT_US	1000
+
 /****************************************/
 /*       static functions               */
 /****************************************/
+
+/* Whether GO cleared within FM_KG_AR_WAIT_US, the register's last value in
+ * *p_ar. */
+static int wait_ar_idle(struct fman_kg_regs *regs, uint32_t *p_ar)
+{
+	int wait = FM_KG_AR_WAIT_US;
+
+	while ((*p_ar = ioread32be(&regs->fmkg_ar)) & FM_KG_KGAR_GO) {
+		if (!wait--)
+			return -ETIMEDOUT;
+		udelay(1);
+	}
+	return 0;
+}
 
 
 static uint32_t build_ar_bind_scheme(uint8_t hwport_id, bool write)
@@ -53,14 +73,14 @@ static uint32_t build_ar_bind_scheme(uint8_t hwport_id, bool write)
 			FM_PCD_KG_KGAR_SEL_PORT_WSEL_SP);
 }
 
-static void clear_pe_all_scheme(struct fman_kg_regs *regs, uint8_t hwport_id)
+static int clear_pe_all_scheme(struct fman_kg_regs *regs, uint8_t hwport_id)
 {
 	uint32_t ar;
 
 	fman_kg_write_sp(regs, 0xffffffff, 0);
 
 	ar = build_ar_bind_scheme(hwport_id, TRUE);
-	fman_kg_write_ar_wait(regs, ar);
+	return fman_kg_write_ar_wait(regs, ar);
 }
 
 static uint32_t build_ar_bind_cls_plan(uint8_t hwport_id, bool write)
@@ -76,22 +96,31 @@ static uint32_t build_ar_bind_cls_plan(uint8_t hwport_id, bool write)
 			FM_PCD_KG_KGAR_SEL_PORT_WSEL_CPP);
 }
 
-static void clear_pe_all_cls_plan(struct fman_kg_regs *regs, uint8_t hwport_id)
+static int clear_pe_all_cls_plan(struct fman_kg_regs *regs, uint8_t hwport_id)
 {
 	uint32_t ar;
 
 	fman_kg_write_cpp(regs, 0);
 
 	ar = build_ar_bind_cls_plan(hwport_id, TRUE);
-	fman_kg_write_ar_wait(regs, ar);
+	return fman_kg_write_ar_wait(regs, ar);
 }
 
+/* -EINVAL: KeyGen refused the access (ERR). -ETIMEDOUT: an access, the one
+ * before or this one, did not complete in time; this one may not have been
+ * started. */
 int fman_kg_write_ar_wait(struct fman_kg_regs *regs, uint32_t fmkg_ar)
 {
+	uint32_t ar;
+
+	/* An access still running would take the new one mid-way. */
+	if (wait_ar_idle(regs, &ar))
+		return -ETIMEDOUT;
 	iowrite32be(fmkg_ar, &regs->fmkg_ar);
 	/* Wait for GO to be idle and read error */
-	while ((fmkg_ar = ioread32be(&regs->fmkg_ar)) & FM_KG_KGAR_GO) ;
-	if (fmkg_ar & FM_PCD_KG_KGAR_ERR)
+	if (wait_ar_idle(regs, &ar))
+		return -ETIMEDOUT;
+	if (ar & FM_PCD_KG_KGAR_ERR)
 		return -EINVAL;
 	return 0;
 }
@@ -146,7 +175,10 @@ void fman_kg_get_event(struct fman_kg_regs *regs,
 }
 
 
-void fman_kg_init(struct fman_kg_regs *regs,
+/* -ETIMEDOUT if clearing a port's bindings did not complete. A refused one
+ * (-EINVAL) is passed over, as it always was: every hardware port ID is
+ * cleared, whether the FMan has the port or not. */
+int fman_kg_init(struct fman_kg_regs *regs,
 			uint32_t exceptions,
 			uint32_t dflt_nia)
 {
@@ -172,9 +204,11 @@ void fman_kg_init(struct fman_kg_regs *regs,
 	/* Clear binding between ports to schemes and classification plans
 	 * so that all ports are not bound to any scheme/classification plan */
 	for (i = 0; i < FMAN_MAX_NUM_OF_HW_PORTS; i++) {
-		clear_pe_all_scheme(regs, (uint8_t)i);
-		clear_pe_all_cls_plan(regs, (uint8_t)i);
+		if (clear_pe_all_scheme(regs, (uint8_t)i) == -ETIMEDOUT ||
+		    clear_pe_all_cls_plan(regs, (uint8_t)i) == -ETIMEDOUT)
+			return -ETIMEDOUT;
 	}
+	return 0;
 }
 
 void fman_kg_enable_scheme_interrupts(struct fman_kg_regs *regs)

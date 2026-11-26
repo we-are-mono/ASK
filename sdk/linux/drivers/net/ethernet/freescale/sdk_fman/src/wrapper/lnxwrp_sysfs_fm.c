@@ -35,6 +35,7 @@
 #include "lnxwrp_fm.h"
 
 #include "../../sdk_fman/Peripherals/FM/inc/fm_common.h"
+#include "../../sdk_fman/Peripherals/FM/inc/fm_hc.h"
 #include "../../sdk_fman/Peripherals/FM/Pcd/fm_pcd.h"
 #include "../../sdk_fman/Peripherals/FM/Pcd/fm_kg.h"
 #include "../../sdk_fman/Peripherals/FM/Pcd/fm_plcr.h"
@@ -533,6 +534,28 @@ static ssize_t show_fm_tnum_dbg(struct device *dev,
 	return n;
 }
 
+/* How long a KeyGen or policer dump looks for a moment with no host command
+ * in flight (fm_window_lock()): 1000 tries 100-200 us apart, a tenth of a
+ * second at least, against commands answered in microseconds. One that timed
+ * out holds every dump off until it is answered. */
+#define FM_DUMP_HC_TRIES	1000
+#define FM_DUMP_HC_SLEEP_US	100
+
+static int fm_dump_between_hc(int (*dump)(void *h_pcd, int idx, char *buf, int nn),
+			      void *h_pcd, int idx, char *buf, int n)
+{
+	int tries = FM_DUMP_HC_TRIES, ret;
+
+	while ((ret = dump(h_pcd, idx, buf, n)) == -EBUSY && --tries)
+		usleep_range(FM_DUMP_HC_SLEEP_US, 2 * FM_DUMP_HC_SLEEP_US);
+	return ret;
+}
+
+static int fm_kg_pe_dump(void *h_pcd, int unused, char *buf, int nn)
+{
+	return fm_kg_pe_dump_regs(h_pcd, buf, nn);
+}
+
 static ssize_t show_fm_cls_plan(struct device *dev,
 				struct device_attribute *attr,
 				char *buf)
@@ -556,11 +579,12 @@ static ssize_t show_fm_cls_plan(struct device *dev,
 
 	n = snprintf(buf, PAGE_SIZE, "\n FM-KG classification plan dump.\n");
 
-	/* fm_dump_cls_plan() serialises the indirect KG access with the KG
-	 * HW spinlock internally; no outer IRQ guard is needed here. */
-	n = fm_dump_cls_plan(p_wrp_fm_dev->h_PcdDev, cpn, buf, n);
-
-	return n;
+	/* The KeyGen's indirect access registers, which host commands drive
+	 * too: the dump is kept apart from FMD's own accesses and from
+	 * commands in flight (fm_window_lock()), and waited for here, where
+	 * sleeping is allowed. */
+	return fm_dump_between_hc(fm_dump_cls_plan, p_wrp_fm_dev->h_PcdDev,
+				  cpn, buf, n);
 }
 
 static ssize_t show_fm_profiles(struct device *dev,
@@ -587,11 +611,10 @@ static ssize_t show_fm_profiles(struct device *dev,
 
 	n = snprintf(buf, PAGE_SIZE, "FM policer profile dump.\n");
 
-	/* fm_profile_dump_regs() serialises the indirect policer access with
-	 * the policer HW spinlock internally; no outer IRQ guard is needed. */
-	n = fm_profile_dump_regs(p_wrp_fm_dev->h_PcdDev, pn, buf, n);
-
-	return n;
+	/* The policer's indirect access registers, which host commands drive
+	 * too: as for the KeyGen dumps (show_fm_cls_plan()). */
+	return fm_dump_between_hc(fm_profile_dump_regs, p_wrp_fm_dev->h_PcdDev,
+				  pn, buf, n);
 }
 
 static ssize_t show_fm_schemes(struct device *dev,
@@ -618,17 +641,15 @@ static ssize_t show_fm_schemes(struct device *dev,
 
 	n = snprintf(buf, PAGE_SIZE, "FM-KG driver schemes dump.\n");
 
-	/* fm_dump_scheme() serialises the indirect KG access with the KG
-	 * HW spinlock internally; no outer IRQ guard is needed here. */
-	n = fm_dump_scheme(p_wrp_fm_dev->h_PcdDev, sn, buf, n);
-
-	return n;
+	/* As show_fm_cls_plan(). */
+	return fm_dump_between_hc(fm_dump_scheme, p_wrp_fm_dev->h_PcdDev,
+				  sn, buf, n);
 }
 
 /* FM */
 static DEVICE_ATTR(enq_total_frame, S_IRUGO, show_fm_stats, NULL);
 static DEVICE_ATTR(deq_total_frame, S_IRUGO, show_fm_stats, NULL);
-static DEVICE_ATTR(fm_risc_load_val, S_IRUGO, show_fm_risc_load, NULL);
+static DEVICE_ATTR(fm_risc_load_val, 0400, show_fm_risc_load, NULL);
 static DEVICE_ATTR(deq_0, S_IRUGO, show_fm_stats, NULL);
 static DEVICE_ATTR(deq_1, S_IRUGO, show_fm_stats, NULL);
 static DEVICE_ATTR(deq_2, S_IRUGO, show_fm_stats, NULL);
@@ -687,131 +708,131 @@ static DEVICE_ATTR(pcd_prs_muram_write_stall_cycles, S_IRUGO,
 static DEVICE_ATTR(pcd_prs_fpm_command_stall_cycles, S_IRUGO,
 		   show_fm_pcd_stats, NULL);
 
-static DEVICE_ATTR(tnum_dbg_0, S_IRUGO, show_fm_tnum_dbg, NULL);
-static DEVICE_ATTR(tnum_dbg_16, S_IRUGO, show_fm_tnum_dbg, NULL);
-static DEVICE_ATTR(tnum_dbg_32, S_IRUGO, show_fm_tnum_dbg, NULL);
-static DEVICE_ATTR(tnum_dbg_48, S_IRUGO, show_fm_tnum_dbg, NULL);
-static DEVICE_ATTR(tnum_dbg_64, S_IRUGO, show_fm_tnum_dbg, NULL);
-static DEVICE_ATTR(tnum_dbg_80, S_IRUGO, show_fm_tnum_dbg, NULL);
-static DEVICE_ATTR(tnum_dbg_96, S_IRUGO, show_fm_tnum_dbg, NULL);
-static DEVICE_ATTR(tnum_dbg_112, S_IRUGO, show_fm_tnum_dbg, NULL);
+static DEVICE_ATTR(tnum_dbg_0, 0400, show_fm_tnum_dbg, NULL);
+static DEVICE_ATTR(tnum_dbg_16, 0400, show_fm_tnum_dbg, NULL);
+static DEVICE_ATTR(tnum_dbg_32, 0400, show_fm_tnum_dbg, NULL);
+static DEVICE_ATTR(tnum_dbg_48, 0400, show_fm_tnum_dbg, NULL);
+static DEVICE_ATTR(tnum_dbg_64, 0400, show_fm_tnum_dbg, NULL);
+static DEVICE_ATTR(tnum_dbg_80, 0400, show_fm_tnum_dbg, NULL);
+static DEVICE_ATTR(tnum_dbg_96, 0400, show_fm_tnum_dbg, NULL);
+static DEVICE_ATTR(tnum_dbg_112, 0400, show_fm_tnum_dbg, NULL);
 
-static DEVICE_ATTR(cls_plan_0, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_1, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_2, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_3, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_4, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_5, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_6, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_7, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_8, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_9, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_10, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_11, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_12, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_13, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_14, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_15, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_16, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_17, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_18, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_19, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_20, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_21, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_22, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_23, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_24, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_25, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_26, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_27, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_28, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_29, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_30, S_IRUGO, show_fm_cls_plan, NULL);
-static DEVICE_ATTR(cls_plan_31, S_IRUGO, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_0, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_1, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_2, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_3, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_4, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_5, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_6, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_7, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_8, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_9, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_10, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_11, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_12, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_13, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_14, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_15, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_16, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_17, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_18, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_19, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_20, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_21, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_22, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_23, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_24, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_25, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_26, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_27, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_28, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_29, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_30, 0400, show_fm_cls_plan, NULL);
+static DEVICE_ATTR(cls_plan_31, 0400, show_fm_cls_plan, NULL);
 
-static DEVICE_ATTR(profile_0, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_1, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_2, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_3, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_4, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_5, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_6, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_7, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_8, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_9, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_10, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_11, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_12, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_13, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_14, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_15, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_16, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_17, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_18, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_19, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_20, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_21, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_22, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_23, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_24, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_25, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_26, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_27, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_28, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_29, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_30, S_IRUGO, show_fm_profiles, NULL);
-static DEVICE_ATTR(profile_31, S_IRUGO, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_0, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_1, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_2, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_3, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_4, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_5, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_6, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_7, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_8, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_9, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_10, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_11, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_12, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_13, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_14, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_15, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_16, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_17, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_18, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_19, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_20, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_21, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_22, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_23, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_24, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_25, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_26, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_27, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_28, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_29, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_30, 0400, show_fm_profiles, NULL);
+static DEVICE_ATTR(profile_31, 0400, show_fm_profiles, NULL);
 
-static DEVICE_ATTR(scheme_0, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_1, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_2, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_3, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_4, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_5, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_6, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_7, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_8, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_9, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_10, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_11, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_12, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_13, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_14, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_15, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_16, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_17, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_18, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_19, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_20, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_21, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_22, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_23, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_24, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_25, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_26, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_27, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_28, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_29, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_30, S_IRUGO, show_fm_schemes, NULL);
-static DEVICE_ATTR(scheme_31, S_IRUGO, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_0, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_1, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_2, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_3, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_4, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_5, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_6, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_7, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_8, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_9, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_10, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_11, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_12, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_13, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_14, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_15, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_16, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_17, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_18, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_19, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_20, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_21, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_22, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_23, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_24, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_25, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_26, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_27, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_28, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_29, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_30, 0400, show_fm_schemes, NULL);
+static DEVICE_ATTR(scheme_31, 0400, show_fm_schemes, NULL);
 
-static DEVICE_ATTR(fm_dma_cmdq_0, S_IRUGO, show_fm_dma_cmd_queue, NULL);
-static DEVICE_ATTR(fm_dma_cmdq_8, S_IRUGO, show_fm_dma_cmd_queue, NULL);
-static DEVICE_ATTR(fm_dma_cmdq_16, S_IRUGO, show_fm_dma_cmd_queue, NULL);
-static DEVICE_ATTR(fm_dma_cmdq_24, S_IRUGO, show_fm_dma_cmd_queue, NULL);
-static DEVICE_ATTR(fm_dma_cmdq_32, S_IRUGO, show_fm_dma_cmd_queue, NULL);
-static DEVICE_ATTR(fm_dma_cmdq_40, S_IRUGO, show_fm_dma_cmd_queue, NULL);
-static DEVICE_ATTR(fm_dma_cmdq_48, S_IRUGO, show_fm_dma_cmd_queue, NULL);
-static DEVICE_ATTR(fm_dma_cmdq_56, S_IRUGO, show_fm_dma_cmd_queue, NULL);
+static DEVICE_ATTR(fm_dma_cmdq_0, 0400, show_fm_dma_cmd_queue, NULL);
+static DEVICE_ATTR(fm_dma_cmdq_8, 0400, show_fm_dma_cmd_queue, NULL);
+static DEVICE_ATTR(fm_dma_cmdq_16, 0400, show_fm_dma_cmd_queue, NULL);
+static DEVICE_ATTR(fm_dma_cmdq_24, 0400, show_fm_dma_cmd_queue, NULL);
+static DEVICE_ATTR(fm_dma_cmdq_32, 0400, show_fm_dma_cmd_queue, NULL);
+static DEVICE_ATTR(fm_dma_cmdq_40, 0400, show_fm_dma_cmd_queue, NULL);
+static DEVICE_ATTR(fm_dma_cmdq_48, 0400, show_fm_dma_cmd_queue, NULL);
+static DEVICE_ATTR(fm_dma_cmdq_56, 0400, show_fm_dma_cmd_queue, NULL);
 
-static DEVICE_ATTR(fm_dma_camq_0, S_IRUGO, show_fm_dma_cam_queue, NULL);
-static DEVICE_ATTR(fm_dma_camq_8, S_IRUGO, show_fm_dma_cam_queue, NULL);
-static DEVICE_ATTR(fm_dma_camq_16, S_IRUGO, show_fm_dma_cam_queue, NULL);
-static DEVICE_ATTR(fm_dma_camq_24, S_IRUGO, show_fm_dma_cam_queue, NULL);
-static DEVICE_ATTR(fm_dma_camq_32, S_IRUGO, show_fm_dma_cam_queue, NULL);
-static DEVICE_ATTR(fm_dma_camq_40, S_IRUGO, show_fm_dma_cam_queue, NULL);
-static DEVICE_ATTR(fm_dma_camq_48, S_IRUGO, show_fm_dma_cam_queue, NULL);
-static DEVICE_ATTR(fm_dma_camq_56, S_IRUGO, show_fm_dma_cam_queue, NULL);
+static DEVICE_ATTR(fm_dma_camq_0, 0400, show_fm_dma_cam_queue, NULL);
+static DEVICE_ATTR(fm_dma_camq_8, 0400, show_fm_dma_cam_queue, NULL);
+static DEVICE_ATTR(fm_dma_camq_16, 0400, show_fm_dma_cam_queue, NULL);
+static DEVICE_ATTR(fm_dma_camq_24, 0400, show_fm_dma_cam_queue, NULL);
+static DEVICE_ATTR(fm_dma_camq_32, 0400, show_fm_dma_cam_queue, NULL);
+static DEVICE_ATTR(fm_dma_camq_40, 0400, show_fm_dma_cam_queue, NULL);
+static DEVICE_ATTR(fm_dma_camq_48, 0400, show_fm_dma_cam_queue, NULL);
+static DEVICE_ATTR(fm_dma_camq_56, 0400, show_fm_dma_cam_queue, NULL);
 
 static struct attribute *fm_dev_stats_attributes[] = {
 	&dev_attr_enq_total_frame.attr,
@@ -1197,11 +1218,9 @@ static ssize_t show_fm_kg_pe_regs(struct device *dev,
 	n = snprintf(buf, PAGE_SIZE,
 			"\n FM-KG Port Partition Config registers dump.\n");
 
-	/* fm_kg_pe_dump_regs() serialises the indirect KG access with the KG
-	 * HW spinlock internally; no outer IRQ guard is needed here. */
-	n = fm_kg_pe_dump_regs(p_wrp_fm_dev->h_PcdDev, buf, n);
-
-	return n;
+	/* As show_fm_cls_plan(). */
+	return fm_dump_between_hc(fm_kg_pe_dump, p_wrp_fm_dev->h_PcdDev,
+				  0, buf, n);
 }
 
 static ssize_t show_fm_kg_regs(struct device *dev,
@@ -1302,14 +1321,17 @@ static ssize_t show_plcr_regs(struct device *dev,
 	return n;
 }
 
-static DEVICE_ATTR(fm_regs, S_IRUGO, show_fm_regs, NULL);
-static DEVICE_ATTR(fm_fpm_regs, S_IRUGO, show_fm_fpm_regs, NULL);
-static DEVICE_ATTR(fm_kg_regs, S_IRUGO, show_fm_kg_regs, NULL);
-static DEVICE_ATTR(fm_kg_pe_regs, S_IRUGO, show_fm_kg_pe_regs, NULL);
-static DEVICE_ATTR(fm_plcr_regs, S_IRUGO, show_plcr_regs, NULL);
-static DEVICE_ATTR(fm_prs_regs, S_IRUGO, show_prs_regs, NULL);
+/* Every attribute that dumps registers, reads them through a selection it
+ * writes, or drives them (fm_risc_load_val) is root's alone; only counters
+ * are anyone's. */
+static DEVICE_ATTR(fm_regs, 0400, show_fm_regs, NULL);
+static DEVICE_ATTR(fm_fpm_regs, 0400, show_fm_fpm_regs, NULL);
+static DEVICE_ATTR(fm_kg_regs, 0400, show_fm_kg_regs, NULL);
+static DEVICE_ATTR(fm_kg_pe_regs, 0400, show_fm_kg_pe_regs, NULL);
+static DEVICE_ATTR(fm_plcr_regs, 0400, show_plcr_regs, NULL);
+static DEVICE_ATTR(fm_prs_regs, 0400, show_prs_regs, NULL);
 static DEVICE_ATTR(fm_muram_free_size, S_IRUGO, show_fm_muram_free_sz, NULL);
-static DEVICE_ATTR(fm_ctrl_code_ver, S_IRUGO, show_fm_ctrl_code_ver, NULL);
+static DEVICE_ATTR(fm_ctrl_code_ver, 0400, show_fm_ctrl_code_ver, NULL);
 
 int fm_sysfs_create(struct device *dev)
 {
@@ -1496,20 +1518,63 @@ int fm_dump_tnum_dbg(void *h_fm, int tn_s, int tn_e, char *buf, int nn)
 	return n;
 }
 
+/* KeyGen's and the policer's indirect access registers are driven by host
+ * commands too: the FMan controller selects an entry through the action
+ * register for a command as a dump does here, and nothing in the hardware
+ * keeps the two apart. So a dump runs under the window's HW spinlock, which
+ * keeps FMD's own direct accesses out, and only while no command is in
+ * flight (FmHcDirectAccessLock()); -EBUSY otherwise, nothing held. -ENODEV
+ * while the window has no lock: its init not run yet, or failed and the lock
+ * freed, the PCD published either way (InitFmPcdDev()). Under the locks a
+ * dump only reads (fm_window_read()); it formats once they are given back,
+ * so no other CPU's command waits on the text. */
+static int fm_window_lock(t_FmPcd *p_pcd, spinlock_t *p_lk,
+			  unsigned long *p_flg, uint32_t *p_hc_flg)
+{
+	if (!p_lk)
+		return -ENODEV;
+	spin_lock_irqsave(p_lk, *p_flg);
+	if (FmHcDirectAccessLock(p_pcd->h_Hc, p_hc_flg) != E_OK) {
+		spin_unlock_irqrestore(p_lk, *p_flg);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static void fm_window_unlock(t_FmPcd *p_pcd, spinlock_t *p_lk,
+			     unsigned long flg, uint32_t hc_flg)
+{
+	FmHcDirectAccessUnlock(p_pcd->h_Hc, hc_flg);
+	spin_unlock_irqrestore(p_lk, flg);
+}
+
+static void fm_window_read(uint32_t *p_val, const void __iomem *p_regs,
+			   unsigned int words)
+{
+	const uint32_t __iomem *p_reg = p_regs;
+	unsigned int i;
+
+	for (i = 0; i < words; i++)
+		p_val[i] = ioread32be(&p_reg[i]);
+}
+
 int fm_dump_cls_plan(void *h_fm_pcd, int cpn, char *buf, int nn)
 {
 	t_FmPcd				*p_pcd = (t_FmPcd *)h_fm_pcd;
 	int				i = 0;
-	uint32_t			tmp;
+	uint32_t			tmp, hc_flg;
+	uint32_t			cp[FM_KG_NUM_CLS_PLAN_ENTR];
 	unsigned long			i_flg;
-	int				n = nn;
+	int				n = nn, err;
 	u_FmPcdKgIndirectAccessRegs	*idac;
 	spinlock_t			*p_lk;
 
-	p_lk = (spinlock_t *)p_pcd->p_FmPcdKg->h_HwSpinlock;
+	p_lk = (spinlock_t *)READ_ONCE(p_pcd->p_FmPcdKg->h_HwSpinlock);
 	idac = p_pcd->p_FmPcdKg->p_IndirectAccessRegs;
 
-	spin_lock_irqsave(p_lk, i_flg);
+	err = fm_window_lock(p_pcd, p_lk, &i_flg, &hc_flg);
+	if (err)
+		return err;
 
 	/* Read ClsPlan Block Action Regs */
 	tmp =  (uint32_t)(FM_KG_KGAR_GO |
@@ -1519,20 +1584,37 @@ int fm_dump_cls_plan(void *h_fm_pcd, int cpn, char *buf, int nn)
 		((uint32_t)cpn << FM_PCD_KG_KGAR_NUM_SHIFT) |
 		FM_PCD_KG_KGAR_WSEL_MASK);
 
-	if (fman_kg_write_ar_wait(p_pcd->p_FmPcdKg->p_FmPcdKgRegs, tmp)) {
-		FM_DMP_LN(buf, nn, "Keygen scheme access violation");
-		spin_unlock_irqrestore(p_lk, i_flg);
+	err = fman_kg_write_ar_wait(p_pcd->p_FmPcdKg->p_FmPcdKgRegs, tmp);
+	if (!err)
+		fm_window_read(cp, &idac->clsPlanRegs, FM_KG_NUM_CLS_PLAN_ENTR);
+	fm_window_unlock(p_pcd, p_lk, i_flg, hc_flg);
+	if (err) {
+		FM_DMP_LN(buf, nn, "%s", err == -ETIMEDOUT ?
+			  "Keygen indirect access did not complete" :
+			  "Keygen scheme access violation");
 		return nn;
 	}
 	FM_DMP_TITLE(buf, n, &idac->clsPlanRegs,
 			"ClsPlan %d Indirect Access Regs", cpn);
 
-	for (i = 0; i < 8; i++)
-		FM_DMP_MEM_32(buf, n, &idac->clsPlanRegs.kgcpe[i]);
-
-	spin_unlock_irqrestore(p_lk, i_flg);
+	for (i = 0; i < FM_KG_NUM_CLS_PLAN_ENTR; i++)
+		FM_DMP_MEM_32_VAL(buf, n, &idac->clsPlanRegs.kgcpe[i], cp[i]);
 
 	return n;
+}
+
+/* Whether the policer's profile action register is idle, GO clear: polled
+ * ten times 10 us apart, as NXP's dump always waited, interrupts off. */
+static int fm_plcr_par_idle(t_FmPcdPlcrRegs __iomem *p_plcr_regs)
+{
+	int toc = 10;
+
+	while (ioread32be(&p_plcr_regs->fmpl_par) & FM_PCD_PLCR_PAR_GO) {
+		if (!--toc)
+			return -ETIMEDOUT;
+		udelay(10);
+	}
+	return 0;
 }
 
 int fm_profile_dump_regs(void *h_fm_pcd, int ppn, char *buf, int nn)
@@ -1541,17 +1623,22 @@ int fm_profile_dump_regs(void *h_fm_pcd, int ppn, char *buf, int nn)
 	t_FmPcdPlcrProfileRegs __iomem	*p_prof_regs;
 	t_FmPcdPlcrRegs __iomem		*p_plcr_regs;
 	t_FmPcdPlcr			*p_plcr;
-	uint32_t			tmp;
+	uint32_t			tmp, hc_flg;
 	unsigned long			i_flg;
-	int				n = nn;
-	int				toc = 10;
+	int				n = nn, err;
 	spinlock_t			*p_lk;
+	/* The profile's registers; the reserved words after them stay unread. */
+	union {
+		t_FmPcdPlcrProfileRegs	r;
+		uint32_t		w[sizeof(t_FmPcdPlcrProfileRegs) /
+					  sizeof(uint32_t)];
+	} pr;
 
 	p_plcr = p_pcd->p_FmPcdPlcr;
 	p_prof_regs = &p_pcd->p_FmPcdPlcr->p_FmPcdPlcrRegs->profileRegs;
 	p_plcr_regs = p_pcd->p_FmPcdPlcr->p_FmPcdPlcrRegs;
 
-	p_lk = (spinlock_t *)((t_FmPcdPlcr *)p_plcr)->h_HwSpinlock;
+	p_lk = (spinlock_t *)READ_ONCE(((t_FmPcdPlcr *)p_plcr)->h_HwSpinlock);
 
 	FM_DMP_SUBTITLE(buf, n, "\n");
 	FM_DMP_TITLE(buf, n, p_plcr_regs, "FM-PCD policer-profile regs");
@@ -1561,45 +1648,53 @@ int fm_profile_dump_regs(void *h_fm_pcd, int ppn, char *buf, int nn)
 			((uint32_t)ppn << FM_PCD_PLCR_PAR_PNUM_SHIFT) |
 			FM_PCD_PLCR_PAR_PWSEL_MASK);
 
-	spin_lock_irqsave(p_lk, i_flg);
+	err = fm_window_lock(p_pcd, p_lk, &i_flg, &hc_flg);
+	if (err)
+		return err;
+
+	/* An access still running would take the new selection mid-way. */
+	if (fm_plcr_par_idle(p_plcr_regs)) {
+		fm_window_unlock(p_pcd, p_lk, i_flg, hc_flg);
+		FM_DMP_LN(buf, n, "Profile regs not accessible -");
+		FM_DMP_LN(buf, n, " an earlier access did not complete\n");
+		return n;
+	}
 
 	iowrite32be(tmp, &p_plcr_regs->fmpl_par);
 
 	mb();
 
-	/* wait for the porfile regs to be present */
-	do {
-		--toc;
-		udelay(10);
-		if (!toc) {
-			/* looks like PLCR_PAR_GO refuses to clear */
-			spin_unlock_irqrestore(p_lk, i_flg);
-			FM_DMP_LN(buf, n, "Profile regs not accessible -");
-			FM_DMP_LN(buf, n, " check profile init process\n");
-			return n;
-		}
-	} while ((ioread32be(&p_plcr_regs->fmpl_par) & FM_PCD_PLCR_PAR_GO));
+	/* wait for the profile regs to be present */
+	if (fm_plcr_par_idle(p_plcr_regs)) {
+		/* looks like PLCR_PAR_GO refuses to clear */
+		fm_window_unlock(p_pcd, p_lk, i_flg, hc_flg);
+		FM_DMP_LN(buf, n, "Profile regs not accessible -");
+		FM_DMP_LN(buf, n, " check profile init process\n");
+		return n;
+	}
+
+	fm_window_read(pr.w, p_prof_regs,
+		       offsetof(t_FmPcdPlcrProfileRegs, fmpl_res1) / sizeof(uint32_t));
+	fm_window_unlock(p_pcd, p_lk, i_flg, hc_flg);
 
 	FM_DMP_TITLE(buf, n, p_prof_regs, "Profile %d regs", ppn);
 
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pemode);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pegnia);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_peynia);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pernia);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pecir);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pecbs);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pepepir_eir);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pepbs_ebs);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pelts);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pects);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pepts_ets);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_pegpc);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_peypc);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_perpc);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_perypc);
-	FM_DMP_V32(buf, n, p_prof_regs, fmpl_perrpc);
-
-	spin_unlock_irqrestore(p_lk, i_flg);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pemode, pr.r.fmpl_pemode);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pegnia, pr.r.fmpl_pegnia);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_peynia, pr.r.fmpl_peynia);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pernia, pr.r.fmpl_pernia);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pecir, pr.r.fmpl_pecir);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pecbs, pr.r.fmpl_pecbs);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pepepir_eir, pr.r.fmpl_pepepir_eir);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pepbs_ebs, pr.r.fmpl_pepbs_ebs);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pelts, pr.r.fmpl_pelts);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pects, pr.r.fmpl_pects);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pepts_ets, pr.r.fmpl_pepts_ets);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_pegpc, pr.r.fmpl_pegpc);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_peypc, pr.r.fmpl_peypc);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_perpc, pr.r.fmpl_perpc);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_perypc, pr.r.fmpl_perypc);
+	FM_DMP_V32_VAL(buf, n, p_prof_regs, fmpl_perrpc, pr.r.fmpl_perrpc);
 
 	return n;
 }
@@ -1607,51 +1702,58 @@ int fm_profile_dump_regs(void *h_fm_pcd, int ppn, char *buf, int nn)
 int fm_dump_scheme(void *h_fm_pcd, int scnum, char *buf, int nn)
 {
 	t_FmPcd				*p_pcd = (t_FmPcd *)h_fm_pcd;
-	uint32_t			tmp_ar;
+	uint32_t			tmp_ar, hc_flg;
 	unsigned long			i_flg;
-	int				i, n = nn;
+	int				i, n = nn, err;
 	spinlock_t			*p_lk;
 	u_FmPcdKgIndirectAccessRegs	*idac;
+	struct fman_kg_scheme_regs	sr;
 
 	idac = p_pcd->p_FmPcdKg->p_IndirectAccessRegs;
-	p_lk = (spinlock_t *)p_pcd->p_FmPcdKg->h_HwSpinlock;
+	p_lk = (spinlock_t *)READ_ONCE(p_pcd->p_FmPcdKg->h_HwSpinlock);
 
-	spin_lock_irqsave(p_lk, i_flg);
+	err = fm_window_lock(p_pcd, p_lk, &i_flg, &hc_flg);
+	if (err)
+		return err;
 
 	tmp_ar = FmPcdKgBuildReadSchemeActionReg((uint8_t)scnum);
-	if (fman_kg_write_ar_wait(p_pcd->p_FmPcdKg->p_FmPcdKgRegs, tmp_ar)) {
-		FM_DMP_LN(buf, nn,
-			"Keygen scheme access violation or no such scheme");
-		spin_unlock_irqrestore(p_lk, i_flg);
+	err = fman_kg_write_ar_wait(p_pcd->p_FmPcdKg->p_FmPcdKgRegs, tmp_ar);
+	if (!err)
+		fm_window_read((uint32_t *)&sr, &idac->schemeRegs,
+			       sizeof(sr) / sizeof(uint32_t));
+	fm_window_unlock(p_pcd, p_lk, i_flg, hc_flg);
+	if (err) {
+		FM_DMP_LN(buf, nn, "%s", err == -ETIMEDOUT ?
+			  "Keygen indirect access did not complete" :
+			  "Keygen scheme access violation or no such scheme");
 		return nn;
 	}
 
 	FM_DMP_TITLE(buf, n, &idac->schemeRegs,
 			"Scheme %d Indirect Access Regs", scnum);
 
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_mode);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_ekfc);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_ekdv);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_bmch);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_bmcl);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_fqb);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_hc);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_ppc);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_mode, sr.kgse_mode);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_ekfc, sr.kgse_ekfc);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_ekdv, sr.kgse_ekdv);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_bmch, sr.kgse_bmch);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_bmcl, sr.kgse_bmcl);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_fqb, sr.kgse_fqb);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_hc, sr.kgse_hc);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_ppc, sr.kgse_ppc);
 
 	FM_DMP_TITLE(buf, n, &idac->schemeRegs.kgse_gec, "kgse_gec");
 
 	for (i = 0; i < FM_KG_NUM_OF_GENERIC_REGS; i++)
-		FM_DMP_MEM_32(buf, n, &idac->schemeRegs.kgse_gec[i]);
+		FM_DMP_MEM_32_VAL(buf, n, &idac->schemeRegs.kgse_gec[i],
+				  sr.kgse_gec[i]);
 
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_spc);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_dv0);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_dv1);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_ccbs);
-	FM_DMP_V32(buf, n, &idac->schemeRegs, kgse_mv);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_spc, sr.kgse_spc);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_dv0, sr.kgse_dv0);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_dv1, sr.kgse_dv1);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_ccbs, sr.kgse_ccbs);
+	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_mv, sr.kgse_mv);
 
 	FM_DMP_SUBTITLE(buf, n, "\n");
-
-	spin_unlock_irqrestore(p_lk, i_flg);
 
 	return n;
 }
@@ -1661,39 +1763,51 @@ int fm_kg_pe_dump_regs(void *h_fm_pcd, char *buf, int nn)
 	t_FmPcd				*p_pcd = (t_FmPcd *)h_fm_pcd;
 	int				i = 0;
 	uint8_t				prt_id = 0;
-	uint32_t			tmp_ar;
+	uint32_t			tmp_ar, hc_flg;
 	unsigned long			i_flg;
-	int				n = nn;
+	int				n = nn, err = 0;
 	u_FmPcdKgIndirectAccessRegs	*idac;
 	t_FmPcdKg			*p_kg;
 	spinlock_t			*p_lk;
+	struct fman_kg_pe_regs		pe[FM_MAX_NUM_OF_PORTS];
 
 	p_kg = p_pcd->p_FmPcdKg;
 	idac = p_pcd->p_FmPcdKg->p_IndirectAccessRegs;
-	p_lk = (spinlock_t *)p_kg->h_HwSpinlock;
+	p_lk = (spinlock_t *)READ_ONCE(p_kg->h_HwSpinlock);
 
-	spin_lock_irqsave(p_lk, i_flg);
+	err = fm_window_lock(p_pcd, p_lk, &i_flg, &hc_flg);
+	if (err)
+		return err;
+
+	for (i = 0; i < FM_MAX_NUM_OF_PORTS && !err; i++) {
+		SW_PORT_INDX_TO_HW_PORT_ID(prt_id, i);
+
+		tmp_ar = FmPcdKgBuildReadPortSchemeBindActionReg(prt_id);
+
+		err = fman_kg_write_ar_wait(p_kg->p_FmPcdKgRegs, tmp_ar);
+		if (!err)
+			fm_window_read((uint32_t *)&pe[i], &idac->portRegs,
+				       sizeof(pe[i]) / sizeof(uint32_t));
+	}
+	fm_window_unlock(p_pcd, p_lk, i_flg, hc_flg);
+	if (err) {
+		FM_DMP_LN(buf, nn, "%s", err == -ETIMEDOUT ?
+			  "Keygen indirect access did not complete" :
+			  "Keygen scheme access violation");
+		return nn;
+	}
 
 	FM_DMP_SUBTITLE(buf, n, "\n");
 
 	for (i = 0; i < FM_MAX_NUM_OF_PORTS; i++) {
 		SW_PORT_INDX_TO_HW_PORT_ID(prt_id, i);
 
-		tmp_ar = FmPcdKgBuildReadPortSchemeBindActionReg(prt_id);
-
-		if (fman_kg_write_ar_wait(p_kg->p_FmPcdKgRegs, tmp_ar)) {
-			FM_DMP_LN(buf, nn, "Keygen scheme access violation");
-			spin_unlock_irqrestore(p_lk, i_flg);
-			return nn;
-		}
 		FM_DMP_TITLE(buf, n, &idac->portRegs, "Port %d regs", prt_id);
-		FM_DMP_V32(buf, n, &idac->portRegs, fmkg_pe_sp);
-		FM_DMP_V32(buf, n, &idac->portRegs, fmkg_pe_cpp);
+		FM_DMP_V32_VAL(buf, n, &idac->portRegs, fmkg_pe_sp, pe[i].fmkg_pe_sp);
+		FM_DMP_V32_VAL(buf, n, &idac->portRegs, fmkg_pe_cpp, pe[i].fmkg_pe_cpp);
 	}
 
 	FM_DMP_SUBTITLE(buf, n, "\n");
-
-	spin_unlock_irqrestore(p_lk, i_flg);
 
 	return n;
 }
