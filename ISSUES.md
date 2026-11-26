@@ -152,6 +152,9 @@ result independently of those temporary files.
 
 ## Open
 
+- [x] **A461 — a LAN host's chosen MACs made bridged FDB events walk up to 4096 pairs under the bridge's lock.** Now one
+  record per station takes the event, the worker marks pairs; hashes seeded; a port holds half (_:/^cdx: bound what a LAN/_).
+
 - [x] **A460 — a matchall police on a PPPoE WAN dropped every frame of the session.** Its L3 count had no IP header
   (the soft parser ends PPPoE there); the port's profile counts from Ethernet, flower stays L3 (_:/^cdx: count a port's police/_).
 

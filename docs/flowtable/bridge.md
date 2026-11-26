@@ -455,8 +455,15 @@ it confirms its pair all the same, as the forward rules never see it either.
 The learner publishes a pair where events can mark it before it asks the
 bridge the last time and builds the entry, so nothing the bridge does in
 between goes unseen. A pair retires when an FDB entry of either station
-moves, ages out or is deleted (matched through a per-station index, not a
-walk); when a port or the bridge changes state, VLAN membership, filtering,
+moves, ages out or is deleted. The bridge raises that event from its receive
+path with its FDB lock held, so the event only finds the station it names --
+one object per address and VLAN that pairs name, in an index keyed with the
+module's per-boot seed -- and records itself there; the worker then marks the
+station's pairs, sparing those an add restating their port names and those
+made after the event. No number of pairs toward one destination makes an
+event cost more, and no address chosen offline crowds a bucket: every hash of
+the learner's is keyed per boot, as the adapter's other tables are. A pair also
+retires when a port or the bridge changes state, VLAN membership, filtering,
 MTU, address or link, leaves the bridge or unregisters; when the port is
 unbound; on global invalidation; and after `l2_idle_ms` (30 s) with no frame.
 An egress change -- an HTB tree, a class, the DSCP map -- takes the port's
@@ -484,6 +491,15 @@ this one is asked again within ten seconds whatever. What raises no event -- a
 tc filter or netdev chain going, the bridge leaving promiscuous mode, the VLAN
 tunnel flag, room freed in a full hardware table -- waits out the hold.
 `l2_held` counts the observations a refusal kept from the worker.
+
+The learner holds 4096 pairs (`FT_L2_MAX`), and the pairs arriving by one
+physical port at most half of them (`FT_L2_PORT_MAX`): a host chooses the
+source addresses it sends from, so one port could otherwise take every slot
+and leave the rest of the bridge in software. The share bounds a port's
+arrivals, not a host: replies from a station on another port to a host's
+spoofed sources fill that port's half too. A pair past its port's share is
+refused like one past a full table, counted in `l2_port_full`, and asked again
+once one of the port's pairs retires.
 
 `/proc/ask_flowtable/l2` lists each pair as an `l2flow` row with its ports,
 addresses, VLAN, tag rewrite and counters, and `/proc/ask_flowtable/status`

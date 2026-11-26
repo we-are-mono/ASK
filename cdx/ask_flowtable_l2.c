@@ -21,8 +21,12 @@
  * - the worker, which asks the bridge itself -- under RTNL, taken without
  *   waiting -- where the pair goes, whether both ports forward and how each
  *   tags, installs, and retires what idles or what something invalidated;
- * - the events, which mark pairs dead from wherever they arrive (the FDB, a
- *   port's state, a device going away) and wake the worker to retire them.
+ * - the events, which mark pairs dead from wherever they arrive (a port's
+ *   state, a device going away) and wake the worker to retire them. An FDB
+ *   event, which the bridge raises from its receive path (a new learn with
+ *   its hash lock held), marks only the station it names, at a cost no
+ *   number of pairs naming the station changes, and the worker marks the
+ *   pairs.
  *
  * A bridge-family netfilter hook can drop, mark or translate a forwarded
  * frame, and an installed entry forwards where none of them runs. With none
@@ -62,6 +66,16 @@ MODULE_PARM_DESC(l2_idle_ms, "Milliseconds a bridged pair no frame hits stays in
 #define FT_L2_RECHECK	(5 * HZ)
 /* Pairs, bounded well below what the Ethernet tables of the ports hold. */
 #define FT_L2_MAX	4096
+/* The pairs arriving by one physical port, whose Ethernet table holds their
+ * entries: half the table. Whoever sits behind a port chooses the source
+ * addresses it sends from, so one host can offer a pair per address, and
+ * without a share one port could take every slot and leave every other
+ * port's stations to software. The share bounds one port's arrivals, not one
+ * host: a host whose spoofed sources a station on another port answers fills
+ * that port's half with the replies too. A port that really carries the most
+ * -- a switch with a crowd behind it -- still holds as many pairs as two ports
+ * splitting the table evenly would. */
+#define FT_L2_PORT_MAX	(FT_L2_MAX / 2)
 /* The most pairs one hold of the transaction visits. With FT_RETIRE_BATCH, the
  * most it unlinks before the barrier that settles them, a walk over thousands
  * of pairs goes in holds of milliseconds rather than one hold over all of
@@ -126,17 +140,69 @@ struct ft_l2_confirm {
 };
 #define FT_L2_TAGGED	BIT(15)
 
-/* A pair's place in the index FDB events are matched through, one per
- * station: an event names one address, and walking every pair for each one
- * would cost a full walk per learned address under a MAC flood. */
+/* The two ways a pair names a station. */
+enum ft_l2_role {
+	FT_L2_DST,
+	FT_L2_SRC,
+	FT_L2_ROLES,
+};
+
+/* A station -- an address in a VLAN -- that installed pairs name: what an FDB
+ * event is matched through. An event names one station and finds it in its
+ * bucket of the station index, at a cost no number of pairs naming it changes;
+ * it records itself here, and the worker applies it to the pairs
+ * (ft_l2_fdb_apply()). The bridge raises the event from its receive path, a
+ * new learn with its hash lock held, and a walk there of every pair toward
+ * one destination -- the whole table, if one station's sources fill it --
+ * would stall learning on every CPU. Matched by address and VLAN alone, as a routed
+ * flow's FDB watch is (ft_fdb_event()): an event of another bridge's costs a
+ * pair a retirement and a readmission at worst.
+ *
+ * What the pairs need of the events is how many there have been, and the
+ * last run of them that were adds naming one port: the event that began it,
+ * and the port -- NULL when the last event was anything else. No event older
+ * than a pair's naming the station (ft_l2_use.born) is the pair's; of the
+ * newer ones only an add naming the port the pair knows the station by spares
+ * it -- the bridge restating an entry rather than moving it -- so the pair
+ * stands while every newer event is in that run and the run names its port. */
 struct ft_l2_station {
 	struct hlist_node node;
+	/* On ft_l2_moved while it has events the worker has not applied. */
+	struct list_head moved;
+	/* The pairs naming it, by role: the transaction's, which is what the
+	 * worker walks them under. */
+	struct list_head pairs[FT_L2_ROLES];
+	u8 addr[ETH_ALEN];
+	u16 vid;
+	u64 events, run;
+	const struct net_device *port;
+};
+
+/* A pair's place among one of its stations' pairs, and how many events the
+ * station had had when the pair took it. */
+struct ft_l2_use {
+	struct list_head node;
+	struct ft_l2_station *station;
 	struct ft_l2_pair *pair;
+	u64 born;
+};
+
+/* A physical port pairs arrive by, and how many: what its share of the table
+ * (FT_L2_PORT_MAX) is counted against. Every pair counted holds the device,
+ * so the count goes with the last of them, before the device can. Under the
+ * transaction. */
+struct ft_l2_ingress {
+	struct list_head list;
+	const struct net_device *dev;
+	unsigned int pairs;
 };
 
 struct ft_l2_pair {
 	struct hlist_node node;
-	struct ft_l2_station dst_station, src_station;
+	/* Its destination and source, as FDB events find them, and the count
+	 * of its ingress port. */
+	struct ft_l2_use use[FT_L2_ROLES];
+	struct ft_l2_ingress *ingress;
 	struct list_head list;
 	struct ft_l2_seen key;
 	/* The bridge, its two ports -- what the FDB and the bridge's own
@@ -168,13 +234,21 @@ enum ft_l2_walk {
 };
 
 static DEFINE_HASHTABLE(ft_l2_pairs, 10);
-static DEFINE_HASHTABLE(ft_l2_stations, 10);
+/* Two stations a pair at most: a bucket for every four of them. */
+static DEFINE_HASHTABLE(ft_l2_stations, 11);
 static LIST_HEAD(ft_l2_list);
+/* The stations with events the worker has yet to apply. */
+static LIST_HEAD(ft_l2_moved);
+/* The ingress ports' counts, one per port pairs arrive by: under the
+ * transaction. */
+static LIST_HEAD(ft_l2_ingresses);
 static unsigned int ft_l2_count;
-/* The ring, each pair's dead mark, and the membership of the pair list and
- * the station index: events walk them from atomic context to mark pairs, so
- * they are added to and removed from under this lock as well as the backend
- * transaction, which is what everything else that walks them holds. */
+/* The ring, each pair's dead mark, the membership of the pair list, the
+ * station index and ft_l2_moved, and each station's events: FDB events find
+ * and mark a station from atomic context, and device events walk the pair
+ * list to mark pairs, neither under the backend transaction, so these are
+ * changed under this lock as well as the transaction, which is what
+ * everything else that walks them holds. */
 static DEFINE_SPINLOCK(ft_l2_lock);
 static struct ft_l2_seen ft_l2_ring[FT_L2_RING];
 static unsigned int ft_l2_head, ft_l2_tail;
@@ -220,6 +294,8 @@ static struct nf_hook_ops ft_l2_hook_ops[4];
 static u64 ft_l2_installs, ft_l2_refused, ft_l2_retired, ft_l2_dropped, ft_l2_deferred;
 /* Observations the refusal cache kept from the worker. */
 static u64 ft_l2_held;
+/* Observations refused because their ingress port held its share. */
+static u64 ft_l2_port_full;
 
 /* The pairs refused lately, one slot per hash, a later refusal taking the
  * slot of an earlier one it collides with; and a count of the events that
@@ -234,17 +310,22 @@ static unsigned int ft_l2_events;
  * skips the walk, which every FDB event pays for. */
 static unsigned int ft_l2_refusals_used;
 
+/* Every hash here is of addresses the stations choose, so each is keyed with
+ * the adapter's per-boot seed, as its other tables are (ft_fdb_key()):
+ * unkeyed, a station could compute offline which addresses share a bucket,
+ * and make every lookup there a walk of them. */
+
 /* By the stations and EtherType alone, so that one bucket holds the pair on
  * every port: two bridge ports that are VLAN devices of one physical port
  * share its hardware key. */
 static u32 ft_l2_hash(const struct ft_l2_seen *s)
 {
-	return jhash(s->dst, 2 * ETH_ALEN, s->ethertype);
+	return jhash(s->dst, 2 * ETH_ALEN, ft_hash_seed ^ s->ethertype);
 }
 
 static u32 ft_l2_station_hash(const u8 *addr, u16 vid)
 {
-	return jhash(addr, ETH_ALEN, vid);
+	return jhash(addr, ETH_ALEN, ft_hash_seed ^ vid);
 }
 
 /* Two observations share one hardware key when they arrive on one bridge
@@ -262,6 +343,135 @@ static bool ft_l2_same_key(const struct ft_l2_seen *a, const struct ft_l2_seen *
 static bool ft_l2_same(const struct ft_l2_seen *a, const struct ft_l2_seen *b)
 {
 	return ft_l2_same_key(a, b) && a->vid == b->vid && a->tagged == b->tagged;
+}
+
+/* ------------------------------------------------------------ stations */
+
+/* The station `addr` is in `vid`, if a pair names it. Under ft_l2_lock or
+ * the transaction: the index changes under both. */
+static struct ft_l2_station *ft_l2_station_find(const u8 *addr, u16 vid)
+{
+	struct ft_l2_station *station;
+
+	hash_for_each_possible(ft_l2_stations, station, node, ft_l2_station_hash(addr, vid))
+		if (station->vid == vid && ether_addr_equal(station->addr, addr))
+			return station;
+	return NULL;
+}
+
+/* The station a pair about to be published names, made when no pair names
+ * it yet: from then on its events are counted, and a pair is no concern of
+ * those before it takes the station. Under the transaction. */
+static struct ft_l2_station *ft_l2_station_get(const u8 *addr, u16 vid)
+{
+	struct ft_l2_station *station = ft_l2_station_find(addr, vid);
+	unsigned int role;
+
+	if (station)
+		return station;
+	station = kzalloc(sizeof(*station), GFP_KERNEL);
+	if (!station)
+		return NULL;
+	ether_addr_copy(station->addr, addr);
+	station->vid = vid;
+	INIT_LIST_HEAD(&station->moved);
+	for (role = 0; role < FT_L2_ROLES; role++)
+		INIT_LIST_HEAD(&station->pairs[role]);
+	spin_lock_bh(&ft_l2_lock);
+	hash_add(ft_l2_stations, &station->node, ft_l2_station_hash(addr, vid));
+	spin_unlock_bh(&ft_l2_lock);
+	return station;
+}
+
+/* A station no pair names any longer is freed: out of the index and off
+ * ft_l2_moved first, where an FDB event could still find it. Under the
+ * transaction. */
+static void ft_l2_station_put(struct ft_l2_station *station)
+{
+	unsigned int role;
+
+	if (!station)
+		return;
+	for (role = 0; role < FT_L2_ROLES; role++)
+		if (!list_empty(&station->pairs[role]))
+			return;
+	spin_lock_bh(&ft_l2_lock);
+	hash_del(&station->node);
+	list_del(&station->moved);
+	spin_unlock_bh(&ft_l2_lock);
+	kfree(station);
+}
+
+/* Under the transaction. */
+static struct ft_l2_ingress *ft_l2_ingress_find(const struct net_device *dev)
+{
+	struct ft_l2_ingress *ingress;
+
+	list_for_each_entry(ingress, &ft_l2_ingresses, list)
+		if (ingress->dev == dev)
+			return ingress;
+	return NULL;
+}
+
+static struct ft_l2_ingress *ft_l2_ingress_get(const struct net_device *dev)
+{
+	struct ft_l2_ingress *ingress = ft_l2_ingress_find(dev);
+
+	if (ingress)
+		return ingress;
+	ingress = kzalloc(sizeof(*ingress), GFP_KERNEL);
+	if (!ingress)
+		return NULL;
+	ingress->dev = dev;
+	list_add_tail(&ingress->list, &ft_l2_ingresses);
+	return ingress;
+}
+
+static void ft_l2_ingress_put(struct ft_l2_ingress *ingress)
+{
+	if (!ingress || ingress->pairs)
+		return;
+	list_del(&ingress->list);
+	kfree(ingress);
+}
+
+/* The bridge port a pair knows a station of its by: the one it leaves by for
+ * its destination, the one it arrives by for its source. */
+static const struct net_device *ft_l2_station_port(const struct ft_l2_pair *p,
+						   enum ft_l2_role role)
+{
+	return role == FT_L2_DST ? p->out : p->in;
+}
+
+/* Let go of what a pair was found and counted by, freeing what no pair uses
+ * now. Under the transaction, the pair on none of their lists. */
+static void ft_l2_unuse(struct ft_l2_pair *p)
+{
+	struct ft_l2_station *dst = p->use[FT_L2_DST].station;
+	struct ft_l2_station *src = p->use[FT_L2_SRC].station;
+
+	ft_l2_station_put(dst);
+	/* One station in both roles is no pair the bridge forwards
+	 * (ft_l2_resolve()), but it is freed once all the same. */
+	if (src != dst)
+		ft_l2_station_put(src);
+	ft_l2_ingress_put(p->ingress);
+}
+
+/* Take what a pair about to be published is found and counted by -- its two
+ * stations and its ingress port's count -- making those no pair has yet.
+ * False, with nothing taken, when one cannot be had. Under the transaction. */
+static bool ft_l2_take(struct ft_l2_pair *p, const struct ft_l2_seen *s)
+{
+	p->ingress = ft_l2_ingress_get(p->rule.in);
+	if (p->ingress)
+		p->use[FT_L2_DST].station = ft_l2_station_get(s->dst, s->vid);
+	if (p->use[FT_L2_DST].station)
+		p->use[FT_L2_SRC].station = ft_l2_station_get(s->src, s->vid);
+	if (p->use[FT_L2_SRC].station)
+		return true;
+	ft_l2_unuse(p);
+	return false;
 }
 
 /* ------------------------------------------------------------ refusals */
@@ -482,7 +692,7 @@ static u32 ft_l2_confirm_hash(int in_ifindex, const u8 *dst, const u8 *src, u16 
 
 	memcpy(key, dst, ETH_ALEN);
 	memcpy(key + ETH_ALEN, src, ETH_ALEN);
-	return jhash(key, sizeof(key), (u32)in_ifindex ^ ((u32)ethertype << 16));
+	return jhash(key, sizeof(key), ft_hash_seed ^ (u32)in_ifindex ^ ((u32)ethertype << 16));
 }
 
 static bool ft_l2_confirm_same(const struct ft_l2_confirm *a, const struct ft_l2_confirm *b)
@@ -1063,15 +1273,19 @@ static bool ft_l2_resolve(const struct ft_l2_seen *s, struct ft_l2_pair *p)
  * transaction. */
 static void ft_l2_release(struct ft_l2_pair *p)
 {
+	unsigned int role;
+
 	/* A bridged pair reports to no one: nothing reads it on the way out. */
 	if (cdx_ft_unlink(&p->hw, NULL))
 		ft_invalidate();
 	spin_lock_bh(&ft_l2_lock);
 	hash_del(&p->node);
-	hash_del(&p->dst_station.node);
-	hash_del(&p->src_station.node);
+	for (role = 0; role < FT_L2_ROLES; role++)
+		list_del(&p->use[role].node);
 	list_del(&p->list);
 	spin_unlock_bh(&ft_l2_lock);
+	p->ingress->pairs--;
+	ft_l2_unuse(p);
 	dev_put(p->bridge);
 	dev_put(p->in);
 	dev_put(p->out);
@@ -1084,15 +1298,15 @@ static void ft_l2_release(struct ft_l2_pair *p)
 static void ft_l2_unlink(struct ft_l2_pair *p)
 {
 	unsigned int slot = ft_l2_hash(&p->key) % FT_L2_REFUSALS;
-	bool full = ft_l2_count == FT_L2_MAX;
+	bool full = ft_l2_count == FT_L2_MAX || p->ingress->pairs == FT_L2_PORT_MAX;
 
 	ft_l2_release(p);
 	ft_l2_retired++;
 	/* A pair refused for colliding with this one -- the same stations
 	 * in another form, or through another VLAN device of the port --
-	 * shares its slot; one refused for want of room may go in now. No
-	 * event count: admission, the only other writer of a refusal, runs
-	 * under the same transaction. */
+	 * shares its slot; one refused for want of room, in the table or in
+	 * the port's share, may go in now. No event count: admission, the
+	 * only other writer of a refusal, runs under the same transaction. */
 	spin_lock_bh(&ft_l2_lock);
 	if (full) {
 		for (slot = 0; slot < FT_L2_REFUSALS; slot++)
@@ -1109,12 +1323,15 @@ static void ft_l2_unlink(struct ft_l2_pair *p)
  * before the bridge is asked the last time and before anything is built, so
  * that nothing the bridge does between the answer and the entry goes unseen:
  * a change before publication shows in the second answer, one after it marks
- * the pair, which the next pass retires. */
+ * the pair, which the next pass retires. An FDB event marks it through its
+ * station, which counts the event as the pair's only once the pair is
+ * published. */
 static int ft_l2_admit(const struct ft_l2_seen *s, unsigned int kinds)
 {
 	struct ft_l2_pair *p, *other;
+	struct ft_l2_ingress *ingress;
 	struct ft_l2_confirm conf;
-	unsigned int events;
+	unsigned int events, role;
 	s64 changes;
 	int rc;
 
@@ -1201,6 +1418,21 @@ static int ft_l2_admit(const struct ft_l2_seen *s, unsigned int kinds)
 			return 0;
 		}
 	}
+	/* The physical port's share taken: refused as a full table refuses,
+	 * until one of the port's pairs retires (ft_l2_unlink()). */
+	ingress = ft_l2_ingress_find(p->rule.in);
+	if (ingress && ingress->pairs >= FT_L2_PORT_MAX) {
+		kfree(p);
+		ft_l2_port_full++;
+		ft_l2_refusal(s, events);
+		return -ENOSPC;
+	}
+	/* Refused for want of its stations or its port's count as for want of
+	 * itself. */
+	if (!ft_l2_take(p, s)) {
+		kfree(p);
+		return -ENOMEM;
+	}
 	dev_hold(p->bridge);
 	dev_hold(p->in);
 	dev_hold(p->out);
@@ -1210,13 +1442,17 @@ static int ft_l2_admit(const struct ft_l2_seen *s, unsigned int kinds)
 	/* Fresh: no walk in progress needs to visit it. */
 	p->walked[FT_L2_SWEEP] = ft_l2_walk_gen[FT_L2_SWEEP];
 	p->walked[FT_L2_RECHECK_WALK] = ft_l2_walk_gen[FT_L2_RECHECK_WALK];
-	p->dst_station.pair = p->src_station.pair = p;
 	spin_lock_bh(&ft_l2_lock);
 	hash_add(ft_l2_pairs, &p->node, ft_l2_hash(s));
-	hash_add(ft_l2_stations, &p->dst_station.node, ft_l2_station_hash(s->dst, s->vid));
-	hash_add(ft_l2_stations, &p->src_station.node, ft_l2_station_hash(s->src, s->vid));
+	for (role = 0; role < FT_L2_ROLES; role++) {
+		p->use[role].pair = p;
+		/* The station's events from here on are the pair's. */
+		p->use[role].born = p->use[role].station->events;
+		list_add_tail(&p->use[role].node, &p->use[role].station->pairs[role]);
+	}
 	list_add_tail(&p->list, &ft_l2_list);
 	spin_unlock_bh(&ft_l2_lock);
+	p->ingress->pairs++;
 	ft_l2_count++;
 	if (br_fdb_forward_port(p->bridge, s->dst, s->vid) != p->out ||
 	    br_fdb_forward_port(p->bridge, s->src, s->vid) != p->in) {
@@ -1458,6 +1694,65 @@ static void ft_l2_recheck(void)
 	}
 }
 
+/* What a station's events were when the worker took it off ft_l2_moved. */
+struct ft_l2_moves {
+	u64 events, run;
+	const struct net_device *port;
+};
+
+/* Whether a pair stands by the events its station has had since it took the
+ * station: none, or only adds of the station's last run, naming the port
+ * the pair knows the station by. */
+static bool ft_l2_spared(const struct ft_l2_use *use, const struct ft_l2_moves *m,
+			 enum ft_l2_role role)
+{
+	return use->born >= m->events ||
+	       (m->port == ft_l2_station_port(use->pair, role) && use->born + 1 >= m->run);
+}
+
+/* The FDB events stations have had, applied to the pairs naming them: a pair
+ * the bridge now forwards elsewhere, or floods, is marked dead, as the event
+ * itself once marked it by walking the pairs. Each station is taken off the
+ * list with its events as they are then; one an event names again meanwhile
+ * goes back on for the next pass, which the event wakes. Under the
+ * transaction, which keeps every station's pairs as they are, and in one
+ * hold of it: at most every pair twice, marking each under the lock alone. */
+static void ft_l2_fdb_apply(void)
+{
+	struct ft_l2_station *station;
+	struct ft_l2_moves m = {};
+	struct ft_l2_use *use;
+	unsigned int role;
+	LIST_HEAD(todo);
+
+	cdx_ft_assert_held();
+	spin_lock_bh(&ft_l2_lock);
+	list_splice_init(&ft_l2_moved, &todo);
+	spin_unlock_bh(&ft_l2_lock);
+	for (;;) {
+		spin_lock_bh(&ft_l2_lock);
+		station = list_first_entry_or_null(&todo, struct ft_l2_station, moved);
+		if (station) {
+			list_del_init(&station->moved);
+			m.events = station->events;
+			m.run = station->run;
+			m.port = station->port;
+		}
+		spin_unlock_bh(&ft_l2_lock);
+		if (!station)
+			return;
+		for (role = 0; role < FT_L2_ROLES; role++) {
+			list_for_each_entry(use, &station->pairs[role], node) {
+				if (ft_l2_spared(use, &m, role))
+					continue;
+				spin_lock_bh(&ft_l2_lock);
+				use->pair->dead = true;
+				spin_unlock_bh(&ft_l2_lock);
+			}
+		}
+	}
+}
+
 static void ft_l2_workfn(struct work_struct *work)
 {
 	struct ft_l2_seen batch[32];
@@ -1472,6 +1767,8 @@ static void ft_l2_workfn(struct work_struct *work)
 
 	ft_l2_ruleset_sync();
 	cdx_ft_begin();
+	/* Before the sweep, which retires what the events marked. */
+	ft_l2_fdb_apply();
 	ft_l2_sweep();
 	live = ft_l2_live(ft_l2_hook_kinds_now());
 	/* A recheck cut short with nothing left to check, or nothing it may
@@ -1536,37 +1833,42 @@ static void ft_l2_mark(bool (*match)(const struct ft_l2_pair *p, const void *arg
 /* An FDB entry for either station of a pair moved, aged out or was deleted:
  * the bridge would now forward the pair elsewhere, or flood it. A refresh
  * raises no event, so the learner's own keep-alive costs nothing here. From
- * the switchdev chain, atomic. */
+ * the switchdev chain, atomic (a new learn's with the bridge's hash lock
+ * held): the event is
+ * recorded on its station alone, whatever number of pairs name it, and the
+ * worker marks them (ft_l2_fdb_apply()). */
 void ft_l2_fdb_event(unsigned long event, const u8 *addr, u16 vid,
 		     const struct net_device *port)
 {
+	const struct net_device *named;
 	struct ft_l2_station *station;
-	struct ft_l2_pair *p;
-	bool any = false, dst;
+	bool moved = false;
 
 	/* Nothing installed and nothing refused while the hook is off, but
 	 * for an unload's last moments, which retire everything anyway. */
 	if (!READ_ONCE(ft_l2_hooked))
 		return;
+	/* An add names the port the station is on; anything else, none. */
+	named = event == SWITCHDEV_FDB_ADD_TO_DEVICE ? port : NULL;
 	spin_lock_bh(&ft_l2_lock);
 	/* A station learned, moved or gone may be what a refusal rested on:
 	 * the destination not yet learned is the commonest. */
 	ft_l2_refusals_clear(addr, vid);
-	hash_for_each_possible(ft_l2_stations, station, node, ft_l2_station_hash(addr, vid)) {
-		p = station->pair;
-		dst = station == &p->dst_station;
-		if (p->dead || p->key.vid != vid ||
-		    !ether_addr_equal(dst ? p->key.dst : p->key.src, addr))
-			continue;
-		/* An add naming the port the pair already uses for the
-		 * station restates it rather than moving it. */
-		if (event == SWITCHDEV_FDB_ADD_TO_DEVICE && port == (dst ? p->out : p->in))
-			continue;
-		p->dead = true;
-		any = true;
+	station = ft_l2_station_find(addr, vid);
+	if (station) {
+		/* An add naming the port the run before it named restates the
+		 * entry, and the run goes on; anything else begins one. */
+		station->events++;
+		if (!named || named != station->port) {
+			station->run = station->events;
+			station->port = named;
+		}
+		if (list_empty(&station->moved))
+			list_add_tail(&station->moved, &ft_l2_moved);
+		moved = true;
 	}
 	spin_unlock_bh(&ft_l2_lock);
-	if (any && !READ_ONCE(ft_l2_stopping))
+	if (moved && !READ_ONCE(ft_l2_stopping))
 		mod_delayed_work(system_wq, &ft_l2_work, 0);
 }
 
@@ -1677,6 +1979,7 @@ void ft_l2_stats(struct seq_file *seq)
 {
 	ft_kv(seq, "l2_installs", READ_ONCE(ft_l2_installs));
 	ft_kv(seq, "l2_refused", READ_ONCE(ft_l2_refused));
+	ft_kv(seq, "l2_port_full", READ_ONCE(ft_l2_port_full));
 	ft_kv(seq, "l2_held", READ_ONCE(ft_l2_held));
 	ft_kv(seq, "l2_retired", READ_ONCE(ft_l2_retired));
 	ft_kv(seq, "l2_dropped", READ_ONCE(ft_l2_dropped));
