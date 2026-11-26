@@ -87,7 +87,7 @@ int ft_nft_delete(struct ft_ctx *ctx, int keepfd)
 	return 0;
 }
 
-static int runtime_dir(void)
+int ft_runtime_dir(void)
 {
 	struct stat st;
 	if (mkdir(FT_RUNTIME, 0700) && errno != EEXIST)
@@ -120,7 +120,7 @@ int ft_path_lock(struct ft_ctx *ctx, const char *path, int timeout_ms)
 	struct timespec ts;
 	long waited = 0;
 	int fd;
-	if (runtime_dir()) {
+	if (ft_runtime_dir()) {
 		snprintf(ctx->err, sizeof(ctx->err), "unsafe runtime directory: %s", strerror(errno));
 		return -1;
 	}

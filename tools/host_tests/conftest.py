@@ -1,6 +1,6 @@
 """Shared host fixtures."""
 
-from _host_flowtable_recovery import controller  # noqa: F401
+from _host_flowtable_recovery import controller, rtnl_stand_in  # noqa: F401
 
 
 

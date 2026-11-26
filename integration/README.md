@@ -18,10 +18,43 @@ enable automatic recovery because fault tests deliberately stop the datapath.
   exhausted or the watchdog unavailable, leave ASK disabled and Linux networking
   available; keep the OS watchdog running.
 
-`ask-flowtable health` returns 0 while networking is responsive and 1 on
-invalid diagnostics, RTNL not answering within five seconds, or CDX's
-transaction held by one holder for five seconds. It checks RTNL even when no
-flow exists. Its read of `/proc/ask_flowtable/status` waits for the transaction behind
+`ask-flowtable health` returns 0 while networking is responsive, 75 while RTNL
+is busy (below), and 1 on invalid diagnostics, an RTNL request unanswered for
+30 seconds, or CDX's transaction held by one holder for five seconds. A probe
+takes five seconds at most. It checks RTNL even when no flow exists. It runs as
+the service user (root) only: it keeps its RTNL record in the private
+`/run/ask-flowtable`, so anyone else's `ask-flowtable health` fails with
+"unsafe runtime directory".
+
+The kernel exports no RTNL holder or hold time, and a request it has queued
+cannot be withdrawn: `rtnl_lock()` sleeps uninterruptibly, so a requester
+killed at a deadline keeps its place. The probe therefore keeps one RTM_GETLINK
+outstanding at most, across probes and processes: a waiter process, holding
+`/run/ask-flowtable/health-rtnl.lock` until its answer is recorded in
+`/run/ask-flowtable/health-rtnl`, is never killed, and a probe that finds it
+waiting waits for its answer rather than asking again. Each probe takes the
+first answer it has not already been given: its own request's, the outstanding
+one's, or one that came after an earlier probe's five seconds were up. While
+the request outstanding has waited less than 30 seconds the probe exits 75: busy,
+no miss, the rest of the probe healthy. From 30 seconds on every probe fails at
+once, as it does once an answered request's lock has stayed held that long.
+The monitor gives up on a wedge within 55 seconds: a request made at most one
+probe period (10 s) after it began, the 30 s bound, up to 5 s until a probe
+sees it, and two more misses 5 s apart (A466).
+
+That raises the bar; it does not remove it. RTNL's waiters queue in order and a
+passed-over head waiter is handed the next release, so a request waits for the
+sum of the holds queued ahead of it when it was made, short ones included. The
+probe therefore fails on 30 seconds of RTNL latency anywhere on the board,
+which it cannot tell from a wedge, and an unprivileged user can still cause
+that from their own user and network namespaces: thousands of tasks queueing
+cheap link changes, or one long hold such as a dying namespace's devices
+unregistered under a single RTNL hold. Persisting, it costs a reset and a
+recovery attempt, as 5 seconds did before, each probe stacking behind the last.
+Where nothing needs them, consumers can disable unprivileged user namespaces
+(A496).
+
+Its read of `/proc/ask_flowtable/status` waits for the transaction behind
 every caller queued for it; still waiting at the deadline while the
 transaction changes hands (`/sys/module/cdx/parameters/flowtable_hold_ms`, how
 long the current holder has held it, below five seconds), the datapath is busy,
@@ -35,7 +68,8 @@ reader cannot prevent the command's parent from reporting.
 The monitor resets the platform after three consecutive failed probes; nothing
 resets it at once. A slow but live datapath (a probe over its deadline, a
 transient diagnostics error) therefore costs no reboot and no recovery attempt
-unless it persists for about half a minute. The monitor keeps feeding the
+unless it persists for about half a minute. A probe that exits 75 is no miss
+and ends a run of misses, as a pass does. The monitor keeps feeding the
 service watchdog meanwhile, since it is itself running; a hung monitor still
 lets the watchdog expire.
 
@@ -49,12 +83,13 @@ the previously stored “armed; detail unavailable” record. Read the reason
 before arming the next boot; arming also logs the previous record.
 
 The monitor calls `recovery-clear` after one continuous hour of successful
-probes. This is a consecutive-boot limit, independent of RTC time or persistent
+probes, on one that returned 0 rather than 75. This is a consecutive-boot limit, independent of RTC time or persistent
 root storage. An operator can also clear the budget after repair and restart the
 services.
 
 `recovery-clean` refunds the attempt a boot spent when the system shuts down
-in order and the datapath still passes `health` -- a reboot or poweroff, not a
+in order and the datapath still passes `health` (0; a 75 answered nothing, and
+refunds nothing) -- a reboot or poweroff, not a
 plain stop or restart of the service, which refunds and writes nothing. A hang
 or a watchdog reset never runs a shutdown, a teardown that wedged on the way
 down fails the health check, and a failure recorded after a refund takes the

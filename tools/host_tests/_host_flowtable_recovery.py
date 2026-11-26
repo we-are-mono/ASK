@@ -14,6 +14,9 @@ from ask_orch.process import run_process
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "flowtable/src"
+# What `ask-flowtable health` exits with while RTNL has yet to answer its
+# request, within the bound it may take: no miss, and no proof either.
+RTNL_WAITING = 75
 POLICY = "enabled yes\ndevices eth3 eth4\nscope any\n"
 AUTO = "enabled yes\ndevices auto\nscope any\n"
 
@@ -93,7 +96,7 @@ int ft_enumerate(struct ft_policy *p) {
         "-DFT_SUPERVISOR_MIN_MS=60", "-DFT_SUPERVISOR_MAX_MS=240",
         "-DFT_SUPERVISOR_STABLE_MS=600", "-DFT_SUPERVISOR_STOP_MS=100",
         "-DFT_SERVICE_WAIT_MS=1500", "-DFT_DRAIN_MS=1500",
-        "-DFT_HEALTH_TIMEOUT_MS=500",
+        "-DFT_HEALTH_TIMEOUT_MS=500", "-DFT_HEALTH_RTNL_MS=3000",
         *map(str, sorted(src.glob("*.c"))), "-o", str(binary),
     ], check=True)
     shutil.copyfile(Path(__file__).with_name("_flowtable_nft.py"), tmp_path / "nft")
@@ -109,6 +112,128 @@ int ft_enumerate(struct ft_policy *p) {
         (tmp_path / name).write_text("")
     os.mkfifo(tmp_path / "events")
     return Controller(tmp_path, binary)
+
+
+# RTNL as the health probe's RTM_GETLINK meets it, preloaded into the probe:
+# each request waits rtnl-delay-ms, and for as long as rtnl-wedged exists,
+# before it reaches the kernel, and every request and answer is logged with
+# its process and time. A request killed while it waits would still wait in
+# a real kernel -- rtnl_lock() sleeps uninterruptibly -- so one asked and
+# never answered is a place RTNL still holds for the probe.
+RTNL_STAND_IN = r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static const char *path(const char *name)
+{
+    static char buf[4096];
+    snprintf(buf, sizeof(buf), "%s/%s", getenv("FT_TEST_ROOT"), name);
+    return buf;
+}
+
+static void note(const char *what)
+{
+    struct timespec now;
+    char line[96];
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int n = snprintf(line, sizeof(line), "%s %ld %lld\n", what, (long)getpid(),
+                     (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+    int fd = open(path("rtnl-log"), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0 || write(fd, line, (size_t)n) != n) abort();
+    close(fd);
+}
+
+static long delay_ms(void)
+{
+    long ms = 0;
+    FILE *f = fopen(path("rtnl-delay-ms"), "r");
+    if (f) { if (fscanf(f, "%ld", &ms) != 1) ms = 0; fclose(f); }
+    return ms;
+}
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+               const struct sockaddr *to, socklen_t tolen)
+{
+    ssize_t (*real)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) =
+        (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))
+        dlsym(RTLD_NEXT, "sendto");
+    if (!to || to->sa_family != AF_NETLINK)
+        return real(fd, buf, len, flags, to, tolen);
+    note("asked");
+    struct timespec tick = {0, 10 * 1000000};
+    long waited = 0, delay = delay_ms();
+    while (waited < delay || !access(path("rtnl-wedged"), F_OK)) {
+        nanosleep(&tick, NULL);
+        waited += 10;
+    }
+    ssize_t n = real(fd, buf, len, flags, to, tolen);
+    note("answered");
+    return n;
+}
+'''
+
+
+@pytest.fixture
+def rtnl_stand_in(controller):
+    """The controller, its health probe's RTNL requests made through
+    RTNL_STAND_IN."""
+    c = controller
+    source = c.root / "rtnl_stand_in.c"
+    source.write_text(RTNL_STAND_IN)
+    library = c.root / "rtnl_stand_in.so"
+    run_process([os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra",
+                 "-Werror", "-shared", "-fPIC", str(source), "-o", str(library), "-ldl"], check=True)
+    # Preloaded ahead of the sanitizer runtime, which then must not insist on
+    # coming first.
+    c.env = {**c.env, "LD_PRELOAD": str(library),
+             "ASAN_OPTIONS": c.env["ASAN_OPTIONS"] + ":verify_asan_link_order=0"}
+    yield c
+    # Let a request still waiting go, so nothing of the test outlives it.
+    (c.root / "rtnl-wedged").unlink(missing_ok=True)
+    (c.root / "rtnl-delay-ms").unlink(missing_ok=True)
+    deadline = time.monotonic() + 5
+    for _, pid, _ in rtnl_log(c):
+        while alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+
+def alive(pid):
+    """Whether a process is still running: neither gone nor a zombie."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat[stat.rindex(")") + 2] != "Z"
+
+
+def rtnl_log(c):
+    """(what, pid, ms) for each request and answer the stand-in saw."""
+    path = c.root / "rtnl-log"
+    return [(what, int(pid), int(ms)) for what, pid, ms in
+            (line.split() for line in path.read_text().splitlines())] if path.exists() else []
+
+
+def rtnl_outstanding(c):
+    """The process whose request RTNL has not answered, None if none; fails
+    unless RTNL never held a place for two of the probe's requests at once:
+    each was asked after the last one was answered, by a process that waited
+    for its own answer."""
+    outstanding = None
+    log = rtnl_log(c)
+    for what, pid, _ in log:
+        if what == "asked":
+            assert outstanding is None, f"a second RTNL waiter queued behind {outstanding}: {log}"
+            outstanding = pid
+        else:
+            assert pid == outstanding, log
+            outstanding = None
+    return outstanding
 
 
 # The keys the controller reads from /proc/ask_flowtable/status and stats.

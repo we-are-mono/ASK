@@ -2,8 +2,10 @@
 
 from ask_orch.process import run_process
 
-from _host_flowtable_recovery import (AUTO, POLICY, QOS_ROWS, QOS_STATUS, STATS, STATUS, following,
-                                      relist, statements)
+from _host_flowtable_recovery import (AUTO, POLICY, QOS_ROWS, QOS_STATUS, RTNL_WAITING, STATS, STATUS,
+                                      following, relist, rtnl_log, rtnl_outstanding, statements)
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 import subprocess
@@ -216,6 +218,131 @@ def test_health_waits_behind_a_busy_transaction(controller):
     assert busy.returncode == 0 and not busy.stderr, busy
     assert time.monotonic() - started < 2
     hold.write_text("600\n")  # past the 500 ms deadline these tests build with
+    stuck = c.run("health", check=False)
+    assert stuck.returncode == 1 and "held for 600 ms" in stuck.stderr, stuck
+    hold.unlink()
+    unsaid = c.run("health", check=False)
+    assert unsaid.returncode == 1 and "deadline" in unsaid.stderr, unsaid
+
+
+def test_health_rides_out_a_busy_rtnl(rtnl_stand_in):
+    """RTNL that answers every request, each later than the probe's window --
+    7 s against 5 s, here 700 ms against 500 -- is busy, not dead: no probe at
+    the monitor's cadence is a miss, and the probes take the answers as they
+    come. A probe that asked again behind the request it killed failed every
+    time, and three such probes reset the board (A466)."""
+    c = rtnl_stand_in
+    (c.root / "rtnl-delay-ms").write_text("700\n")
+    results = []
+    for _ in range(8):
+        results.append(c.run("health", check=False))
+        time.sleep(0.5)  # the monitor's 5 s between probes
+    codes = [r.returncode for r in results]
+    assert set(codes) <= {0, RTNL_WAITING}, results
+    assert codes.count(0) >= 3, results
+    assert all("RTNL" in r.stderr for r in results if r.returncode == RTNL_WAITING), results
+    assert sum(what == "answered" for what, _, _ in rtnl_log(c)) >= 3, rtnl_log(c)
+    rtnl_outstanding(c)
+
+
+def test_health_keeps_one_rtnl_waiter(rtnl_stand_in):
+    """However many probes run, at once or in a row -- the monitor's, a
+    shutdown's refund gate -- RTNL holds a place for one of their requests at
+    most: a probe that finds one outstanding waits for its answer instead of
+    queueing another behind it, and nothing kills the one waiting, whose
+    place a real kernel keeps anyway (A466)."""
+    c = rtnl_stand_in
+    (c.root / "rtnl-delay-ms").write_text("700\n")
+    for _ in range(3):
+        with ThreadPoolExecutor(3) as pool:
+            results = list(pool.map(lambda _: c.run("health", check=False), range(3)))
+        rtnl_outstanding(c)
+        assert {r.returncode for r in results} <= {0, RTNL_WAITING}, results
+    c.wait(lambda: rtnl_outstanding(c) is None)
+
+
+def test_health_fails_a_wedged_rtnl_within_its_bound(rtnl_stand_in):
+    """A request RTNL never answers fails the probe once it has waited the
+    bound -- 30 s, here 3 s -- and every probe after it at once, none asking
+    again; until then each probe is still waiting, not a miss. Once RTNL
+    answers, the probe passes again in the same boot (A466)."""
+    c = rtnl_stand_in
+    (c.root / "rtnl-wedged").touch()
+    started = time.monotonic()
+    while True:
+        result = c.run("health", check=False)
+        if result.returncode != RTNL_WAITING:
+            break
+        assert time.monotonic() - started < 4, result
+        time.sleep(0.2)
+    failed = time.monotonic() - started
+    assert result.returncode == 1 and "RTNL has not answered" in result.stderr, result
+    assert 3.0 <= failed < 4, failed
+    began = time.monotonic()
+    again = c.run("health", check=False)
+    assert again.returncode == 1 and "RTNL has not answered" in again.stderr, again
+    assert time.monotonic() - began < 0.5  # no window waited out
+    assert [what for what, _, _ in rtnl_log(c)] == ["asked"], rtnl_log(c)
+    (c.root / "rtnl-wedged").unlink()
+    c.wait(lambda: rtnl_outstanding(c) is None)
+    healthy = c.run("health", check=False)
+    assert healthy.returncode == 0 and not healthy.stderr, healthy
+
+
+def test_health_fails_a_waiter_lock_kept_past_its_answer(rtnl_stand_in):
+    """The waiter's lock still held once its request is answered -- by a
+    waiter stopped before it exits, or a probe stopped before it closed the
+    lock it forked the waiter with -- is no request still waiting: it fails
+    the probe once the answer is as old as a request may wait, instead of
+    holding every probe at 75 for ever."""
+    c = rtnl_stand_in
+    answered = c.run("health", check=False)
+    assert answered.returncode == 0, answered
+    with open(c.root / "health-rtnl.lock", "r+") as keeper:
+        fcntl.flock(keeper, fcntl.LOCK_EX)
+        started = time.monotonic()
+        while True:
+            result = c.run("health", check=False)
+            if result.returncode != RTNL_WAITING:
+                break
+            assert time.monotonic() - started < 4, result
+            time.sleep(0.2)
+        assert result.returncode == 1 and "still held" in result.stderr, result
+        assert 2.5 <= time.monotonic() - started < 4
+    assert [what for what, _, _ in rtnl_log(c)] == ["asked", "answered"], rtnl_log(c)
+    healthy = c.run("health", check=False)
+    assert healthy.returncode == 0 and not healthy.stderr, healthy
+
+
+def test_health_fails_a_held_record_within_its_window(controller):
+    """The RTNL record's lock is held for a read or a write alone: one that
+    stays held fails the probe, inside the probe's own window."""
+    c = controller
+    c.run("health")
+    with open(c.root / "health-rtnl", "r+b") as keeper:
+        fcntl.flock(keeper, fcntl.LOCK_EX)
+        began = time.monotonic()
+        held = c.run("health", check=False)
+        assert held.returncode == 1 and "held past its bound" in held.stderr, held
+        assert time.monotonic() - began < 0.5, held
+    c.run("health")
+
+
+def test_health_reads_the_backend_while_rtnl_waits(rtnl_stand_in):
+    """RTNL still within its bound says nothing of the backend, which the
+    probe reads meanwhile under the same rule as ever (A411): behind a
+    transaction changing hands the probe is still only waiting on RTNL,
+    behind one held past the deadline it fails, and so it does where cdx
+    does not say."""
+    c = rtnl_stand_in
+    hold = c.root / "cdx/parameters/flowtable_hold_ms"
+    (c.root / "backend").unlink()
+    os.mkfifo(c.root / "backend")  # a read that never gets its turn
+    (c.root / "rtnl-wedged").touch()
+    hold.write_text("120\n")
+    busy = c.run("health", check=False)
+    assert busy.returncode == RTNL_WAITING and "RTNL" in busy.stderr, busy
+    hold.write_text("600\n")
     stuck = c.run("health", check=False)
     assert stuck.returncode == 1 and "held for 600 ms" in stuck.stderr, stuck
     hold.unlink()

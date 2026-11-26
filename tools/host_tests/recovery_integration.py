@@ -66,6 +66,13 @@ echo "${WDT_STATUS:-running}"
         result, other = monitor_run(platform, "0 2")
         assert result.returncode == 1 and other.count("ask health") == 4, other
         assert other.count("health check failed") == 2, other
+        # A probe still waiting on RTNL within its bound (75) is no miss: it
+        # forgives the misses before it as a success does, but proves too
+        # little to clear the budget on.
+        result, waiting = monitor_run(platform, "75 1 1 75 1 1 1")
+        assert result.returncode == 1 and waiting.count("ask health") == 7, waiting
+        assert waiting.count("health check failed") == 4, waiting
+        assert "ask recovery-clear" not in waiting, waiting
         # Misses that a successful probe interrupts are forgiven, and the
         # budget is cleared only on a successful probe.
         result, recovered = monitor_run(platform, "1 1 0 1 1 2")
@@ -124,9 +131,10 @@ service_started
     assert result.returncode != 0 and state.read_text().strip() == "unavailable", state.read_text()
 
     # Only a shutdown refunds, and only of a datapath that still passes its
-    # health check; a plain stop or restart writes nothing. A refund that
-    # fails is logged.
-    for action, health, refunded in [("shutdown", "0", True), ("shutdown", "1", False),
+    # health check -- not one whose RTNL has yet to answer (75), no miss but
+    # no proof; a plain stop or restart writes nothing. A refund that fails
+    # is logged.
+    for action, health, refunded in [("shutdown", "0", True), ("shutdown", "1", False), ("shutdown", "75", False),
                                      ("stop", "0", False), ("restart", "0", False)]:
         log.write_text("")
         state = tmp_path / "state"
@@ -181,7 +189,7 @@ def test_systemd_refund_gate(tmp_path):
         (tmp_path / name).write_text(body)
         (tmp_path / name).chmod(0o755)
     command = command.replace("/usr/sbin/ask-flowtable", str(tmp_path / "ask-flowtable"))
-    for state, health, refunded in [("stopping", "0", True), ("stopping", "1", False),
+    for state, health, refunded in [("stopping", "0", True), ("stopping", "1", False), ("stopping", "75", False),
                                     ("running", "0", False), ("degraded", "0", False)]:
         calls.write_text("")
         run_process(["sh", "-c", command],

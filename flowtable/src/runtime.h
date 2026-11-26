@@ -49,11 +49,19 @@ struct ft_backend {
 	uint32_t qos_mark_mask, route_mark_mask;
 };
 
-/* Read-only probe with a five-second deadline, including blocked kernel reads.
- * Returns 0, or -1 for a failed or late probe. CDX latches nothing a reboot
- * alone clears: a datapath restart, however long, forwards in software and is
+/* The platform watchdog's probe, five seconds at most, including blocked
+ * kernel reads; it changes nothing but its record of the RTNL request it
+ * leaves outstanding. Returns 0 when healthy, -1 for a failed or late probe
+ * (ctx->err), or FT_HEALTH_WAITING (ctx->err says how long) while RTNL has
+ * yet to answer a request that has not waited FT_HEALTH_RTNL_MS -- busy, not
+ * a miss, and with the rest healthy. CDX latches nothing a reboot alone
+ * clears: a datapath restart, however long, forwards in software and is
  * healthy. */
 int ft_health(struct ft_ctx *ctx);
+/* What ft_health() returns, and `ask-flowtable health` exits with
+ * (EX_TEMPFAIL), while RTNL is still within its bound: the monitor counts no
+ * miss on it, and a shutdown refunds nothing on it, since nothing answered. */
+#define FT_HEALTH_WAITING 75
 /* What a failed probe records for the platform: the failure, and what a
  * datapath restart waits for if one is under way. */
 void ft_failure_reason(char *reason, size_t n);
@@ -117,6 +125,9 @@ int ft_path_lock(struct ft_ctx *ctx, const char *path, int timeout_ms);
 /* Runtime state belongs to the service uid (root in production). Refuse
  * symlinks, shared files and special files before using any existing state. */
 int ft_runtime_open(const char *path, int flags);
+/* Create FT_RUNTIME if needed and refuse one the service uid does not own
+ * alone. 0, or -1 with errno. */
+int ft_runtime_dir(void);
 
 /* Foreground supervisor and serialized init-service lifecycle commands. */
 int ft_supervise(const char *conf, int readyfd);

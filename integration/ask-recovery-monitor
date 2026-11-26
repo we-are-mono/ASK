@@ -15,7 +15,10 @@ max_misses=3
 while :; do
 	status=0
 	ask-flowtable health || status=$?
-	if [ "$status" = 0 ]; then
+	# 75: RTNL has yet to answer the probe's request, which has not waited
+	# the bound the probe fails it at (30 s); the rest is healthy. Busy, not
+	# a miss -- but no proof to clear the budget on either.
+	if [ "$status" = 0 ] || [ "$status" = 75 ]; then
 		misses=0
 	else
 		misses=$((misses + 1))
@@ -31,7 +34,7 @@ while :; do
 		*) exit 2 ;;
 	esac
 	read -r uptime rest < /proc/uptime
-	if [ "$cleared" = 0 ] && [ "$misses" = 0 ] && [ "$((${uptime%%.*} - started))" -ge 3600 ]; then
+	if [ "$cleared" = 0 ] && [ "$status" = 0 ] && [ "$((${uptime%%.*} - started))" -ge 3600 ]; then
 		# One attempt to clear after an hour of successful probes. A write
 		# failure leaves the conservative boot budget in place for repair.
 		ask-flowtable recovery-clear || logger -t ask-recovery 'could not clear boot budget'

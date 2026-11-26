@@ -735,9 +735,10 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	if (!strcmp(cmd, "health")) {
-		if (!ft_health(&ctx)) return 0;
+		int rc = ft_health(&ctx);
+		if (!rc) return 0;
 		fprintf(stderr, "ask-flowtable: %s\n", ctx.err);
-		return 1;
+		return rc == FT_HEALTH_WAITING ? FT_HEALTH_WAITING : 1;
 	}
 	if (!strncmp(cmd, "recovery-", 9)) {
 		int rc = ft_recovery(&ctx, cmd + 9);

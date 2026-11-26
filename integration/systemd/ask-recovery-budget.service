@@ -10,7 +10,8 @@ ExecStart=/usr/sbin/ask-flowtable recovery-arm
 RemainAfterExit=yes
 # A system shutdown of a datapath that is still healthy refunds the attempt
 # this boot spent; a hang or a watchdog reset never stops this unit, a plain
-# stop or restart refunds nothing, and a wedged teardown fails the check.
+# stop or restart refunds nothing, and neither a wedged teardown nor one RTNL
+# has yet to answer (health exits 75) passes the check.
 ExecStop=-/bin/sh -c '[ "$$(systemctl is-system-running)" = stopping ] && /usr/sbin/ask-flowtable health && exec /usr/sbin/ask-flowtable recovery-clean'
 # Let fw_setenv complete its flash transaction.
 TimeoutStartSec=infinity

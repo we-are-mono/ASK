@@ -148,7 +148,10 @@ async def test_route_flap_keeps_the_probe_healthy(rig):
             # waits up to its own 5 s deadline while the transaction changes
             # hands, and the console's round trip comes on top, so under the
             # streams' load a run took 9.6 s and only 14 fitted where 15 were
-            # once required.
+            # once required. Strictly 0: a run still waiting on RTNL within
+            # its bound (75) is no miss for the platform, but here it would be
+            # an RTNL hold of 5 to 30 s during the flaps, which ASK's own route
+            # handling must not cause (A466).
             assert not isinstance(halted, BaseException), halted
             last = probes[-1]
             assert last["at"] + last["seconds"] + PROBE_INTERVAL + 0.5 >= flapped, (flapped, probes)

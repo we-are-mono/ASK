@@ -152,11 +152,52 @@ result independently of those temporary files.
 
 ## Open
 
+- [ ] **A497 — a runtime stop or restart of ask-recovery.service under systemd can reboot the board.**
+
+  **Where:** `integration/systemd/ask-recovery.service`: `TimeoutStopSec=1s` with
+  `OnFailure=ask-recovery-reboot.service`, whose `SuccessAction=`/`FailureAction=` is `reboot-immediate`.
+
+  **Why it matters:** `systemctl stop` or `restart` signals the unit's whole cgroup and SIGKILLs what is left a
+  second later. A child sleeping uninterruptibly outlives both: since A466 the RTNL waiter (never killed by design,
+  queued in `rtnl_lock()` for as long as RTNL is busy), before it the probe child the parent had already killed,
+  and a backend reader queued for cdx's transaction (`ft_status_show()`). The stop then times out at the final
+  SIGKILL, the unit is marked failed, OnFailure runs `recovery-failed` and reboots at once: an operator's restart
+  costs a reset and a recovery attempt. Pre-existing; A466's waiter makes it likelier. From the unit files, not run.
+
+  **Fix direction:** `KillMode=process` for the monitor (the probe bounds its own children, and the waiter has to
+  outlive the probe anyway), or reboot only on the monitor's own failure -- its exit status or a watchdog timeout
+  (`$SERVICE_RESULT` in an `ExecStopPost=`, or the monitor starting the reboot unit itself) -- not on any failed
+  stop. Keep a hung monitor rebooting. Then a host check: the unit stops cleanly with a D-state child.
+
+- [ ] **A496 — an unprivileged user can still hold RTNL 30 s and so cost a reset and a recovery attempt.**
+
+  **Where:** the health probe's RTNL check (`FT_HEALTH_RTNL_MS`, `flowtable/src/health.c`). Since A466 one request
+  stays outstanding and fails the probe once it has waited 30 s; it waits for the sum of the RTNL holds queued
+  ahead of it, short ones included.
+
+  **Why it matters:** with `CONFIG_USER_NS=y` (meta-ask, OpenWrt) any local user can make a user and network
+  namespace and keep RTNL 30 s behind: ~10k tasks (systemd's default user `TasksMax`) each looping cheap
+  `RTM_NEWLINK`/`RTM_DELLINK` at ~3 ms a hold, or one long hold -- `cleanup_net()`'s `default_device_exit_batch()`
+  unregisters every device of a dying namespace under a single RTNL hold, each through ASK's netdev notifiers.
+  Three such misses reset the board and spend one of three recovery attempts; once spent, offload stays off until
+  the day-up retry. A466 raised the bar from 5 s (each probe stacking behind the last) to 30 s of board-wide RTNL
+  latency; it did not remove it. From the code, not measured.
+
+  **Fix direction:** a kernel patch (both lines' series) exporting how long RTNL's current holder has held it, as
+  cdx's `flowtable_hold_ms` does for the transaction, so the A411 one-holder rule applies to RTNL too and a queue
+  of short holds reads as progress. That covers only the queue: a single long hold (`default_device_exit_batch()`)
+  still fails at whatever bound one holder gets, which stays a policy choice. Consumer mitigation meanwhile: disable unprivileged user namespaces on Armbian
+  and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
+  without `CONFIG_USER_NS`).
+
 - [x] **A477 — an nft `flags offload` netdev chain bound cdx's police block callback.** A later tc clsact on the
   port then failed busy; only binds naming a qdisc (tc's) are taken now (_:/^cdx: bind filter callbacks for tc/_).
 
 - [x] **A310 — cdx's clsact police/DSCP block callbacks could outlive the module, on a failed init or an unload.** tc
   is served only once init can no longer fail, and each bound callback pins the module (_:/^cdx: let no tc filter/_).
+
+- [x] **A466 — the health probe failed a busy RTNL as it would a dead one.** A late probe asked again behind the
+  request it killed; one now stays outstanding, failing at 30 s unanswered: a higher bar, not a cure (A496) (_:/^flowtable: fail the health probe on an RTNL/_).
 
 - [x] **A465 — a matchall police and the IPsec local-address check found a port by its boot-time name.** After a
   rename they reached another port's limiter or addresses; both now resolve the port by device (_:/^cdx: find a port by/_).

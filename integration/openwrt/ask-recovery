@@ -47,7 +47,8 @@ start_service() {
 # A system shutdown of a datapath that is still healthy refunds the attempt
 # this boot spent (recovery-clean): a hang or a watchdog reset never runs it,
 # and a teardown that wedged on the way down fails the health check and keeps
-# its attempt. A plain stop or restart refunds nothing and writes nothing.
+# its attempt -- as does one RTNL has yet to answer (75), which proves nothing.
+# A plain stop or restart refunds nothing and writes nothing.
 stop_service() {
 	echo stopped > "$STATE"
 	[ "${action:-}" = shutdown ] || return 0
