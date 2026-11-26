@@ -34,6 +34,8 @@ typedef int64_t s64;
 
 #define BIT(n)			(1U << (n))
 #define U32_MAX			((u32)~0U)
+/* linux/overflow.h's, which is the compiler's own. */
+#define check_mul_overflow(a, b, d)	__builtin_mul_overflow(a, b, d)
 #define ARRAY_SIZE(a)		(sizeof(a) / sizeof((a)[0]))
 #define hweight16(w)		__builtin_popcount((u16)(w))
 #define hweight32(w)		__builtin_popcount((u32)(w))
@@ -1674,6 +1676,17 @@ static void test_tree(void)
 	 * a leaf's modify moves it among its siblings instead. */
 	assert(!modify(dev, 1, 0, 0, 12500000, 125000000));
 	assert(chan_cir[0] == 12500000ULL * 8);
+	/* tc's rates are 64-bit bytes a second: one whose bits do not fit 64
+	 * is refused, never programmed as what the multiplication left --
+	 * 2^61 + 1 bytes a second came out as 8 bit/s. A ceil past it the
+	 * same, whatever the rate. The channel keeps the rates it had. */
+	last_extack = NULL;
+	assert(modify(dev, 1, 0, 0, ((u64)1 << 61) + 1, ((u64)1 << 61) + 1) == -EINVAL);
+	assert(last_extack);
+	assert(modify(dev, 1, 0, 0, 12500000, ~(u64)0) == -EINVAL);
+	assert(chan_cir[0] == 12500000ULL * 8);
+	assert(chan_eir[0] == (125000000ULL - 12500000ULL) * 8);
+	assert(port->rate[0] == 12500000);
 	assert(!modify(dev, 11, 3, 0, 0, 0));
 	assert(!cq_live[0][NUM_PQS - 2] && cq_live[0][NUM_PQS - 4]);
 

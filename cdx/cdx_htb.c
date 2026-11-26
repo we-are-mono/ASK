@@ -48,6 +48,7 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
+#include <linux/overflow.h>
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
 #include <linux/rtnetlink.h>
@@ -2065,13 +2066,21 @@ static void cdx_htb_cq_restore(struct cdx_htb_port *port, struct cdx_htb_class *
  *
  * ceil equal to rate therefore leaves nothing to borrow, which is what an HTB
  * class with no ceil of its own is asking for.
+ *
+ * tc's rates are 64-bit: from 2^61 bytes a second up the bits wrap, and what
+ * the wrap left -- 8 bit/s for 2^61 + 1 -- would be shaped at, so such a rate
+ * is refused. Below that, a rate past what a token rate holds (some 16 Gbit/s)
+ * is refused where it becomes one (ceetm_bps2tokenrate()).
  */
 static int cdx_htb_shape(struct cdx_htb_port *port, u8 channel, u64 rate,
 			 u64 ceil, struct netlink_ext_ack *extack)
 {
 	u64 excess = ceil > rate ? ceil - rate : 0;
+	u64 cir, eir;
 
-	if (ceetm_set_channel_rates(channel, rate * 8, excess * 8)) {
+	if (check_mul_overflow(rate, (u64)8, &cir) ||
+	    check_mul_overflow(excess, (u64)8, &eir) ||
+	    ceetm_set_channel_rates(channel, cir, eir)) {
 		NL_SET_ERR_MSG_MOD(extack, "CEETM cannot shape at the requested rate");
 		return -EINVAL;
 	}

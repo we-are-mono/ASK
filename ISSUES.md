@@ -190,6 +190,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A485 — an HTB rate or ceil CEETM cannot hold was shaped at what was left of it.** Past ~16 Gbit/s the token
+  rate's 11 bits narrowed it (20gbit shaped ~3.6), past 2^61 B/s `* 8` wrapped; both refused (_:/^cdx: refuse an HTB rate/_).
+
 - [x] **A484 — on 6.12 an inbound SA behind an XFRM interface could be offloaded and paired with a flow.** Refused
   on add as 6.18's core does; one an update gives an if_id is never newly paired (_:/^flowtable: keep inbound SAs with an if_id/_).
 

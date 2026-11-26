@@ -177,6 +177,41 @@ def test_htb_offload(tmp_path):
     print(result.stdout.strip())
 
 
+def test_ceetm_token_rate_refuses_what_it_cannot_hold(tmp_path):
+    """A channel's rates reach CEETM through the SDK's bps-to-token-rate
+    conversion, whose whole part is eleven bits: about 16 Gbit/s at the
+    default update period. A rate past that, an HTB rate or ceil tc gives
+    with no complaint, is refused by cdx rather than narrowed into the field
+    by the SDK."""
+    high = (kernel_line.sdk() / "drivers/staging/fsl_qbman/qman_high.c").read_text()
+    header = (kernel_line.sdk() / "include/linux/fsl_qman.h").read_text()
+    ceetm = (ROOT / "cdx/cdx_ceetm_app.c").read_text()
+    ceetm_h = (ROOT / "cdx/cdx_ceetm_app.h").read_text()
+    rounding = re.search(r"^#define ROUNDING\(n, d, r\) \\\n(?:.*\\\n)*.*\n", high, re.M)
+    rate = re.search(r"^struct qm_ceetm_rate \{.*?^\};\n", header, re.M | re.S)
+    assert rounding and rate
+    (tmp_path / "ceetm_token_rate_defs.inc").write_text(
+        rounding.group() + rate.group()
+        + "".join(re.search(rf"^#define {name}\s.*$", ceetm_h, re.M).group() + "\n"
+                  for name in ("CEETM_TOKEN_WHOLE_MAXVAL", "CEETM_TOKEN_FRAC_MAXVAL",
+                               "CEETM_DEFA_BSIZE")))
+    (tmp_path / "ceetm_token_rate_sdk.inc").write_text(
+        "static " + function(high, "qman_ceetm_bps2tokenrate")
+        + "static " + function(high, "qman_ceetm_tokenrate2bps"))
+    (tmp_path / "ceetm_token_rate_cdx.inc").write_text(
+        function(ceetm, "ceetm_bps2tokenrate") + function(ceetm, "ceetm_set_channel_rates"))
+    binary = tmp_path / "ceetm_token_rate"
+    run_process([
+        os.environ.get("CC", "cc"), "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
+        str(Path(__file__).with_name("ceetm_token_rate.c")), "-o", str(binary),
+    ], check=True)
+    result = run_process([str(binary)], text=True, capture_output=True, timeout=30,
+                         env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ceetm token rate: passed" in result.stdout
+
+
 def test_htb_queue_budget_matches_the_driver(tmp_path):
     """The leaf qids handed to sch_htb have to be netdev queues that exist.
 

@@ -1670,6 +1670,28 @@ int ceetm_class_counters(uint32_t channel_num, uint32_t quenum,
 	return 0;
 }
 
+/* A shaper rate in bits per second as a token rate, or -EINVAL for one the
+ * token rate cannot hold.
+ *
+ * The token rate's whole part is eleven bits, some 16 Gbit/s at the default
+ * update period, and the SDK's conversion narrows into it without a word:
+ * 16.5 Gbit/s shaped a hundred times slower, and far past that its shifts
+ * wrap. So the rate is held to the largest token rate first, taken a step
+ * below the top so that the conversion's rounding to nearest cannot carry
+ * past it. */
+static int ceetm_bps2tokenrate(uint64_t bps, struct qm_ceetm_rate *token)
+{
+	struct qm_ceetm_rate most_rate = {
+		.whole = CEETM_TOKEN_WHOLE_MAXVAL,
+		.fraction = CEETM_TOKEN_FRAC_MAXVAL - 1,
+	};
+	uint64_t most;
+
+	if (qman_ceetm_tokenrate2bps(&most_rate, &most, -1) || bps > most)
+		return -EINVAL;
+	return qman_ceetm_bps2tokenrate(bps, token, 0);
+}
+
 /* Program a channel's committed and excess rates, in bits per second.
  *
  * A zero committed rate means no shaping at all: both buckets go to the token
@@ -1693,14 +1715,14 @@ int ceetm_set_channel_rates(uint32_t channel_num, uint64_t cir_bps, uint64_t eir
 	cr.fraction = CEETM_TOKEN_FRAC_MAXVAL;
 	er = cr;
 	if (cir_bps) {
-		if (qman_ceetm_bps2tokenrate(cir_bps, &cr, 0)) {
+		if (ceetm_bps2tokenrate(cir_bps, &cr)) {
 			ceetm_err("%s::cannot shape channel %u at %llu bps\n",
 				__func__, channel_num, cir_bps);
 			return -EINVAL;
 		}
 		er.whole = 0;
 		er.fraction = 0;
-		if (eir_bps && qman_ceetm_bps2tokenrate(eir_bps, &er, 0)) {
+		if (eir_bps && ceetm_bps2tokenrate(eir_bps, &er)) {
 			ceetm_err("%s::cannot cap channel %u at %llu bps\n",
 				__func__, channel_num, eir_bps);
 			return -EINVAL;
