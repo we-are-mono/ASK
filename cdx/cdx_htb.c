@@ -46,6 +46,7 @@
 #include <linux/bitmap.h>
 #include <linux/bitops.h>
 #include <linux/list.h>
+#include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
@@ -4242,6 +4243,65 @@ static bool cdx_tc_net_served(const struct net *net)
 	return net_eq(net, &init_net);
 }
 
+/* A bound filter callback's reference on this module, given back as the tc
+ * core frees the callback. module_put() is the last thing it does in this
+ * module's text, as act_ct's and cls_flower's own deferred releases do. */
+static void cdx_tc_block_release(void *cb_priv)
+{
+	module_put(THIS_MODULE);
+}
+
+/* Bind or unbind one of this module's filter callbacks, `cb' for `dev', on a
+ * tc block -- flow_block_cb_setup_simple(), but with each bound callback
+ * holding a reference on this module.
+ *
+ * A bound callback stays on the block's list, called for every filter added,
+ * replayed, counted or flushed there, until tc unbinds it, and only an
+ * UNBIND, which reaches the module through the hook its unload gives up, can
+ * take it off. So a callback still bound when the module went would be
+ * called in freed text. The core frees each callback exactly once, on its
+ * UNBIND or when a bind it accepted from here fails on replaying the block's
+ * filters (tcf_block_bind()), and the release it is given here drops the
+ * reference then: rmmod is refused while any is bound.
+ */
+int cdx_tc_block_setup(struct flow_block_offload *f, struct list_head *driver_list,
+		       flow_setup_cb_t *cb, struct net_device *dev)
+{
+	struct flow_block_cb *block_cb;
+
+	f->driver_block_list = driver_list;
+	switch (f->command) {
+	case FLOW_BLOCK_BIND:
+		if (flow_block_cb_is_busy(cb, dev, driver_list))
+			return -EBUSY;
+		/* Refused only once the module is going, its hook about to go
+		 * too: the block works in software, as with no module. */
+		if (!try_module_get(THIS_MODULE))
+			return -EOPNOTSUPP;
+		block_cb = flow_block_cb_alloc(cb, dev, dev, cdx_tc_block_release);
+		if (IS_ERR(block_cb)) {
+			module_put(THIS_MODULE);
+			return PTR_ERR(block_cb);
+		}
+		flow_block_cb_add(block_cb, f);
+		list_add_tail(&block_cb->driver_list, driver_list);
+		return 0;
+	case FLOW_BLOCK_UNBIND:
+		/* None bound here: the bind was refused with -EOPNOTSUPP, or
+		 * came before this module was serving, and tc counted the
+		 * device as one not offloading the block. The same answer takes
+		 * it off that count; another would leave it there. */
+		block_cb = flow_block_cb_lookup(f->block, cb, dev);
+		if (!block_cb)
+			return -EOPNOTSUPP;
+		flow_block_cb_remove(block_cb, f);
+		list_del(&block_cb->driver_list);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static int cdx_setup_tc(struct net_device *dev, enum tc_setup_type type,
 			void *type_data)
 {
@@ -4329,7 +4389,6 @@ EXPORT_SYMBOL_NS_GPL(cdx_tc_filter_mirrored, "ASK_CDX_FLOWTABLE");
 int cdx_htb_init(void)
 {
 	unsigned int ii;
-	int rc;
 
 	/* Nothing else runs yet, but the publish reaches the cap, which keeps
 	 * what it notes under the mutex as everywhere else. */
@@ -4340,13 +4399,17 @@ int cdx_htb_init(void)
 	}
 	cdx_htb_levels_update();
 	mutex_unlock(&cdx_htb_mutex);
-	rc = dpa_register_qdisc_ops(&cdx_htb_qdisc_ops);
-	if (rc)
-		return rc;
-	rc = dpa_register_setup_tc(cdx_setup_tc);
-	if (rc)
-		dpa_unregister_qdisc_ops();
-	return rc;
+	return dpa_register_qdisc_ops(&cdx_htb_qdisc_ops);
+}
+
+/* Give the driver the ndo, which is tc's way into this module: HTB, RED and
+ * filter blocks. A filter callback bound on a block stays there until tc
+ * unbinds it, and a module whose init fails is freed whatever references it
+ * holds (do_init_module()), so this is the last step of module init, after
+ * everything that can fail. */
+int cdx_htb_start(void)
+{
+	return dpa_register_setup_tc(cdx_setup_tc);
 }
 
 void cdx_htb_exit(void)

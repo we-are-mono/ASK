@@ -781,8 +781,11 @@ struct dpa_iface_info *dpa_get_ifinfo_by_netdev(const struct net_device *dev)
  * device-list lock rather than the control mutex, for the tc filter verbs,
  * which hold the policer lock, taken inside the control mutex at startup. An
  * Ethernet record is unlinked only when the configuration is torn down
- * (dpa_rollback_resources()), by a failed startup or the module's unload; the
- * record returned outlives the lock for as long as no teardown runs. */
+ * (dpa_rollback_resources()), by a failed startup or the module's unload,
+ * which those verbs never overlap: tc reaches the module only once startup
+ * can no longer fail (cdx_htb_start()), and each bound filter callback pins
+ * the module against unload (cdx_tc_block_setup()) -- the ndo's unregister
+ * does not stop a callback already bound. So the record outlives the lock. */
 struct dpa_iface_info *dpa_get_eth_iface_by_netdev(const struct net_device *dev)
 {
 	struct dpa_iface_info *iface;

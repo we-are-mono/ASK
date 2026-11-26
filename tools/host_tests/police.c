@@ -192,14 +192,64 @@ struct flow_cls_offload {
 static struct flow_rule *flow_cls_offload_flow_rule(struct flow_cls_offload *f)
 { return f->rule; }
 
-/* The block plumbing cdx_police_setup_block() hands its callback to. */
+/* The block plumbing cdx_police_setup_block() binds its callback with: the
+ * kernel's own helpers (police_flow_block.inc, lifted from the line's
+ * net/core/flow_offload.c and include/net/flow_offload.h) over the kernel's
+ * structures, as much of them as the helpers touch. */
 enum tc_setup_type { TC_SETUP_CLSMATCHALL, TC_SETUP_CLSFLOWER };
-enum { FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS = 1 };
-struct flow_block_offload { int binder_type; struct list_head *driver_block_list; };
+enum flow_block_command { FLOW_BLOCK_BIND, FLOW_BLOCK_UNBIND };
+enum flow_block_binder_type {
+    FLOW_BLOCK_BINDER_TYPE_UNSPEC, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS,
+    FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS,
+};
+struct flow_block { struct list_head cb_list; };
+struct flow_block_offload {
+    enum flow_block_command command;
+    enum flow_block_binder_type binder_type;
+    struct flow_block *block;
+    struct list_head cb_list;
+    struct list_head *driver_block_list;
+};
 typedef int flow_setup_cb_t(enum tc_setup_type type, void *type_data, void *cb_priv);
-static int flow_block_cb_setup_simple(struct flow_block_offload *f, struct list_head *list,
-                                      flow_setup_cb_t *cb, void *ident, void *priv, bool ingress)
-{ (void)f; (void)list; (void)cb; (void)ident; (void)priv; (void)ingress; return 0; }
+struct flow_block_cb {
+    struct list_head driver_list;
+    struct list_head list;
+    flow_setup_cb_t *cb;
+    void *cb_ident;
+    void *cb_priv;
+    void (*release)(void *cb_priv);
+    unsigned int refcnt;
+};
+#define INIT_LIST_HEAD(h) ((h)->next = (h)->prev = (h))
+static inline bool list_empty(const struct list_head *h) { return h->next == h; }
+static inline void list_move(struct list_head *e, struct list_head *h)
+{ list_del(e); list_add_tail(e, h); }
+#define list_for_each_entry_safe(pos, n, head, m) \
+    for (pos = list_entry((head)->next, typeof(*pos), m), \
+         n = list_entry(pos->m.next, typeof(*pos), m); &pos->m != (head); \
+         pos = n, n = list_entry(n->m.next, typeof(*n), m))
+#define EBUSY 16
+#define MAX_ERRNO 4095
+static inline void *ERR_PTR(long error) { return (void *)error; }
+static inline long PTR_ERR(const void *ptr) { return (long)ptr; }
+static inline bool IS_ERR(const void *ptr) { return (unsigned long)ptr >= (unsigned long)-MAX_ERRNO; }
+#include "police_flow_block.inc"
+
+/* The module's reference count, as try_module_get() and module_put() keep it:
+ * refused once the module is going. */
+struct module { int refs; bool going; };
+static struct module this_module;
+#define THIS_MODULE (&this_module)
+static inline bool try_module_get(struct module *m)
+{
+    if (m->going)
+        return false;
+    m->refs++;
+    return true;
+}
+static inline void module_put(struct module *m) { assert(m->refs > 0); m->refs--; }
+/* How cdx binds a filter callback on a block (cdx_htb.c), over the above. */
+#include "police_block.inc"
 
 /* Only the fields the lookup reads. */
 struct cdx_ft_rule {
@@ -1214,11 +1264,112 @@ static void renamed(void)
     strcpy(other.name, "eth3");
 }
 
+/* tc's half of a bind and an unbind, as tcf_block_offload_cmd(),
+ * tcf_block_bind() and tcf_block_unbind() do it: the driver is asked; what it
+ * put on the offload's list joins the block, or, the block's filters failing
+ * to replay onto it, is freed at once; an unbind frees what it moved off. */
+static bool replay_fails;
+static int tc_block(struct net_device *d, struct flow_block *block,
+                    enum flow_block_command command, enum flow_block_binder_type binder)
+{
+    struct flow_block_offload bo = { .command = command, .binder_type = binder, .block = block };
+    struct flow_block_cb *cb, *next;
+    int rc;
+
+    INIT_LIST_HEAD(&bo.cb_list);
+    rc = cdx_police_setup_block(d, &bo);
+    if (rc)
+        return rc;
+    list_for_each_entry_safe(cb, next, &bo.cb_list, list) {
+        if (command == FLOW_BLOCK_BIND && !replay_fails) {
+            list_move(&cb->list, &block->cb_list);
+            continue;
+        }
+        if (command == FLOW_BLOCK_BIND)
+            list_del(&cb->driver_list);
+        list_del(&cb->list);
+        flow_block_cb_free(cb);
+    }
+    return command == FLOW_BLOCK_BIND && replay_fails ? -EIO : 0;
+}
+
+/* A matchall offered through the block, as tc offers a filter added there:
+ * to every callback on it. */
+static int block_matchall(struct flow_block *block, int command, struct flow_action_entry act)
+{
+    struct flow_rule rule = { .action = { .num_entries = 1 } };
+    struct tc_cls_matchall_offload f = { .common = { .extack = &ack }, .command = command,
+        .cookie = MALL_COOKIE, .rule = &rule };
+    struct flow_block_cb *cb;
+    int rc = -EOPNOTSUPP;
+
+    rule.action.entries[0] = act;
+    list_for_each_entry(cb, &block->cb_list, list)
+        rc = cb->cb(TC_SETUP_CLSMATCHALL, &f, cb->cb_priv);
+    return rc;
+}
+
+/* A callback bound on a block stays on the block's list, called for every
+ * filter there, until tc unbinds it, and nothing lets the module take it off
+ * before then. So it holds a reference on the module from the bind until tc
+ * frees it -- on its unbind, or when the block's filters fail to replay onto
+ * the bind -- and rmmod is refused meanwhile. Each reference is given back
+ * exactly once, and a bind refused takes none. */
+static void block_reference(void)
+{
+    struct flow_block b4, b3, again, bad;
+    unsigned before = allocations;
+
+    INIT_LIST_HEAD(&b4.cb_list);
+    INIT_LIST_HEAD(&b3.cb_list);
+    INIT_LIST_HEAD(&again.cb_list);
+    INIT_LIST_HEAD(&bad.cb_list);
+    assert(tc_block(&dev, &b4, FLOW_BLOCK_BIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == 0);
+    assert(this_module.refs == 1 && !list_empty(&b4.cb_list));
+    /* The block calls it for its filters, on the device it was bound for. */
+    assert(block_matchall(&b4, TC_CLSMATCHALL_REPLACE, base()) == 0);
+    assert_port_meter(port_of(&eth4), 500000, CDX_POLICE_UNBOUNDED_KBITS, 64000, 2040 + 4);
+    assert(block_matchall(&b4, TC_CLSMATCHALL_DESTROY, base()) == 0);
+    assert_port_boot(&eth4);
+    /* Egress is the DSCP map's, and a device bound once is busy on any
+     * other block: both refused, neither holding anything. */
+    assert(tc_block(&dev, &again, FLOW_BLOCK_BIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS) == -EOPNOTSUPP);
+    assert(tc_block(&dev, &again, FLOW_BLOCK_BIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == -EBUSY);
+    assert(this_module.refs == 1 && list_empty(&again.cb_list));
+    /* Another device: its own callback and its own reference. */
+    assert(tc_block(&other, &b3, FLOW_BLOCK_BIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == 0);
+    assert(this_module.refs == 2);
+    /* A bind tc frees at once, its filters not replaying, gives its
+     * reference back with it. */
+    replay_fails = true;
+    assert(tc_block(&bare, &bad, FLOW_BLOCK_BIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == -EIO);
+    replay_fails = false;
+    assert(this_module.refs == 2 && list_empty(&bad.cb_list));
+    /* A callback that cannot be allocated takes none, and neither does a
+     * bind while the module is going: that block works in software. */
+    kzalloc_fails_in = 1;
+    assert(tc_block(&bare, &bad, FLOW_BLOCK_BIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == -ENOMEM);
+    assert(this_module.refs == 2 && !kzalloc_fails_in);
+    this_module.going = true;
+    assert(tc_block(&bare, &bad, FLOW_BLOCK_BIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == -EOPNOTSUPP);
+    this_module.going = false;
+    assert(this_module.refs == 2 && allocations == before + 2);
+    /* The unbind of a bind refused here answers as tc counted the device,
+     * one not offloading the block. */
+    assert(tc_block(&bare, &bad, FLOW_BLOCK_UNBIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == -EOPNOTSUPP);
+    /* Unbinding gives each reference back. */
+    assert(tc_block(&dev, &b4, FLOW_BLOCK_UNBIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == 0);
+    assert(this_module.refs == 1 && list_empty(&b4.cb_list));
+    assert(tc_block(&other, &b3, FLOW_BLOCK_UNBIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == 0);
+    assert(this_module.refs == 0 && list_empty(&b3.cb_list) && allocations == before);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } cases[] = {
         { "verbs", verbs },
         { "renamed", renamed },
+        { "block_reference", block_reference },
         { "matchall_deferred", matchall_deferred },
         { "matchall_destroy_deferred", matchall_destroy_deferred },
         { "matchall_refused_destroy", matchall_refused_destroy },

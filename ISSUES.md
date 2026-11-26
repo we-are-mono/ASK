@@ -152,6 +152,9 @@ result independently of those temporary files.
 
 ## Open
 
+- [x] **A310 — cdx's clsact police/DSCP block callbacks could outlive the module, on a failed init or an unload.** tc
+  is served only once init can no longer fail, and each bound callback pins the module (_:/^cdx: let no tc filter/_).
+
 - [x] **A465 — a matchall police and the IPsec local-address check found a port by its boot-time name.** After a
   rename they reached another port's limiter or addresses; both now resolve the port by device (_:/^cdx: find a port by/_).
 
@@ -788,10 +791,6 @@ result independently of those temporary files.
 
 - [x] **A309 — the routed multicast learner followed groups without a cap, and a slow run never ended.** Fixed: 512
   groups per family (`mroute_capped`), a per-run decision budget (_:/^cdx: cap the routed multicast learner_).
-
-- [ ] **A310 — unloading cdx leaves its clsact police/DSCP `flow_block` callbacks on DPAA tc blocks.** Source-verified by the
-  audit. A later tc operation on that port calls freed module text. Production never unloads cdx (load-once); it needs
-  root with `CAP_SYS_MODULE`. Fix: unbind every callback cdx bound before its module exit returns.
 
 - [x] **A311 — a Wi-Fi VWD slot could be rebound to a new VAP before an entry built for the old VAP left hardware.**
   Fixed: a VAP's entries leave hardware, proven, before its slot is released (_:/^cdx: empty a Wi-Fi VAP's slot before reusing it_).

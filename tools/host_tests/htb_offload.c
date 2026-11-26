@@ -1858,10 +1858,15 @@ static void test_dispatch(void)
 	reset_world();
 	registered_ndo = NULL;
 	cdx_ft_handler = NULL;
+	/* The init leaves tc out: the ndo is given only by the last step of
+	 * module init, once nothing can fail (cdx_init_order.c). */
 	assert(!cdx_htb_init());
+	assert(registered_qdisc_ops == &cdx_htb_qdisc_ops && !registered_ndo);
+	assert(!cdx_htb_start());
 	assert(registered_ndo == cdx_setup_tc);
 	/* A second registration is refused rather than allowed to displace. */
 	assert(cdx_htb_init() == -EBUSY);
+	assert(cdx_htb_start() == -EBUSY);
 
 	assert(cdx_setup_tc(&devices[0], TC_SETUP_FT, &block) == -EOPNOTSUPP);
 	assert(!cdx_register_ft_setup_tc(ft_stub));

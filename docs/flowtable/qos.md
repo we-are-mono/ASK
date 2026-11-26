@@ -554,6 +554,14 @@ Teardown is served in any namespace: a qdisc made in init_net can be
 destroyed after its port has moved, when a filter operation holding a
 reference taken without RTNL puts it last.
 
+A filter callback the ndo binds on a clsact block (police on ingress, the
+DSCP map on egress) stays on the block's list until tc unbinds it, and no
+driver can take it off sooner. So each holds a reference on cdx from its bind
+until tc frees it (`cdx_tc_block_setup()`), and `rmmod cdx` is refused while
+any is bound; and the ndo is registered by the last step of module init
+(`cdx_htb_start()`), since a module whose init fails is freed whatever
+references it holds.
+
 *Proved on hardware, 2026-09-17.* `ethtool -k eth3` reports `hw-tc-offload:
 on`, and with the ndo present a policy still binds — `bindings: 2`, so
 Netfilter took the direct route and the adapter served it — and `ask-flowtable

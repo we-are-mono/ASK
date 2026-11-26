@@ -151,6 +151,7 @@ def test_htb_offload(tmp_path):
         "cdx_htb_class_stats", "cdx_htb_red", "cdx_htb_setup_red",
         "cdx_register_ft_setup_tc",
         "cdx_unregister_ft_setup_tc", "cdx_tc_net_served", "cdx_setup_tc", "cdx_htb_init",
+        "cdx_htb_start",
         "cdx_htb_exit",
     ]
     # The cap's view of one class queue is a structure among the functions,

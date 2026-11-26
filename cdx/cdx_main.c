@@ -271,7 +271,9 @@ static void cdx_module_deinit(void)
 	 * symbol reference, so a tc command can arrive right up to here; running
 	 * this ahead of the deinit chain is deliberate, because that chain runs
 	 * after the QoS objects a qdisc command would configure have gone.
-	 * Safe on the initialization-failure path too, where nothing registered. */
+	 * No filter callback is bound by now: each holds a reference on this
+	 * module (cdx_tc_block_setup()), which rmmod is refused over, and a
+	 * failed init never registered the ndo. */
 	cdx_htb_exit();
 	/* Stop the remaining internal writer before terminal retries release
 	 * both locks. Timer storage survives until its normal exit callback. */
@@ -390,7 +392,9 @@ static int __init cdx_module_init(void)
 		goto exit;
 	}
 	/* After cdx_ctrl_init, which is where qm_init builds every CEETM
-	 * channel and class queue a qdisc command can configure. */
+	 * channel and class queue a qdisc command can configure. The qdisc
+	 * commands themselves arrive only once init is done (cdx_htb_start()
+	 * below). */
 	rc = cdx_htb_init();
 	if (rc != 0) {
 		printk("%s::cdx_htb_init failed\n", __func__);
@@ -492,6 +496,14 @@ static int __init cdx_module_init(void)
 	cdx_detour_init();
 	cdx_portal_faults_init();
 	cdx_pool_faults_init();
+	/* Last, with nothing after it that can fail: tc reaches the module from
+	 * here on, and a filter callback it binds on a block before a later
+	 * failure would be left calling this module's freed text. */
+	rc = cdx_htb_start();
+	if (rc != 0) {
+		printk("%s::cdx_htb_start failed\n", __func__);
+		goto exit;
+	}
 	return 0;
 
 exit:

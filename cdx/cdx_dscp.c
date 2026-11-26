@@ -774,9 +774,5 @@ int cdx_dscp_setup_block(struct net_device *dev, struct flow_block_offload *f)
 {
 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS)
 		return -EOPNOTSUPP;
-	f->driver_block_list = &cdx_dscp_block_list;
-	/* Not the helper's own ingress_only gate, which only knows how to
-	 * insist on ingress; the binder type is checked above instead. */
-	return flow_block_cb_setup_simple(f, &cdx_dscp_block_list,
-					  cdx_dscp_block_cb, dev, dev, false);
+	return cdx_tc_block_setup(f, &cdx_dscp_block_list, cdx_dscp_block_cb, dev);
 }

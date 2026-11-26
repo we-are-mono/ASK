@@ -50,6 +50,7 @@
 #include "cdx_ioctl.h"
 #include "cdx_common.h"
 #include "cdx_flowtable_backend.h"
+#include "cdx_htb.h"
 #include "cdx_police.h"
 
 /* Bytes per second as tc counts them, to the Kbit/s the profile is programmed
@@ -1017,7 +1018,5 @@ int cdx_police_setup_block(struct net_device *dev,
 {
 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
 		return -EOPNOTSUPP;
-	f->driver_block_list = &cdx_police_block_list;
-	return flow_block_cb_setup_simple(f, &cdx_police_block_list,
-					  cdx_police_block_cb, dev, dev, true);
+	return cdx_tc_block_setup(f, &cdx_police_block_list, cdx_police_block_cb, dev);
 }

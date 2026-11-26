@@ -3,18 +3,29 @@
 #define CDX_HTB_H
 
 #include <linux/types.h>
+#include <net/flow_offload.h>
 
 struct tQM_context_ctl;
 struct net_device;
 struct netlink_ext_ack;
 
-/* Claim the netdev's ndo_setup_tc and start serving TC_SETUP_QDISC_HTB.
- * cdx owns the registration because CEETM is cdx's, and because cdx stays
- * loaded while the flowtable adapter can come and go. The exit waits for the
- * works that regrow the trees' queues and release a torn-down tree's channels
- * to finish, and leaves neither pending. */
+/* Set up the ports' trees and the data path's queue selection; then, as the
+ * last step of module init, after everything that can fail, claim the
+ * netdev's ndo_setup_tc and start serving HTB, RED and filter blocks
+ * (cdx_htb_start()). cdx owns the registration because CEETM is cdx's, and
+ * because cdx stays loaded while the flowtable adapter can come and go. The
+ * exit gives the ndo up first, then waits for the works that regrow the trees'
+ * queues and release a torn-down tree's channels to finish, and leaves
+ * neither pending. */
 int cdx_htb_init(void);
+int cdx_htb_start(void);
 void cdx_htb_exit(void);
+
+/* Bind or unbind a filter callback of this module's on a tc block, for the
+ * TC_SETUP_BLOCK halves (cdx_police.c, cdx_dscp.c): each bound callback holds
+ * a reference on the module until tc frees it. */
+int cdx_tc_block_setup(struct flow_block_offload *f, struct list_head *driver_list,
+		       flow_setup_cb_t *cb, struct net_device *dev);
 
 /* A port's CEETM context is whole, its netdev pointing at it: the port is one
  * of cdx's to the hardware QoS report (cdx_qos_port_next()) until the next

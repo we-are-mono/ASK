@@ -57,7 +57,16 @@ static __attribute__((unused)) unsigned warnings;
 /* --- memory, counted so a leak fails the run ----------------------------- */
 #define GFP_KERNEL 0
 static unsigned allocations;
-static inline void *kzalloc(size_t n, int flags) { (void)flags; allocations++; return calloc(1, n); }
+/* Set to n, the n-th zeroed allocation from now fails. */
+static unsigned kzalloc_fails_in;
+static inline void *kzalloc(size_t n, int flags)
+{
+    (void)flags;
+    if (kzalloc_fails_in && !--kzalloc_fails_in)
+        return NULL;
+    allocations++;
+    return calloc(1, n);
+}
 static inline void *kmalloc(size_t n, int flags) { (void)flags; allocations++; return malloc(n); }
 static inline void kfree(const void *p)
 { if (p) { assert(allocations); allocations--; } free((void *)p); }

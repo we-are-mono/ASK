@@ -10,13 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from _host_policer import ROOT, after_includes, policer_layer
+from _host_policer import ROOT, after_includes, function, policer_layer
+from _kernel_source import kernel_source
 
 
 # The walk through the verbs, then the cases that stand apart from it: each a
 # failure of the hardware, run in a process of its own so that one assertion
 # failing does not hide the next case.
-CASES = ["verbs", "renamed", "matchall_deferred", "matchall_destroy_deferred",
+CASES = ["verbs", "renamed", "block_reference", "matchall_deferred", "matchall_destroy_deferred",
          "matchall_refused_destroy", "flower_destroy_deferred", "pool",
          "counters_unread", "channel_shut", "locking"]
 
@@ -27,6 +28,19 @@ def binary(tmp_path_factory):
     assert shutil.which(compiler), f"C compiler required: {compiler}"
     tmp_path = tmp_path_factory.mktemp("police")
     policer_layer(tmp_path)
+    # The kernel's block-callback helpers, which bind the filter callback and
+    # free it with the release it was given.
+    kernel = kernel_source()
+    offload = (kernel / "net/core/flow_offload.c").read_text()
+    header = (kernel / "include/net/flow_offload.h").read_text()
+    (tmp_path / "police_flow_block.inc").write_text(
+        function(header, "flow_block_cb_add") + function(header, "flow_block_cb_remove")
+        + "".join(function(offload, name) for name in [
+            "flow_block_cb_alloc", "flow_block_cb_free", "flow_block_cb_lookup",
+            "flow_block_cb_is_busy"]))
+    htb = (ROOT / "cdx/cdx_htb.c").read_text()
+    (tmp_path / "police_block.inc").write_text(
+        function(htb, "cdx_tc_block_release") + function(htb, "cdx_tc_block_setup"))
     (tmp_path / "police_production.inc").write_text(
         # What cdx_police_reaches() answers in, as the header defines it.
         "\n".join(re.findall(r"^#define CDX_POLICE_\w+\s.*$",

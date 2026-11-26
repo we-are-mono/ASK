@@ -9,6 +9,7 @@ import re
 import pytest
 
 from _cdx_compat import compat
+from _host_policer import function as lift
 from _host_qos_lifecycle import function
 from _kernel_source import kernel_source
 
@@ -38,6 +39,31 @@ def test_cdx_shutdown(tmp_path):
     run_process([str(binary)], check=True, timeout=30,
                    env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
                         "UBSAN_OPTIONS": "halt_on_error=1"})
+
+
+def test_cdx_tc_after_init(tmp_path):
+    """tc reaches CDX only once its init can no longer fail: a filter callback
+    bound on a block before a later step failed would be left calling the
+    failed module's freed text."""
+    main = (ROOT / "cdx/cdx_main.c").read_text()
+    htb = (ROOT / "cdx/cdx_htb.c").read_text()
+    # cdx_htb_init(), and whatever else in cdx_htb.c gives the driver the ndo.
+    registrars = [name for name in re.findall(r"^int (cdx_htb_\w+)\(void\)$", htb, re.M)
+                  if name == "cdx_htb_init" or "dpa_register_setup_tc(" in lift(htb, name)]
+    (tmp_path / "cdx_init_order.inc").write_text(
+        "".join(lift(htb, name) for name in registrars) + lift(main, "cdx_module_init"))
+    binary = tmp_path / "cdx_init_order"
+    run_process([
+        os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
+        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
+        str(Path(__file__).with_name("cdx_init_order.c")), "-o", str(binary),
+    ], check=True)
+    result = run_process([str(binary)], text=True, capture_output=True, timeout=30,
+                         env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
+                              "UBSAN_OPTIONS": "halt_on_error=1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CDX init order" in result.stdout
 
 
 @pytest.mark.parametrize("ipsec", [True, False])
