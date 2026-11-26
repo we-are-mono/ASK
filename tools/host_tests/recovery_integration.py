@@ -3,6 +3,7 @@
 from ask_orch.process import run_process
 import os
 from pathlib import Path
+import stat
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -92,12 +93,14 @@ echo "${WDT_STATUS:-running}"
     # Model rc.common's discarded start_service status: service_started must
     # still reject unavailable watchdogs and an exhausted recovery budget.
     init = ROOT / "integration/openwrt/ask-recovery"
-    wrapper = f'''
-. '{init}'
-procd_open_instance() {{ echo "instance opened $1" >> "$TEST_ROOT/calls"; }}
-procd_set_param() {{ echo "param $*" >> "$TEST_ROOT/calls"; }}
-procd_close_instance() {{ :; }}
-service_running() {{ return 0; }}
+    state = tmp_path / "state"
+    # The script's own path is fixed, so the state is moved after sourcing it.
+    source = f". '{init}'\nSTATE='{state}'\n"
+    wrapper = source + '''
+procd_open_instance() { echo "instance opened $1" >> "$TEST_ROOT/calls"; }
+procd_set_param() { echo "param $*" >> "$TEST_ROOT/calls"; }
+procd_close_instance() { :; }
+service_running() { return 0; }
 start_service
 true
 service_started
@@ -105,10 +108,8 @@ service_started
     for status, arm, start, allowed in [("running", "0", "offline", True), ("running", "2", "offline", False),
                                        ("offline", "0", "offline", False), ("offline", "0", "running", True)]:
         log.write_text("")
-        state = tmp_path / "state"
         result = run_process(["sh", "-c", wrapper],
-                                env={**env, "WDT_STATUS": status, "ARM_STATUS": arm, "WDT_START_STATUS": start,
-                                     "ASK_RECOVERY_STATE": str(state)},
+                                env={**env, "WDT_STATUS": status, "ARM_STATUS": arm, "WDT_START_STATUS": start},
                                 capture_output=True, timeout=5)
         assert (result.returncode == 0) == allowed, result.stderr
         assert ("instance opened monitor" in log.read_text()) == allowed
@@ -124,33 +125,58 @@ service_started
             assert '"stop":false' not in log.read_text()
     # "armed" waits for the monitor procd runs: none running, none claimed.
     log.write_text("")
-    state = tmp_path / "state"
-    result = run_process(["sh", "-c", wrapper.replace("service_running() {{ return 0; }}".replace("{{", "{").replace("}}", "}"),
+    result = run_process(["sh", "-c", wrapper.replace("service_running() { return 0; }",
                                                       "service_running() { return 1; }")],
-                         env={**env, "ASK_RECOVERY_STATE": str(state)}, capture_output=True, timeout=5)
+                         env=env, capture_output=True, timeout=5)
     assert result.returncode != 0 and state.read_text().strip() == "unavailable", state.read_text()
 
     # Only a shutdown refunds, and only of a datapath that still passes its
     # health check -- not one whose RTNL has yet to answer (75), no miss but
-    # no proof; a plain stop or restart writes nothing. A refund that fails
-    # is logged.
+    # no proof; a plain stop or restart leaves the budget unwritten and
+    # records only "stopped". A refund that fails is logged.
     for action, health, refunded in [("shutdown", "0", True), ("shutdown", "1", False), ("shutdown", "75", False),
                                      ("stop", "0", False), ("restart", "0", False)]:
         log.write_text("")
-        state = tmp_path / "state"
-        result = run_process(["sh", "-c", f". '{init}'\naction={action}\nstop_service"],
-                             env={**env, "HEALTH_SEQ": health, "ASK_RECOVERY_STATE": str(state)},
-                             capture_output=True, timeout=5)
+        result = run_process(["sh", "-c", source + f"action={action}\nstop_service"],
+                             env={**env, "HEALTH_SEQ": health}, capture_output=True, timeout=5)
         assert result.returncode == 0, result.stderr
         assert ("ask recovery-clean" in log.read_text()) == refunded, (action, health, log.read_text())
         assert state.read_text().strip() == "stopped"
     log.write_text("")
     (tmp_path / "probed").unlink(missing_ok=True)
-    result = run_process(["sh", "-c", f". '{init}'\naction=shutdown\nstop_service"],
-                         env={**env, "HEALTH_SEQ": "0", "CLEAN_STATUS": "1",
-                              "ASK_RECOVERY_STATE": str(tmp_path / "state")},
+    result = run_process(["sh", "-c", source + "action=shutdown\nstop_service"],
+                         env={**env, "HEALTH_SEQ": "0", "CLEAN_STATUS": "1"},
                          capture_output=True, timeout=5)
     assert result.returncode == 0 and "could not refund" in log.read_text(), log.read_text()
+
+    # Root writes the state into a directory only root can write, at the
+    # script's own path: the environment does not choose it.
+    shown = run_process(["sh", "-c", f". '{init}'\nprintf %s \"$STATE\""],
+                        env={**env, "ASK_RECOVERY_STATE": str(tmp_path / "elsewhere")},
+                        capture_output=True, text=True, timeout=5)
+    assert shown.stdout == "/var/run/ask-recovery.state", shown
+    # It is replaced whole, never rewritten in place: a reader sees one
+    # state or the next and never an empty file, a link at the path is
+    # replaced rather than followed, nothing is left beside it, and a UI
+    # that is not root can still read it.
+    run = tmp_path / "run"
+    run.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_text("keep\n")
+    placed = run / "ask-recovery.state"
+    placed.symlink_to(victim)
+    in_run = f". '{init}'\nSTATE='{placed}'\n"
+    result = run_process(["sh", "-c", in_run + "action=stop\nstop_service"], env=env,
+                         capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert victim.read_text() == "keep\n"
+    assert not placed.is_symlink() and placed.read_text() == "stopped\n"
+    assert stat.S_IMODE(placed.stat().st_mode) == 0o644
+    assert [p.name for p in run.iterdir()] == [placed.name]
+    before = placed.stat().st_ino
+    run_process(["sh", "-c", in_run + "action=stop\nstop_service"], env=env, timeout=5)
+    assert placed.stat().st_ino != before and placed.read_text() == "stopped\n"
+    assert [p.name for p in run.iterdir()] == [placed.name]
 
 
 def test_systemd_units_parse(tmp_path):

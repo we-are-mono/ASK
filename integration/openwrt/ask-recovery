@@ -4,13 +4,28 @@ START=18
 STOP=89
 USE_PROCD=1
 # What this boot's recovery state is, for a UI or an operator to read:
-# "armed", "exhausted", "unavailable" or "stopped".
-STATE=${ASK_RECOVERY_STATE:-/var/run/ask-recovery.state}
+# "armed", "exhausted", "unavailable" or "stopped". The path is the script's
+# own, never the environment's: root writes it, in a directory only root can.
+STATE=/var/run/ask-recovery.state
+
+# Replaced whole, never rewritten in place: a reader sees one state or the
+# next and never an empty file, and a link at the path is replaced by the
+# rename rather than followed. 0644, for a UI that does not run as root. A
+# failed write leaves the previous state and nothing beside it.
+recovery_state() {
+	local tmp
+	tmp=$(mktemp "$STATE.XXXXXX") || return 1
+	if printf '%s\n' "$1" > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$STATE"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
+}
 
 start_service() {
 	local status rc
 	recovery_ready=0
-	echo unavailable > "$STATE"
+	recovery_state unavailable
 	status=$(ubus -t 5 call system watchdog '{}') || return 1
 	if [ "$(printf '%s' "$status" | jsonfilter -e '@.status')" != running ]; then
 		status=$(ubus -t 5 call system watchdog '{"stop":false,"timeout":30,"frequency":5}') || return 1
@@ -25,7 +40,7 @@ start_service() {
 		# Hardware offload stays off this boot. After a day up in software
 		# the budget allows one more attempt from the next boot on, so a
 		# passing cause does not keep it off for good.
-		echo exhausted > "$STATE"
+		recovery_state exhausted
 		logger -p daemon.warn -t ask-recovery 'hardware offload off: recovery budget exhausted; one more attempt after 24 h up, or run ask-flowtable recovery-clear'
 		procd_open_instance retry
 		procd_set_param command /bin/sh -c 'sleep 86400 && { ask-flowtable recovery-retry || logger -t ask-recovery "could not allow another attempt"; }'
@@ -48,9 +63,10 @@ start_service() {
 # this boot spent (recovery-clean): a hang or a watchdog reset never runs it,
 # and a teardown that wedged on the way down fails the health check and keeps
 # its attempt -- as does one RTNL has yet to answer (75), which proves nothing.
-# A plain stop or restart refunds nothing and writes nothing.
+# A plain stop or restart refunds nothing and leaves the boot budget unwritten;
+# it only records "stopped" for a UI.
 stop_service() {
-	echo stopped > "$STATE"
+	recovery_state stopped
 	[ "${action:-}" = shutdown ] || return 0
 	ask-flowtable health || return 0
 	ask-flowtable recovery-clean || logger -t ask-recovery 'could not refund the attempt this boot spent'
@@ -62,5 +78,5 @@ service_started() {
 	[ "${recovery_ready:-0}" = 1 ] && service_running monitor || return 1
 	# procd registers the instance only once start_service has returned, so
 	# this is the first point the monitor is known to be running.
-	echo armed > "$STATE"
+	recovery_state armed
 }

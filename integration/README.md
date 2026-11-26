@@ -89,12 +89,12 @@ services.
 
 `recovery-clean` refunds the attempt a boot spent when the system shuts down
 in order and the datapath still passes `health` (0; a 75 answered nothing, and
-refunds nothing) -- a reboot or poweroff, not a
-plain stop or restart of the service, which refunds and writes nothing. A hang
-or a watchdog reset never runs a shutdown, a teardown that wedged on the way
-down fails the health check, and a failure recorded after a refund takes the
-attempt back. So a box rebooted a few times in its first hour keeps its
-offload, while a power loss, which cannot be told from a hang, still counts.
+refunds nothing) -- a reboot or poweroff, not a plain stop or restart of the
+service, which neither refunds nor writes the budget. A hang or a watchdog
+reset never runs a shutdown, a teardown that wedged on the way down fails the
+health check, and a failure recorded after a refund takes the attempt back. So
+a box rebooted a few times in its first hour keeps its offload, while a power
+loss, which cannot be told from a hang, still counts.
 
 `recovery-retry` turns an exhausted budget into one more attempt. The platform
 calls it after a day up in software with the budget spent, so a passing cause
