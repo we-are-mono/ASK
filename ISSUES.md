@@ -190,6 +190,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A479 — netconsole on a DPAA port polled QMan portals that were another CPU's, or unset.** netpoll's budget-0
+  poll now leaves the portal alone; no poll controller under the portal's NAPI (_:/^sdk_dpaa: keep netpoll off the QMan portals/_).
+
 - [x] **A478 — cdx's timer tick took the control mutex unseen by `flowtable_hold_ms`.** A tick that kept it read as a
   free transaction, passing the probe for ever; it and module init now take the transaction (_:/^cdx: time the timer tick/_).
 

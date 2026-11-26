@@ -369,8 +369,19 @@ int dpaa_eth_poll(struct napi_struct *napi, int budget)
 {
 	struct dpa_napi_portal *np =
 			container_of(napi, struct dpa_napi_portal, napi);
+	int cleaned;
 
-	int cleaned = qman_p_poll_dqrr(np->p, budget, napi);
+	/* A budget of 0 is netpoll's (poll_napi()): it polls every NAPI of the
+	 * device, scheduled or not, from whatever CPU it runs on, to clean
+	 * transmit only. The portal belongs to its own CPU, is drained by that
+	 * CPU's poll with DQRI masked, and is not even set until that CPU's
+	 * first frame; it must not be touched here. Transmit confirmations
+	 * come through it too, so they wait for its next poll.
+	 */
+	if (unlikely(!budget))
+		return 0;
+
+	cleaned = qman_p_poll_dqrr(np->p, budget, napi);
 
 	if (cleaned < budget && napi_complete_done(napi, cleaned)) {
 		int tmp;
@@ -707,7 +718,12 @@ static int dpa_change_mtu(struct net_device *net_dev, int new_mtu)
 	return 0;
 }
 
-#ifdef CONFIG_NET_POLL_CONTROLLER
+/* With the portal's own NAPI (CONFIG_FSL_ASK_QMAN_PORTAL_NAPI) there is no
+ * controller: np->p is set only as a frame goes through GRO, so it may be
+ * unset or another portal's, and only the portal's NAPI may drain its DQRR.
+ * netpoll transmits without one.
+ */
+#if defined(CONFIG_NET_POLL_CONTROLLER) && !defined(CONFIG_FSL_ASK_QMAN_PORTAL_NAPI)
 static void dpaa_eth_poll_controller(struct net_device *net_dev)
 {
 	struct dpa_priv_s *priv = netdev_priv(net_dev);
@@ -878,7 +894,7 @@ static const struct net_device_ops dpa_private_ops = {
 	.ndo_init = dpa_ndo_init,
 	.ndo_eth_ioctl = dpa_ioctl,
 	.ndo_change_mtu = dpa_change_mtu,
-#ifdef CONFIG_NET_POLL_CONTROLLER
+#if defined(CONFIG_NET_POLL_CONTROLLER) && !defined(CONFIG_FSL_ASK_QMAN_PORTAL_NAPI)
 	.ndo_poll_controller = dpaa_eth_poll_controller,
 #endif
 	.ndo_set_features = dpa_set_features,
