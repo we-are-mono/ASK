@@ -59,10 +59,21 @@
  *
  * Rounding down is deliberate: a policer that runs slightly under the rate the
  * operator asked for is honest, one that runs over is not.
+ *
+ * tc's rates are 64-bit and the profile's are not: from about 4.3 Tbit/s up
+ * the Kbit/s no longer fit, and narrowing them would program what is left over
+ * -- `rate 4294967297kbit` became a meter at 1 Kbit/s that drops nearly every
+ * frame. Such a rate is refused instead. Dividing by 125 is the same quotient
+ * as multiplying by 8 and dividing by 1000, with no product to wrap.
  */
-static u32 cdx_police_bytes_to_kbits(u64 bytes_ps)
+static bool cdx_police_bytes_to_kbits(u64 bytes_ps, u32 *kbits)
 {
-	return (u32)div_u64(bytes_ps * 8, 1000);
+	u64 k = div_u64(bytes_ps, 125);
+
+	if (k > U32_MAX)
+		return false;
+	*kbits = (u32)k;
+	return true;
 }
 
 /* A peak rate no port can approach, in Kbit/s: 100 Gbit/s, ten times the
@@ -127,7 +138,12 @@ static int cdx_police_rates(const struct flow_action_entry *act,
 {
 	*byte_mode = act->police.rate_bytes_ps != 0;
 	if (*byte_mode) {
-		*cir = cdx_police_bytes_to_kbits(act->police.rate_bytes_ps);
+		if (!cdx_police_bytes_to_kbits(act->police.rate_bytes_ps, cir) ||
+		    (act->police.peakrate_bytes_ps &&
+		     !cdx_police_bytes_to_kbits(act->police.peakrate_bytes_ps, pir))) {
+			NL_SET_ERR_MSG_MOD(extack, "police: rate past what the profile can express");
+			return -EOPNOTSUPP;
+		}
 		*cbs = act->police.burst;
 		/* Linux passes a frame only when it fits both of its buckets --
 		 * the rate's, `burst` deep, and the peak rate's, `mtu` deep --
@@ -140,9 +156,8 @@ static int cdx_police_rates(const struct flow_action_entry *act,
 		 * profile counts it (below). With no peak rate it does the
 		 * length check alone, refilled far faster than any port can
 		 * drain it, so only a frame longer than it misses. */
-		*pir = act->police.peakrate_bytes_ps ?
-			cdx_police_bytes_to_kbits(act->police.peakrate_bytes_ps) :
-			CDX_POLICE_UNBOUNDED_KBITS;
+		if (!act->police.peakrate_bytes_ps)
+			*pir = CDX_POLICE_UNBOUNDED_KBITS;
 		/* Linux's length check adds the Ethernet header back to the
 		 * datagram (tc ingress has already moved a VLAN tag out of the
 		 * frame). A per-flow profile counts from the IP header, so its
@@ -163,6 +178,14 @@ static int cdx_police_rates(const struct flow_action_entry *act,
 		else
 			*pbs = act->police.mtu > ETH_HLEN ? act->police.mtu - ETH_HLEN : 1;
 	} else {
+		/* 64-bit in tc as well, and in the profile's 32 bits only up
+		 * to about 4.3 billion: narrowed, a larger one would program
+		 * what is left over. The burst is tcf_police_burst_pkt()'s,
+		 * 32 bits already. */
+		if (act->police.rate_pkt_ps > U32_MAX) {
+			NL_SET_ERR_MSG_MOD(extack, "police: packet rate past what the profile can express");
+			return -EOPNOTSUPP;
+		}
 		*cir = (u32)act->police.rate_pkt_ps;
 		*pir = *cir;
 		*cbs = (u32)act->police.burst_pkt;

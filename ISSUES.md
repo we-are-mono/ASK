@@ -190,6 +190,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A481 — a tc police rate past 2^32 Kbit/s was narrowed into the profile.** `rate 4294967297kbit` metered at
+  1 Kbit/s; byte, peak and packet rates that do not fit are now refused (_:/^cdx: refuse a police rate/_).
+
 - [x] **A480 — a multicast root's early failure returned an uninitialized result.** One that read as the full bucket
   went unlogged as capacity; every way out before the add now says FAILURE (_:/^cdx: say FAILURE from a multicast root/_).
 

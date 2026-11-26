@@ -551,6 +551,39 @@ static void verbs(void)
     a = base(); a.police.rate_bytes_ps = 100;
     assert(offer(a) == -EOPNOTSUPP && plcr_attempts == tried);
 
+    /* tc's rates are 64-bit, the profile's 32: a rate whose Kbit/s do not
+     * fit is refused, never programmed as what is left over once narrowed.
+     * 2^32 + 1 Kbit/s left 1 Kbit/s, a meter that drops nearly everything. */
+    a = base(); a.police.rate_bytes_ps = (((u64)1 << 32) + 1) * 125;
+    a.police.peakrate_bytes_ps = a.police.rate_bytes_ps;
+    assert(offer(a) == -EOPNOTSUPP && plcr_attempts == tried);
+    assert(ack.msg && strstr(ack.msg, "past what the profile can express"));
+    /* Nor does a rate so large that counting it in bits wraps. */
+    a.police.rate_bytes_ps = a.police.peakrate_bytes_ps = UINT64_MAX;
+    assert(offer(a) == -EOPNOTSUPP && plcr_attempts == tried);
+    assert(ack.msg && strstr(ack.msg, "past what the profile can express"));
+    /* A peak rate past it is refused for what it is, not for being below
+     * the committed rate its leftover would be. */
+    a = base(); a.police.peakrate_bytes_ps = (((u64)1 << 32) + 1) * 125;
+    assert(offer(a) == -EOPNOTSUPP && plcr_attempts == tried);
+    assert(ack.msg && strstr(ack.msg, "past what the profile can express"));
+    /* The last rate that fits is programmed as it is. */
+    a = base();
+    a.police.rate_bytes_ps = a.police.peakrate_bytes_ps = (u64)U32_MAX * 125 + 124;
+    assert(offer(a) == 0);
+    assert(RATE(p4).committedInfoRate == U32_MAX && RATE(p4).peakOrExcessInfoRate == U32_MAX);
+    tried = plcr_attempts;
+    /* The same for a packet rate, which tc keeps in 64 bits too: 2^32 +
+     * 20000 packets a second left 20000. Its burst is 32 bits in tc. */
+    a = base(); a.police.rate_bytes_ps = 0; a.police.burst = 0; a.police.mtu = U32_MAX;
+    a.police.rate_pkt_ps = ((u64)1 << 32) + 20000; a.police.burst_pkt = 100;
+    assert(offer(a) == -EOPNOTSUPP && plcr_attempts == tried);
+    assert(ack.msg && strstr(ack.msg, "past what the profile can express"));
+    a.police.rate_pkt_ps = U32_MAX; a.police.burst_pkt = U32_MAX;
+    assert(offer(a) == 0 && RATE(p4).committedInfoRate == U32_MAX &&
+           RATE(p4).committedBurstSize == U32_MAX);
+    tried = plcr_attempts;
+
     a = base(); a.police.exceed.act_id = FLOW_ACTION_PIPE;
     assert(offer(a) == -EOPNOTSUPP && plcr_attempts == tried);
     a = base(); a.police.notexceed.act_id = FLOW_ACTION_DROP;
