@@ -754,6 +754,21 @@ dpa_bp_free(struct dpa_priv_s *priv)
 }
 EXPORT_SYMBOL(dpa_bp_free);
 
+/* Indexed, unchecked, by the 8-bit BPID of a frame descriptor or S/G entry,
+ * or of a pool being set up (dpa_bp_alloc()). Each names a pool BMan's
+ * allocator handed out, from the range the device tree seeds it with:
+ * fsl,bpid-range <32 32> (qoriq-bman-portals-sdk.dtsi), BPIDs 32-63, within
+ * the array's 64 -- bman_seed_bpid_range() does not clamp it, so a wider
+ * range there would need a bound here. FMan fills in one from its port's
+ * 6-bit BPID field, SEC the one its descriptor names, the CPU one of its own
+ * pools; a device tree names a BPID outright only for dpaa_eth_proxy.c, which
+ * no ASK device tree instantiates. Frame contents never reach the field, and
+ * no userspace has a QMan portal (FSL_USDPAA is off in every build). The one
+ * other value in use, 0xff on a transmitted frame or SEC input entry whose
+ * buffer the CPU frees, is tested for before any release that would look it
+ * up (_dpa_tx_error(), the egress ERN, cdx's dpa_ipsec_fd_drop()). A
+ * descriptor wrong in its BPID would be as wrong in its address, which every
+ * receive and release path dereferences as it stands. */
 struct dpa_bp *dpa_bpid2pool(int bpid)
 {
 	return dpa_bp_array[bpid];
