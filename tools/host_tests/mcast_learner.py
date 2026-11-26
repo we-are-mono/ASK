@@ -125,6 +125,7 @@ def test_mcast_learner(tmp_path):
             "ft_mc_flow_seen",
             "ft_mc_record",
             "ft_mc_seen_key",
+            "ft_mc_forget_group",
             "ft_mc_same_shape",
             "ft_mc_flow_find",
             "ft_mc_route_learns",
@@ -884,9 +885,15 @@ def test_the_dedup_slots_are_forgotten_whenever_an_answer_may_change():
     """
     source = flowtable_source()
     forget = "ft_mc_forget_seen();"
-    assert forget in function(source, "ft_mc_group_new"), "a membership created"
+    # A membership created, joined again with no port left, or left by the
+    # host changes its own group's answers and no other's: its group's
+    # records alone (A468).
+    for name in ("ft_mc_group_new", "ft_mc_membership"):
+        assert forget not in function(source, name), name
+    assert "ft_mc_forget_group(bridge, addr);" in function(source, "ft_mc_group_new")
+    assert function(source, "ft_mc_membership").count("ft_mc_forget_group(bridge, addr);") == 2
     assert forget in function(source, "ft_mc_route_publish"), "a route published"
-    assert forget in function(source, "ft_mc_retire"), "a flow or membership retired"
+    assert forget in function(source, "ft_mc_retire"), "a flow retired"
     # A flow that took another shape: the old shape's frames, and the kept
     # one's, are another answer now -- their own slots lapse, and nothing
     # else is forgotten, or a stream arriving in two shapes would make every

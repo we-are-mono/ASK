@@ -1124,9 +1124,29 @@ interval. A stream waits only while every slot of its set is younger than
 that, and a slot that lapses goes to the first frame that asks for it. With
 more streams than slots in one set, which the hash makes rare, each gets a
 slot within a few intervals. `/proc` counts the worker's runs as
-`mcast_passes`, and the times every record was forgotten as `mcast_forgets`:
-a new membership or one that lapses, a port's state or a device's MTU
-changing, the hook going away, each makes every stream news once more. The
+`mcast_passes`, and the times records were forgotten as `mcast_forgets`: a
+flow retired (a membership that lapses takes its flows with it), a port's
+state or a device's MTU changing, the hook going away, each makes every stream
+news once more. A membership created, joined again after its last port left,
+or left by the host forgets only its own group's records, every source of it
+or the one an (S,G) membership names: no other stream's answer changed, and a
+station cycling joins and leaves would otherwise make every stream on the
+segment news on every report. It counts in `mcast_forgets` all the same, so
+that streams × (1 + `mcast_forgets`) still bounds `mcast_observed`. A
+membership retired with no port and no host left forgets nothing; it named
+nothing already.
+
+A pass drains what the ring held when it began and no more. What the hook
+records while the pass matches is the next pass's, which the record queues, so
+a ring the hook refills as fast as the worker drains it never keeps the worker
+from deriving, retiring and installing: a listener joining is carried and a
+departed one dropped in the same pass, and memberships nothing holds are
+retired however busy the hook is. Each observation, and each membership
+change, finds the memberships it asks about in an index by bridge, VLAN and
+group, never by walking every membership the bridge keeps (A468). The index
+leaves the source out, so every (S,G) membership of a group shares one bucket:
+an IGMPv3 or MLDv2 station reporting many sources for one group fills that
+bucket alone, bounded by how far the bridge's `hash_max` lets its MDB grow. The
 rig case `flowtable_service_multicast_bridge.py::test_unwanted_streams_wake_it_once`
 interleaves 32 unjoined streams at about 1 kpps. Each is recorded once
 (`mcast_observed`), and the worker runs about once per stream rather than once

@@ -161,9 +161,12 @@ static void list_move(struct list_head *e, struct list_head *h)
 }
 #define list_entry(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
+/* Every node a walk visits, list or hash bucket, so a case can bound what one
+ * observation or one membership costs the learner. */
+static unsigned long walked;
 #define list_for_each_entry(pos, head, member) \
     for (pos = list_entry((head)->next, __typeof__(*pos), member); \
-         &pos->member != (head); \
+         &pos->member != (head) && (++walked, 1); \
          pos = list_entry(pos->member.next, __typeof__(*pos), member))
 #define list_for_each_entry_safe(pos, n, head, member) \
     for (pos = list_entry((head)->next, __typeof__(*pos), member), \
@@ -198,7 +201,8 @@ static void hash_del(struct hlist_node *n)
     ((ptr) ? list_entry(ptr, type, member) : NULL)
 #define hash_for_each_possible(name, obj, member, key) \
     for (obj = hlist_entry_safe((name)[(key) % HASH_SIZE(name)].first, __typeof__(*(obj)), member); \
-         obj; obj = hlist_entry_safe((obj)->member.next, __typeof__(*(obj)), member))
+         obj && (++walked, 1); \
+         obj = hlist_entry_safe((obj)->member.next, __typeof__(*(obj)), member))
 
 /* --- stubs ----------------------------------------------------------- */
 static LIST_HEAD(ft_mc_groups);
@@ -238,6 +242,19 @@ static struct net_device *dev_get_by_index(void *net, int ifindex)
     return NULL;
 }
 static int init_net;
+/* Any device by its index, bridges included, under RCU and holding nothing. */
+static struct net_device *netdevs[20];
+static inline struct net_device *dev_get_by_index_rcu(int *net, int ifindex)
+{
+    assert(net == &init_net);
+    for (unsigned i = 0; i < ARRAY_SIZE(netdevs); i++)
+        if (netdevs[i] && netdevs[i]->ifindex == ifindex)
+            return netdevs[i];
+    for (unsigned i = 0; i < ARRAY_SIZE(by_index); i++)
+        if (by_index[i] && by_index[i]->ifindex == ifindex)
+            return by_index[i];
+    return NULL;
+}
 
 static bool ether_addr_equal(const u8 *a, const u8 *b) { return !memcmp(a, b, ETH_ALEN); }
 static void ether_addr_copy(u8 *d, const u8 *s) { memcpy(d, s, ETH_ALEN); }
@@ -421,7 +438,16 @@ static int ft_mc_lock;
 static bool ft_mc_stopping;
 static int ft_mc_work;
 static unsigned works;
-static void mutex_lock(int *m) { assert(!*m); *m = 1; }
+/* What else runs each time the group lock is taken: a case standing for the
+ * hook, which records in softirq while the worker drains. */
+static void (*on_group_lock)(void);
+static void mutex_lock(int *m)
+{
+    assert(!*m);
+    *m = 1;
+    if (m == &ft_mc_lock && on_group_lock)
+        on_group_lock();
+}
 static void mutex_unlock(int *m) { assert(*m); *m = 0; }
 #define spin_lock_bh mutex_lock
 #define spin_unlock_bh mutex_unlock
@@ -584,9 +610,8 @@ static void no_flow_busy(void);
 static void ft_mc_hook_sync(bool want) { (void)want; no_flow_busy(); }
 #define pr_info(...) ((void)0)
 
-/* The devices the derivation asks tc about: every bridge and bridge port,
- * walked under RTNL. */
-static struct net_device *netdevs[20];
+/* The devices the derivation asks tc about, every bridge and bridge port,
+ * walked under RTNL: netdevs[], declared with the index lookups above. */
 #define for_each_netdev(net, d) \
     for (unsigned _i = ((void)(net), 0); _i < ARRAY_SIZE(netdevs); _i++) \
         if (((d) = netdevs[_i]) != NULL)
@@ -737,6 +762,9 @@ static int nft_port_dependent(int *net, const struct nft_port_probe *probe)
     return rc;
 }
 static unsigned long long ft_mc_port_probe_errors;
+/* Declared in the adapter's header, defined with the traffic half after the
+ * memberships that call it. */
+void ft_mc_forget_group(const struct net_device *bridge, const struct br_ip *addr);
 
 #include "mcast_learner.inc"
 
@@ -2706,6 +2734,110 @@ static void the_dedup_slots(void)
         b = a; b.addr.vid = 7; assert(!ft_mc_seen_eq(&a, &b));
         b = a; b.src.ip = 0x0200000a; assert(!ft_mc_seen_eq(&a, &b));
     }
+}
+
+/* A membership changing is a question about its own group's streams, and no
+ * other's: their records stand. Forgetting every record for each, as a LAN
+ * station's join and leave cycling made it, let every stream on the segment be
+ * recorded again for every report it sent (A468). */
+static void a_membership_forgets_its_own_group(void)
+{
+    const uint32_t X = 0x200007ef, Y = 0x210007ef;
+    const uint32_t S1 = 0x0100000a, S2 = 0x0200000a;
+    struct br_ip any_x = group_v4(X, 0, 0), x_s1 = group_v4(X, S1, 0);
+    struct ft_mc_seen x1 = seen_v4(&BR, &P1, X, S1, 0, false, SENDER);
+    struct ft_mc_seen x2 = seen_v4(&BR, &P1, X, S2, 0, false, SENDER);
+    struct ft_mc_seen y1 = seen_v4(&BR, &P1, Y, S1, 0, false, SENDER);
+    struct ft_mc_seen y2 = seen_v4(&BR, &P1, Y, S2, 0, false, SENDER);
+    struct ft_mc_seen *all[] = { &x1, &x2, &y1, &y2 };
+    u64 forgets;
+
+    /* A group joined: its streams, recorded while nothing named them, are
+     * news, and the other group's are not. The group's forget is counted as
+     * a whole one is: a bound on how often a stream is recorded, as the rig
+     * case takes from mcast_forgets, has to see it. */
+    reset();
+    for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
+        assert(ft_mc_record(all[i]));
+        ft_mc_drain();
+        assert(!ft_mc_record(all[i]));
+    }
+    forgets = ft_mc_forgets;
+    assert(ft_mc_membership(&BR, &P2, &any_x, true, false));
+    assert(!ft_mc_record(&y1) && !ft_mc_record(&y2));
+    assert(ft_mc_record(&x1) && ft_mc_record(&x2));
+    ft_mc_drain();
+    assert(flow(&P1, S1, 0) && flow(&P1, S2, 0) && ft_mc_flow_count == 2);
+    assert(ft_mc_forgets == forgets + 1);
+
+    /* Joined again after its last port left, before the worker retired it:
+     * the same, for the frame drained in between. */
+    reset();
+    assert(ft_mc_membership(&BR, &P2, &any_x, true, false));
+    assert(!ft_mc_membership(&BR, &P2, &any_x, false, false));
+    assert(ft_mc_record(&x1) && ft_mc_record(&y1));
+    ft_mc_drain();
+    assert(!ft_mc_flow_count && !ft_mc_record(&x1) && !ft_mc_record(&y1));
+    assert(ft_mc_membership(&BR, &P2, &any_x, true, false));
+    assert(!ft_mc_record(&y1) && ft_mc_record(&x1));
+
+    /* The host leaving the group it refused. */
+    reset();
+    assert(!ft_mc_membership(&BR, &BR, &any_x, true, true));
+    assert(ft_mc_record(&x1) && ft_mc_record(&y1));
+    ft_mc_drain();
+    assert(!ft_mc_membership(&BR, &BR, &any_x, false, true));
+    assert(!ft_mc_record(&y1) && ft_mc_record(&x1));
+
+    /* An (S,G) membership names its own source alone: the group's other
+     * sources are no more named than before. */
+    reset();
+    assert(ft_mc_record(&x1) && ft_mc_record(&x2));
+    ft_mc_drain();
+    assert(ft_mc_membership(&BR, &P2, &x_s1, true, false));
+    assert(!ft_mc_record(&x2) && ft_mc_record(&x1));
+    ft_mc_drain();
+    assert(flow(&P1, S1, 0) && !flow(&P1, S2, 0));
+
+    /* And a membership retired with no port left and no flow named by it
+     * changes no answer a recorded frame got -- it named nothing already --
+     * so nothing is forgotten for it. A flow retired still forgets them all:
+     * its place may be the one a source turned away is to take. */
+    reset();
+    assert(ft_mc_membership(&BR, &P2, &any_x, true, false));
+    assert(!ft_mc_membership(&BR, &P2, &any_x, false, false));
+    assert(ft_mc_record(&y1));
+    ft_mc_drain();
+    forgets = ft_mc_forgets;
+    pass();
+    assert(!ft_mc_count && ft_mc_forgets == forgets && !ft_mc_record(&y1));
+}
+
+/* What one observation and one membership cost, with as many memberships as
+ * a bridge keeps: a lookup in one bucket of the index by group, never a walk
+ * of every membership (A468). */
+static void a_lookup_walks_one_bucket(void)
+{
+    const uint32_t NOBODY = 0x230007ef, S = 0x0100000a;
+    struct ft_mc_seen unnamed = seen_v4(&BR, &P1, NOBODY, S, 0, false, SENDER);
+    struct br_ip late = group_v4(htonl(0xef0a0000 + 4096), 0, 0);
+    unsigned long before;
+
+    reset();
+    for (uint32_t i = 0; i < 1024; i++) {
+        struct br_ip g = group_v4(htonl(0xef0a0000 + i), 0, 0);
+
+        assert(ft_mc_membership(&BR, &P2, &g, true, false));
+    }
+    assert(ft_mc_count == 1024);
+    assert(ft_mc_record(&unnamed));
+    before = walked;
+    ft_mc_drain();
+    assert(walked - before <= 32 && !ft_mc_flow_count);
+    before = walked;
+    assert(ft_mc_membership(&BR, &P2, &late, true, false));
+    assert(walked - before <= 32 && ft_mc_count == 1025);
+    reset();
 }
 
 /* A tc command: RTNL, held around what it asks of the adapter. */
@@ -4971,6 +5103,81 @@ static void a_bridge_port_can_be_a_stack(void)
     reset();
 }
 
+/* The hook while the worker drains: each observation the drain takes off the
+ * ring finds `refill_frames` more recorded behind it -- senders varying their
+ * source at line rate, each frame a new fact once its slot has lapsed. Past
+ * REFILL_CAP observations in one pass it stops, so a drain with no end ends
+ * here and says so. */
+#define REFILL_CAP 100000
+static unsigned refill_frames, drained_in_pass, last_tail, works_at_refill;
+static bool refill_capped;
+static uint32_t refill_source;
+static void hook_refills(void)
+{
+    if (ft_mc_ring_tail == last_tail)
+        return;     /* the lock taken for something other than an observation */
+    last_tail = ft_mc_ring_tail;
+    if (++drained_in_pass > REFILL_CAP) {
+        refill_capped = true;
+        return;
+    }
+    for (unsigned i = 0; i < refill_frames; i++) {
+        struct ft_mc_seen q = seen_v4(&BR, &P3, 0x240007ef,
+                                      htonl(0x0a200000 + refill_source++), 0,
+                                      false, SENDER);
+
+        jiffies += FT_MC_REFRESH_INTERVAL;
+        ft_mc_record(&q);
+    }
+    works_at_refill = works;
+}
+
+/* A drain takes what the ring held when the pass began and no more, however
+ * fast the hook refills it, and the rest of the pass runs: a membership whose
+ * port left is retired and a flow somebody joined is installed in the same
+ * pass, and the worker queues itself for what is left. Draining until the
+ * ring was empty kept a worker the hook refilled from ever reaching them: a
+ * new listener got nothing, a departed one kept receiving, and memberships
+ * nothing held piled up (A468). */
+static void a_drain_ends_under_refill(void)
+{
+    const uint32_t PORTLESS = 0x250007ef, WANTED = 0x260007ef, S = 0x0100000a;
+    struct br_ip portless = group_v4(PORTLESS, 0, 0), wanted = group_v4(WANTED, 0, 0);
+    struct ft_mc_flow *f;
+    unsigned a0, held;
+
+    reset();
+    ft_mc_filtered = bridge_hooked = false;
+    assert(ft_mc_membership(&BR, &P2, &portless, true, false));
+    assert(!ft_mc_membership(&BR, &P2, &portless, false, false));
+    assert(ft_mc_membership(&BR, &P2, &wanted, true, false));
+    answer(&P1, S, 0, 0, 1, &P2);
+    see(seen_v4(&BR, &P1, WANTED, S, 0, false, SENDER));
+    f = flow(&P1, S, 0);
+    assert(f && f->stale && !f->hw && ft_mc_count == 2);
+    /* A ring full of streams nobody joined, and the hook refilling it. */
+    for (uint32_t i = 0; i < FT_MC_RING - 1; i++) {
+        struct ft_mc_seen q = seen_v4(&BR, &P3, 0x240007ef, htonl(0x0a1f0000 + i),
+                                      0, false, SENDER);
+
+        assert(ft_mc_record(&q));
+    }
+    held = (ft_mc_ring_head + FT_MC_RING - ft_mc_ring_tail) % FT_MC_RING;
+    refill_frames = 2;
+    refill_capped = false;
+    drained_in_pass = 0;
+    last_tail = ft_mc_ring_tail;
+    on_group_lock = hook_refills;
+    a0 = adds;
+    ft_mc_work_fn(NULL);
+    on_group_lock = NULL;
+    assert(!refill_capped && drained_in_pass == held);
+    assert(ft_mc_count == 1 && only_group()->addr.dst.ip4 == WANTED);
+    assert(f->hw && adds == a0 + 1);
+    assert(ft_mc_ring_head != ft_mc_ring_tail && works > works_at_refill);
+    reset();
+}
+
 int main(void)
 {
     /* Until the routed learner first says where its VIFs are, they may be
@@ -4984,8 +5191,11 @@ int main(void)
     the_vlan_a_flow_arrives_in();
     one_stream_both_learners();
     the_dedup_slots();
+    a_membership_forgets_its_own_group();
+    a_lookup_walks_one_bucket();
     devices_and_bridges_change();
     the_worker_records_what_the_drain_replays();
+    a_drain_ends_under_refill();
     a_stream_nobody_wants_is_dropped_in_hardware();
     a_discard_gives_its_id_to_a_listener();
     the_discard_that_saves_least_gives_way();

@@ -1096,6 +1096,12 @@ extern bool ft_mc_recheck;
 extern bool ft_mc_filtered;
 extern bool ft_mc_brnf;
 extern struct list_head ft_mc_routes;
+/* The memberships by (bridge, VLAN, group), whatever source: what a flow and
+ * an observation find theirs by. Sized for a bridge's default MDB bound
+ * (hash_max, 4096 entries) at a few to a bucket. */
+#define FT_MC_GROUP_BITS	10
+extern DECLARE_HASHTABLE(ft_mc_group_index, FT_MC_GROUP_BITS);
+u32 ft_mc_group_key(const struct net_device *bridge, const struct br_ip *addr);
 u32 ft_mc_link_mtu(const struct net_device *dev, u8 family);
 void ft_mc_kick_all(void);
 bool ft_mc_link_local(const struct br_ip *addr);
@@ -1138,6 +1144,7 @@ extern u64 ft_mc_observed, ft_mc_dropped, ft_mc_deferred, ft_mc_hook_errors;
 extern u64 ft_mc_passes, ft_mc_forgets;
 extern bool ft_mc_hooked;
 void ft_mc_forget_seen(void);
+void ft_mc_forget_group(const struct net_device *bridge, const struct br_ip *addr);
 bool ft_mc_flow_capped(const struct ft_mc_flow *f);
 unsigned int ft_mc_parked(void);
 void ft_mc_supersede(const struct ft_mc_seen *seen);

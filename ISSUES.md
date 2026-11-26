@@ -199,6 +199,9 @@ result independently of those temporary files.
 - [x] **A310 — cdx's clsact police/DSCP block callbacks could outlive the module, on a failed init or an unload.** tc
   is served only once init can no longer fail, and each bound callback pins the module (_:/^cdx: let no tc filter/_).
 
+- [x] **A468 — LAN join/leave churn plus distinct-source multicast held the bridged worker in its drain.** A pass drains
+  what the ring held; a membership forgets only its group's slots (_:/^cdx: keep the bridged learner deciding/_).
+
 - [x] **A467 — past its cap the routed learner re-dumped every MFC entry under RTNL after each retirement.** Groups
   indexed by entry, a capped resync once per 5 s, other tables unfollowed, 2048 events a run (_:/^cdx: bound what a daemon/_).
 

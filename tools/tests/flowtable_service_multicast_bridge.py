@@ -649,13 +649,15 @@ async def test_yields_to_a_netdev_chain(
 UNWANTED, UNWANTED_ROUNDS = 32, 40
 # What else the segment sends the hook in a window: a handful of streams.
 BACKGROUND = 16
-# Every record is forgotten now and then by design (mcast_forgets): a new
-# membership on the segment or one that lapses, a port's state, a device's
-# MTU, each makes every stream news once more. A window that touches proves
-# nothing, and the streams are run again under groups of their own; one the
-# test's own learning caused would touch every attempt. Within a touched
-# window the counts still scale with the forgettings, and more than FORGETS
-# of them is a storm.
+# Every record is forgotten now and then by design (mcast_forgets): a flow
+# retired -- a membership on the segment lapsing takes its flows -- a port's
+# state, a device's MTU, each makes every stream news once more; a new
+# membership forgets only its own group's, counted the same, so the bounds
+# below still see every stream it lets be recorded again. A window that
+# touches proves nothing, and the streams are run again under groups of their
+# own; one the test's own learning caused would touch every attempt. Within a
+# touched window the counts still scale with the forgettings, and more than
+# FORGETS of them is a storm.
 ATTEMPTS, FORGETS = 3, 2
 
 

@@ -37,12 +37,15 @@ DEFINE_SPINLOCK(ft_mc_ring_lock);
  * That makes them a promise as well as a filter: the same frame is not
  * recorded again, however long the stream runs, until the slots are forgotten
  * or its slot goes to another fact. So they are forgotten (ft_mc_forget_seen())
- * whenever the answer a recorded frame got may have changed -- a membership or
- * a route created that could now name it, a flow retired, an entry taken out
- * of hardware -- and at no other time: forgetting them after every drain would
- * record every frame of a stream that never installs. A change that concerns
- * one fact supersedes its slot alone (ft_mc_supersede()). A cleared slot names
- * ifindex zero, which no frame arrives on.
+ * whenever the answer a recorded frame got may have changed -- a route created
+ * that could now name it, a flow retired, an entry taken out of hardware --
+ * and at no other time: forgetting them after every drain would record every
+ * frame of a stream that never installs. A membership created, joined again
+ * or left by the host forgets its own group's alone (ft_mc_forget_group()),
+ * since no other stream's answer changes: a station cycling joins and leaves
+ * would otherwise make every stream on the segment news on every report. A
+ * change that concerns one fact supersedes its slot alone (ft_mc_supersede()).
+ * A cleared slot names ifindex zero, which no frame arrives on.
  *
  * A fact is kept in one set of slots, chosen by a seeded hash of its stream,
  * and takes a free slot there or the one recorded longest ago -- but only one
@@ -66,8 +69,10 @@ struct ft_mc_seen_slot {
 };
 static struct ft_mc_seen_slot ft_mc_last[FT_MC_SEEN_SETS][FT_MC_SEEN_WAYS];
 u64 ft_mc_observed, ft_mc_dropped, ft_mc_deferred, ft_mc_hook_errors;
-/* Runs of the worker, and how often every slot was forgotten: each makes
- * every stream news again on its next frame. */
+/* Runs of the worker, and how often slots were forgotten, every one or one
+ * group's (ft_mc_forget_group()): each makes the streams it forgot news again
+ * on their next frame, so a bound on how often a stream is recorded counts
+ * both. */
 u64 ft_mc_passes, ft_mc_forgets;
 bool ft_mc_hooked;
 static DEFINE_MUTEX(ft_mc_hook_lock);
@@ -548,6 +553,38 @@ static void ft_mc_seen_key(const struct ft_mc_seen *seen, struct br_ip *key)
 		key->src.ip4 = seen->src.ip;
 }
 
+/* Let the next frame of each of a group's streams on a bridge VLAN be recorded
+ * again, and no other's: what a membership of it being created, joined again
+ * or left by the host may answer differently. Every source for a membership
+ * of any, or only the one an (S,G) membership names, which is the only one it
+ * names. The group's streams can be in any set -- their ports and sources
+ * hash apart -- so every slot is looked at, under the ring's lock as the hook
+ * takes it, and counted in mcast_forgets as a whole forget is. Called with
+ * ft_mc_lock held, after the change is on the lists. */
+void ft_mc_forget_group(const struct net_device *bridge, const struct br_ip *addr)
+{
+	bool any = !memchr_inv(&addr->src, 0, sizeof(addr->src));
+	unsigned int set, way;
+	struct br_ip key;
+
+	lockdep_assert_held(&ft_mc_lock);
+	spin_lock_bh(&ft_mc_ring_lock);
+	for (set = 0; set < FT_MC_SEEN_SETS; set++)
+		for (way = 0; way < FT_MC_SEEN_WAYS; way++) {
+			struct ft_mc_seen_slot *s = &ft_mc_last[set][way];
+
+			if (!s->seen.in_ifindex ||
+			    s->seen.bridge_ifindex != bridge->ifindex ||
+			    !ft_mc_same_vlan_group(&s->seen.addr, addr))
+				continue;
+			ft_mc_seen_key(&s->seen, &key);
+			if (any || !memcmp(&key.src, &addr->src, sizeof(key.src)))
+				memset(s, 0, sizeof(*s));
+		}
+	WRITE_ONCE(ft_mc_forgets, ft_mc_forgets + 1);
+	spin_unlock_bh(&ft_mc_ring_lock);
+}
+
 static bool ft_mc_same_shape(const struct ft_mc_stream *shape,
 			     const struct ft_mc_seen *seen)
 {
@@ -590,16 +627,29 @@ static bool ft_mc_route_learns(const struct ft_mc_route *r,
  * A (*,G) membership names any source and an (S,G) one -- which an IGMPv3
  * report produces -- only its own; either is only a reason to ask, and the
  * bridge's answer decides what the flow is. A route names its own source;
- * see ft_mc_route_learns(). */
+ * see ft_mc_route_learns().
+ *
+ * The memberships are asked through their index, as many as the bridge keeps
+ * and asked on every frame drained (A468). It is keyed on the bridge itself,
+ * found by the index the frame named; the pointer is only compared with the
+ * ones the memberships and routes pin, which a bridge they pin keeps from
+ * being reused, so it need not be held past the lookup. A bridge gone from
+ * init_net since the frame names nothing. */
 static struct net_device *ft_mc_namer(const struct br_ip *key, int bridge_ifindex)
 {
 	const struct ft_mc_group *g;
 	const struct ft_mc_route *r;
+	struct net_device *bridge;
 
 	lockdep_assert_held(&ft_mc_lock);
-	list_for_each_entry(g, &ft_mc_groups, list) {
-		if (g->bridge->ifindex != bridge_ifindex ||
-		    (!g->ports && !g->host) ||
+	rcu_read_lock();
+	bridge = dev_get_by_index_rcu(&init_net, bridge_ifindex);
+	rcu_read_unlock();
+	if (!bridge)
+		return NULL;
+	hash_for_each_possible(ft_mc_group_index, g, index,
+			       ft_mc_group_key(bridge, key)) {
+		if (g->bridge != bridge || (!g->ports && !g->host) ||
 		    !ft_mc_same_vlan_group(&g->addr, key))
 			continue;
 		if (!memchr_inv(&g->addr.src, 0, sizeof(g->addr.src)) ||
@@ -607,8 +657,7 @@ static struct net_device *ft_mc_namer(const struct br_ip *key, int bridge_ifinde
 			return g->bridge;
 	}
 	list_for_each_entry(r, &ft_mc_routes, list)
-		if (r->bridge && r->bridge->ifindex == bridge_ifindex &&
-		    ft_mc_route_learns(r, key))
+		if (r->bridge == bridge && ft_mc_route_learns(r, key))
 			return r->bridge;
 	return NULL;
 }
@@ -624,7 +673,8 @@ static bool ft_mc_source_named(const struct net_device *bridge,
 	const struct ft_mc_route *r;
 
 	lockdep_assert_held(&ft_mc_lock);
-	list_for_each_entry(g, &ft_mc_groups, list)
+	hash_for_each_possible(ft_mc_group_index, g, index,
+			       ft_mc_group_key(bridge, key))
 		if (g->bridge == bridge && (g->ports || g->host) &&
 		    ft_mc_same_vlan_group(&g->addr, key) &&
 		    memchr_inv(&g->addr.src, 0, sizeof(g->addr.src)) &&
@@ -646,7 +696,8 @@ static bool ft_mc_host_joined(const struct net_device *bridge,
 	const struct ft_mc_group *g;
 
 	lockdep_assert_held(&ft_mc_lock);
-	list_for_each_entry(g, &ft_mc_groups, list)
+	hash_for_each_possible(ft_mc_group_index, g, index,
+			       ft_mc_group_key(bridge, key))
 		if (g->bridge == bridge && g->host &&
 		    ft_mc_same_vlan_group(&g->addr, key))
 			return true;
@@ -722,7 +773,8 @@ static void ft_mc_in_refused(const struct net_device *bridge,
 
 	lockdep_assert_held(&ft_mc_lock);
 	ft_mc_refused++;
-	list_for_each_entry(g, &ft_mc_groups, list)
+	hash_for_each_possible(ft_mc_group_index, g, index,
+			       ft_mc_group_key(bridge, key))
 		if (g->bridge == bridge && (g->ports || g->host) &&
 		    ft_mc_same_vlan_group(&g->addr, key) &&
 		    (!memchr_inv(&g->addr.src, 0, sizeof(g->addr.src)) ||

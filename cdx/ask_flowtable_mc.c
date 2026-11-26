@@ -141,9 +141,11 @@ u32 ft_mc_link_mtu(const struct net_device *dev, u8 family)
 
 LIST_HEAD(ft_mc_groups);
 /* The memberships by (bridge, VLAN, group), for what a flow asks of them on
- * every retirement pass: as many memberships as the bridge keeps, and walking
- * them all for each flow made every pass flows x memberships. */
-static DEFINE_HASHTABLE(ft_mc_group_index, 8);
+ * every retirement pass, and an observation and a membership change on every
+ * frame and report: as many memberships as the bridge keeps, and walking them
+ * all for each made every pass flows x memberships, and every frame a walk of
+ * them all (A468). */
+DEFINE_HASHTABLE(ft_mc_group_index, FT_MC_GROUP_BITS);
 LIST_HEAD(ft_mc_flows);
 DEFINE_MUTEX(ft_mc_lock);
 unsigned int ft_mc_count, ft_mc_flow_count, ft_mc_installed;
@@ -240,8 +242,11 @@ bool ft_mc_same_vlan_group(const struct br_ip *a, const struct br_ip *b)
 }
 
 /* The ft_mc_group_index key of a bridge VLAN's group: what
- * ft_mc_same_vlan_group() compares, and the bridge, under the adapter's seed. */
-static u32 ft_mc_group_key(const struct net_device *bridge, const struct br_ip *addr)
+ * ft_mc_same_vlan_group() compares, and the bridge, under the adapter's seed.
+ * No source, so every (S,G) membership of a group shares one bucket: an
+ * IGMPv3 or MLDv2 station reporting many sources for one group fills that
+ * bucket alone, as far as the bridge's hash_max lets its MDB grow. */
+u32 ft_mc_group_key(const struct net_device *bridge, const struct br_ip *addr)
 {
 	u32 key[2 + sizeof(addr->dst) / sizeof(u32)];
 
@@ -276,12 +281,16 @@ static bool ft_mc_same_group(const struct ft_mc_group *g,
 	return g->bridge == bridge && !memcmp(&g->addr, addr, sizeof(*addr));
 }
 
+/* The membership of exactly this (bridge, VLAN, group, source), from the
+ * index: one bucket, however many memberships the bridge keeps. Called with
+ * ft_mc_lock held. */
 static struct ft_mc_group *ft_mc_find(const struct net_device *bridge,
 				      const struct br_ip *addr)
 {
 	struct ft_mc_group *g;
 
-	list_for_each_entry(g, &ft_mc_groups, list)
+	hash_for_each_possible(ft_mc_group_index, g, index,
+			       ft_mc_group_key(bridge, addr))
 		if (ft_mc_same_group(g, bridge, addr))
 			return g;
 	return NULL;
@@ -1106,7 +1115,6 @@ static bool ft_mc_retire(struct list_head *dead, struct list_head *gone)
 		hash_del(&g->index);
 		list_move(&g->list, dead);
 		ft_mc_count--;
-		retired = true;
 	}
 	list_for_each_entry_safe(f, ftmp, &ft_mc_flows, list) {
 		/* Nothing names a stream its last listener left, but it may
@@ -1130,9 +1138,13 @@ static bool ft_mc_retire(struct list_head *dead, struct list_head *gone)
 		ft_mc_flow_count--;
 		retired = true;
 	}
-	/* A frame recorded against what just went -- a flow whose ingress
-	 * left, a membership that named it -- may be one a new flow is to be
-	 * learned from, so it may be recorded again. */
+	/* A frame recorded against a flow that just went -- its ingress left,
+	 * or nothing names it -- may be one a new flow is to be learned from,
+	 * and the place it held one a source turned away at a cap is to take,
+	 * so every frame may be recorded again. A membership that went had no
+	 * port and no host left, which named nothing already: it changes no
+	 * answer a frame got, and a station's join and leave cycling retires
+	 * one every pass (A468). */
 	if (retired)
 		ft_mc_forget_seen();
 	return more;
@@ -1189,8 +1201,8 @@ static struct ft_mc_group *ft_mc_group_new(struct net_device *bridge,
 	/* A frame of this group recorded before the membership existed was
 	 * named by nothing; it is worth recording again now that something
 	 * names it. The MDB add is deferred, so that order is the ordinary
-	 * one. */
-	ft_mc_forget_seen();
+	 * one. Only this group's: nothing else's answer has changed. */
+	ft_mc_forget_group(bridge, addr);
 	return g;
 }
 
@@ -1219,7 +1231,7 @@ static bool ft_mc_membership(struct net_device *bridge, struct net_device *port,
 	 * nothing either, and has to be recorded again once it names flows. */
 	named = g && (g->ports || g->host);
 	if (g && adding && !named)
-		ft_mc_forget_seen();
+		ft_mc_forget_group(bridge, addr);
 
 	if (host) {
 		/* A host membership carries no port of its own; it says the
@@ -1237,7 +1249,7 @@ static bool ft_mc_membership(struct net_device *bridge, struct net_device *port,
 			 * the group may be one a flow is learned from now. */
 			if (g && g->host) {
 				g->host = false;
-				ft_mc_forget_seen();
+				ft_mc_forget_group(bridge, addr);
 			}
 			return false;
 		}
@@ -1820,19 +1832,27 @@ static bool ft_mc_key_contested(const struct ft_mc_flow *f)
 	return false;
 }
 
-/* Take what the hook observed, oldest first. Called by the worker with no lock
- * held; each observation is taken under the ring's lock and matched under
- * ft_mc_lock. */
-static void ft_mc_drain(void)
+/* Take what the hook observed before this pass began, oldest first, and no
+ * more. Called by the worker with no lock held; each observation is taken
+ * under the ring's lock and matched under ft_mc_lock, which is let go of
+ * between them, so the hook goes on recording meanwhile -- faster than they
+ * are matched, given streams enough and memberships changing under them.
+ * Drained until it was empty, a ring the hook kept refilling held the worker
+ * here for as long as the traffic lasted, with nothing derived, retired or
+ * installed (A468). What the hook records meanwhile is the next pass's, which
+ * its record queued; returns whether there is any, for the worker to queue
+ * that pass itself too. Only the worker takes from the ring. */
+static bool ft_mc_drain(void)
 {
 	struct ft_mc_seen seen;
+	unsigned int held;
+	bool more;
 
-	for (;;) {
+	spin_lock_bh(&ft_mc_ring_lock);
+	held = (ft_mc_ring_head + FT_MC_RING - ft_mc_ring_tail) % FT_MC_RING;
+	spin_unlock_bh(&ft_mc_ring_lock);
+	while (held--) {
 		spin_lock_bh(&ft_mc_ring_lock);
-		if (ft_mc_ring_head == ft_mc_ring_tail) {
-			spin_unlock_bh(&ft_mc_ring_lock);
-			break;
-		}
 		seen = ft_mc_ring[ft_mc_ring_tail];
 		ft_mc_ring_tail = (ft_mc_ring_tail + 1) % FT_MC_RING;
 		spin_unlock_bh(&ft_mc_ring_lock);
@@ -1842,6 +1862,10 @@ static void ft_mc_drain(void)
 			ft_mc_observe(&seen);
 		mutex_unlock(&ft_mc_lock);
 	}
+	spin_lock_bh(&ft_mc_ring_lock);
+	more = ft_mc_ring_head != ft_mc_ring_tail;
+	spin_unlock_bh(&ft_mc_ring_lock);
+	return more;
 }
 
 /* Give a group id to a stream somebody wants: an add of `family` that
@@ -1935,7 +1959,7 @@ bool ft_mc_evict_discard(u8 family)
  */
 static void ft_mc_work_fn(struct work_struct *work)
 {
-	bool want_hook, told, derive = false, filtered, brnf, first, more;
+	bool want_hook, told, derive = false, filtered, brnf, first, more, recorded;
 	struct ft_mc_group *g, *gtmp;
 	struct ft_mc_flow *f, *ftmp;
 	struct ft_mc_route *r;
@@ -1986,7 +2010,9 @@ static void ft_mc_work_fn(struct work_struct *work)
 		mutex_unlock(&ft_mc_lock);
 	}
 
-	ft_mc_drain();
+	/* What the hook recorded before this pass, and no more: the rest of it
+	 * runs whatever the hook records meanwhile. */
+	recorded = ft_mc_drain();
 
 	/* Ask the bridge about every flow whose answer may have changed. The
 	 * snapshot and the VLAN lookups need RTNL, taken before ft_mc_lock as
@@ -2332,6 +2358,9 @@ static void ft_mc_work_fn(struct work_struct *work)
 		ft_mc_hook_sync(want_hook);
 	else
 		ft_mc_hook_sync(false);
+	/* What the hook recorded while this pass drained is the next one's. */
+	if (recorded && !READ_ONCE(ft_mc_stopping))
+		schedule_work(&ft_mc_work);
 	/* The refresh runs while any flow exists; see ft_mc_refresh_fn(). */
 	if (READ_ONCE(ft_mc_flow_count) && !READ_ONCE(ft_mc_stopping))
 		schedule_delayed_work(&ft_mc_refresh, FT_MC_REFRESH_INTERVAL);
