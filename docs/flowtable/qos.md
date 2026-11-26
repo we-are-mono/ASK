@@ -2990,9 +2990,15 @@ rate limiter no ESP one either, nor one an SA decrypts, which arrives as ESP
 (a flower meter does keep that one out). One arriving through a tunnel arrives
 as the outer packet, which neither meters in hardware, so either keeps it out.
 A bridged pair, a multicast group or another protocol's direction, which they
-do not meter whole, stays in software under them. A police filter is sampled
-at admission, like the mark. `tc_refused` and `tc_invalidations` in
-`/proc/ask_flowtable/stats` count what software shaping kept out.
+do not meter whole, stays in software under them. WireGuard's offload follows
+the same answers, and a port's netdev chains with them: it seals onto no port
+tc or a netdev chain runs on as it sends, hands a peer's datagrams to the
+port's own receive while either runs on what the port receives, and forwards
+a decrypted packet itself only while nothing runs ahead of the flowtable on
+the WireGuard device -- SQM on a DHCP WAN shapes its tunnels both ways. A
+police filter is sampled at admission, like the mark. `tc_refused` and
+`tc_invalidations` in `/proc/ask_flowtable/stats` count what software shaping
+kept out.
 
 **Capacity is read from the adapter, not derived.** A consumer deciding per
 device whether a limit goes to hardware or stays in software -- and saying

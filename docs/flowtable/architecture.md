@@ -457,8 +457,9 @@ tc cannot be asked where admission decides, inside the backend transaction
 (see the lock ordering below), and a refused direction is offered again about
 once a second for as long as it carries traffic, which under SQM is every
 upload. So a worker (`ask_flowtable_tc.c`) asks every device under RTNL, about
-once a second while a binding or a bridged pair exists and at once when a
-binding appears, and publishes the ones with something to say through RCU.
+once a second while a binding, a bridged pair, a translation client or a
+registered WireGuard device exists and at once when a binding or a WireGuard
+device appears, and publishes the ones with something to say through RCU.
 Admission reads it before RTNL for the devices an offer names -- refused there
 as an MTU refusal is, counted in `rejects` and `tc_refused`, never `busy`,
 retiring nothing -- and after the walk for every device the walk crossed. An
@@ -485,6 +486,27 @@ below them, every filter counted: no flower profile is bound to a pair, and the
 port's rate limiter meets only a pair's TCP, UDP and ESP frames. Both multicast
 learners ask tc themselves, outside the transaction, so a qdisc that shapes now
 keeps a group in software as a filter did (refused-tc).
+
+cdx's WireGuard fast path decides each frame in softirq, and reads the same
+answers for the DPAA ports it uses: the worker hands cdx every device's answer
+each pass (`cdx_wg_tc_note()`, `cdx_wg_tc_publish()`), A462. The seal and the
+decrypted-inner forward put frames straight on a port's forwarding queues, so a
+port tc runs on as it sends keeps both on the slow path (`cdx_wg_can_tx()`), and
+so does a netdev chain on the port's egress, which cdx reads off the port per
+frame. A steered peer datagram is taken off the port's receive queue, past its
+tc ingress, so while tc runs anything on what the port receives -- every filter
+counts, a steer being no routed direction -- or a netdev chain hooks its
+ingress beside ASK's own flowtable (`nf_flow_table_ingress_chains()`), it goes
+to the port's own receive (`cdx_wg_rx_tc()`). The raw forward stands in for the
+WireGuard device's whole receive path, so the device has a flowtable to forward
+by only while no generic XDP program, no tc and no netdev chain runs ahead of
+the table's hook (`nf_flow_table_ingress()`, patch 180). No answer stands --
+and the fast path uses no port, either way -- before the first pass, for a port
+the last pass did not note, and once the sample is forgotten: nothing left to
+use it, no memory for a pass, or the adapter unloading (`cdx_wg_tc_forget()`).
+With SQM on the WAN this keeps every upload frame of a tunnel on the seal's
+copying slow path: admission judges a direction up to the WireGuard device and
+cannot name the port WireGuard will seal it out of (`cdx_wg_seal_slow()`).
 
 What remains:
 

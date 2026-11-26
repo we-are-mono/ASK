@@ -17,10 +17,10 @@
  * upload, for its whole life.
  *
  * So this worker asks for them, about once a second while a binding, a
- * bridged pair or a translation client could use the answer, under RTNL taken
- * as the multicast workers take it -- waiting for it, and holding nothing of
- * this module's while it walks -- and publishes the devices with something to
- * say through RCU.
+ * bridged pair, a translation client or a WireGuard device could use the
+ * answer, under RTNL taken as the multicast workers take it -- waiting for
+ * it, and holding nothing of this module's while it walks -- and publishes
+ * the devices with something to say through RCU.
  * Admission reads it before RTNL for the devices an offer names, and after the
  * path walk for every device the walk crossed; the counter pass and an
  * installed direction's offers read it again for those. A device whose answer
@@ -34,6 +34,16 @@
  * and a bridged pair refused lately is asked again by its next frame. The
  * multicast learners ask tc for themselves, outside the transaction, and are
  * woken to.
+ *
+ * cdx's WireGuard fast path reads it too. It sends sealed frames and decrypted
+ * packets straight onto a DPAA port's forwarding queues, and takes a peer's
+ * datagrams off the port's receive queue, past every qdisc and tc filter on
+ * the port, deciding each frame in softirq. So each pass hands cdx every
+ * device's answer (cdx_wg_tc_note(), cdx_wg_tc_publish()), and cdx keeps the
+ * fast path off a port tc runs on in software, and off every port once the
+ * sample is forgotten (cdx_wg_tc_forget()) -- nothing left to use it, no
+ * memory for a pass, unload: it never goes on by a "no tc" nothing is asking
+ * any more. The netdev chains on a port it asks of the port itself.
  *
  * Two costs are accepted. The retire scan walks every installed direction
  * with bottom halves off, under ft_watch_lock, but only after an answer
@@ -198,11 +208,22 @@ static void ft_tc_retire(void)
 	spin_unlock_bh(&ft_watch_lock);
 }
 
-/* A binding, a bridged pair, or a translation client, whose sessions are
- * admitted against the sample with no binding at all. */
+/* The answer as cdx's WireGuard fast path reads it of a port. A steered
+ * datagram is no routed direction, to which alone a flower police profile is
+ * bound (cdx_police_reaches()), so every filter on the way in counts. */
+static unsigned int ft_tc_wg(u8 soft)
+{
+	return (soft & FT_TC_TX ? CDX_WG_TC_TX : 0) |
+	       (soft & (FT_TC_RX | FT_TC_RX_L4 | FT_TC_RX_ESP) ? CDX_WG_TC_RX : 0);
+}
+
+/* A binding, a bridged pair, a translation client, whose sessions are
+ * admitted against the sample with no binding at all, or a WireGuard device
+ * registered with cdx, whose fast path asks cdx's copy of it of every frame. */
 static bool ft_tc_wanted(void)
 {
-	return READ_ONCE(ft_bound) || ft_l2_paired() || READ_ONCE(ft_xlat_active);
+	return READ_ONCE(ft_bound) || ft_l2_paired() || READ_ONCE(ft_xlat_active) ||
+	       READ_ONCE(ft_wg_registered);
 }
 
 static void ft_tc_workfn(struct work_struct *work)
@@ -217,8 +238,10 @@ static void ft_tc_workfn(struct work_struct *work)
 	if (!ft_tc_wanted()) {
 		/* Nothing could use an answer, and nothing asks again until
 		 * something could: forget this one rather than let it go stale
-		 * under the next binding. Admission waits for a fresh one. */
+		 * under the next binding. Admission waits for a fresh one, and
+		 * so does the WireGuard fast path. */
 		RCU_INIT_POINTER(ft_tc_sample, NULL);
+		cdx_wg_tc_forget();
 		if (old)
 			kfree_rcu(old, rcu);
 		return;
@@ -228,8 +251,12 @@ static void ft_tc_workfn(struct work_struct *work)
 		n++;
 	new = kzalloc(struct_size(new, dev, n), GFP_KERNEL);
 	if (!new) {
-		/* The last answer stands, and the next pass asks again. */
+		/* The last answer stands for admission, and the next pass asks
+		 * again. Not for the WireGuard fast path, which decides every
+		 * frame by it and would go on by it for as long as memory stays
+		 * short: it keeps off every port until a pass is published. */
 		rtnl_unlock();
+		cdx_wg_tc_forget();
 		goto again;
 	}
 	for_each_netdev(&init_net, dev) {
@@ -257,8 +284,12 @@ static void ft_tc_workfn(struct work_struct *work)
 			new->dev[new->n++] = (struct ft_tc_dev){
 				.dev = dev, .ifindex = dev->ifindex, .soft = soft,
 			};
+		/* Every device, the ones with nothing to say too: a port no
+		 * pass noted is one cdx keeps the fast path off. */
+		cdx_wg_tc_note(dev, ft_tc_wg(soft));
 	}
 	rcu_assign_pointer(ft_tc_sample, new);
+	cdx_wg_tc_publish();
 	rtnl_unlock();
 	if (old)
 		kfree_rcu(old, rcu);
@@ -277,16 +308,17 @@ again:
 		queue_delayed_work(system_unbound_wq, &ft_tc_work, FT_TC_INTERVAL);
 }
 
-/* A binding appeared: a sample now, rather than at the next interval, and the
- * passes from there on. Any context. */
+/* A binding, or a WireGuard registration, appeared: a sample now, rather than
+ * at the next interval, and the passes from there on. Any context. */
 void ft_tc_kick(void)
 {
 	mod_delayed_work(system_unbound_wq, &ft_tc_work, 0);
 }
 
 /* Unload, before the learners' own exits: the worker kicks them. Disabled, so
- * a binding made from here on queues nothing. Readers after this find
- * nothing known, and refuse. */
+ * a binding or a WireGuard registration made from here on queues nothing.
+ * Readers after this find nothing known, and refuse, the WireGuard fast path
+ * in cdx, which outlives this module, among them. */
 void ft_tc_exit(void)
 {
 	struct ft_tc_sample *old;
@@ -294,6 +326,7 @@ void ft_tc_exit(void)
 	disable_delayed_work_sync(&ft_tc_work);
 	old = rcu_dereference_protected(ft_tc_sample, true);
 	RCU_INIT_POINTER(ft_tc_sample, NULL);
+	cdx_wg_tc_forget();
 	if (old)
 		kfree_rcu(old, rcu);
 }

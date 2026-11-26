@@ -1,8 +1,9 @@
 /* The tc sample's worker (cdx/ask_flowtable_tc.c), compiled whole from the
  * production source over stub devices: what it publishes, which installed
- * directions it retires, and what it tells the bridged learner as a device's
- * answer tightens or loosens. tc itself is a per-device answer a case sets;
- * mroute_tc.c tests the walk that gives it. */
+ * directions it retires, what it tells the bridged learner as a device's
+ * answer tightens or loosens, and what it tells cdx's WireGuard fast path.
+ * tc itself is a per-device answer a case sets; mroute_tc.c tests the walk
+ * that gives it. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -14,7 +15,8 @@
 typedef uint8_t u8;
 typedef long long atomic64_t;
 #define BIT(n) (1U << (n))
-/* FT_TC_* and CDX_POLICE_*, as the adapter's headers define them. */
+/* FT_TC_*, CDX_POLICE_* and CDX_WG_TC_*, as the adapter's headers define
+ * them. */
 #include "tc_sample_bits.inc"
 #define HZ 100
 #define GFP_KERNEL 0
@@ -196,6 +198,57 @@ void ft_l2_refusals_reset(void)
 void ft_mc_kick_all(void) { mc_kicks++; }
 void ft_mr_kick(void) { mr_kicks++; }
 
+/* cdx's WireGuard fast path, which sends from a port's queues and receives
+ * from the port past every qdisc and tc filter: the worker tells it each
+ * device's answer, under RTNL and no lock of the adapter's, publishes the
+ * pass, and forgets it when the sample goes. And whether a WireGuard device
+ * is registered, whose fast path reads that answer with nothing bound. */
+unsigned int ft_wg_registered;
+#define NDEV (sizeof(devices) / sizeof(devices[0]))
+static unsigned wg_noted[NDEV];
+static bool wg_noted_now[NDEV], wg_standing;
+static unsigned wg_notes, wg_publishes, wg_forgets;
+void cdx_wg_tc_note(const struct net_device *dev, unsigned int tc);
+void cdx_wg_tc_publish(void);
+void cdx_wg_tc_forget(void);
+void cdx_wg_tc_note(const struct net_device *dev, unsigned int tc)
+{
+    assert(rtnl && !ft_watch_lock && !ft_l2_lock && !rcu_depth);
+    for (unsigned i = 0; i < NDEV; i++)
+        if (devices[i] == dev) {
+            assert(!wg_noted_now[i]);
+            wg_noted_now[i] = true;
+            wg_noted[i] = tc;
+            wg_notes++;
+            return;
+        }
+    assert(!"a device the pass did not walk");
+}
+void cdx_wg_tc_publish(void)
+{
+    assert(rtnl && !ft_watch_lock && !ft_l2_lock && !rcu_depth);
+    /* Every device of the pass noted, the ones tc runs nothing on too: a
+     * port no pass noted is one cdx knows nothing of. */
+    for (unsigned i = 0; i < NDEV; i++)
+        assert(wg_noted_now[i]);
+    wg_publishes++;
+    wg_standing = true;
+}
+void cdx_wg_tc_forget(void)
+{
+    assert(!rtnl);
+    wg_forgets++;
+    wg_standing = false;
+}
+
+static unsigned noted(const struct net_device *dev)
+{
+    for (unsigned i = 0; i < NDEV; i++)
+        if (devices[i] == dev)
+            return wg_noted[i];
+    abort();
+}
+
 #include "tc_sample.inc"
 
 /* ---- cases ---------------------------------------------------------------- */
@@ -220,6 +273,8 @@ static void pass(void)
     assert(ft_tc_work.queued);
     ft_tc_work.queued = false;
     devs_changed = refusal_resets = mc_kicks = mr_kicks = reports = walks = 0;
+    wg_notes = wg_publishes = wg_forgets = 0;
+    memset(wg_noted_now, 0, sizeof(wg_noted_now));
     ft_tc_work.fn(&ft_tc_work.work);
     assert(!rtnl && !rcu_depth && !ft_watch_lock && !ft_l2_lock);
 }
@@ -242,6 +297,7 @@ int main(void)
     ft_tc_kick();
     pass();
     assert(!walks && !ft_tc_known() && !ft_tc_any() && !ft_tc_work.queued);
+    assert(!wg_notes && !wg_publishes && !wg_standing);
 
     /* A binding: every device asked under RTNL alone, the ones with
      * something to say published, by pointer and by index, and the next
@@ -256,6 +312,11 @@ int main(void)
     assert(ft_tc_work.queued && ft_tc_work.delay == FT_TC_INTERVAL);
     /* Against no sample at all, any answer is a tighter one. */
     assert(changed(&wan) && devs_changed == 1 && !refusal_resets && reports);
+    /* cdx's WireGuard fast path is told every device's answer, the ones tc
+     * runs nothing on too, and the pass published: tc on what the WAN
+     * receives keeps a steered datagram on the port's own receive. */
+    assert(wg_notes == NDEV && wg_publishes == 1 && wg_standing);
+    assert(noted(&wan) == CDX_WG_TC_RX && !noted(&lan) && !noted(&ppp));
 
     /* Unchanged: nothing said, nothing retired, nobody woken. */
     install(&upload);
@@ -273,6 +334,8 @@ int main(void)
     pass();
     assert(up_owner.invalid && !down_owner.invalid && ft_tc_invalidations == retired + 1);
     assert(changed(&wan) && devs_changed == 1 && mc_kicks == 1 && mr_kicks == 1);
+    /* And the seal is kept off the port from this pass on. */
+    assert(noted(&wan) == (CDX_WG_TC_TX | CDX_WG_TC_RX) && wg_publishes == 1);
 
     /* cake goes: the answer only loosens. Nothing is retired, and no bridged
      * pair through the port either -- each was admitted by an answer at
@@ -295,6 +358,10 @@ int main(void)
     wan.answer = rx | l4 | esp;
     pass();
     assert(!devs_changed && !refusal_resets && mc_kicks == 1);
+    /* A steered datagram is no routed direction, to which alone a flower
+     * police profile is bound: to the fast path's receive every filter
+     * counts, those police too. */
+    assert(noted(&wan) == CDX_WG_TC_RX);
 
     /* One device tightening while another loosens: the pairs through the
      * one are retired, none through the other, and the refusals are asked
@@ -305,21 +372,28 @@ int main(void)
     lan.answer = tx;
     pass();
     assert(changed(&lan) && devs_changed == 1 && refusal_resets == 1);
+    assert(noted(&lan) == CDX_WG_TC_TX && noted(&wan) == CDX_WG_TC_RX);
     /* One device doing both at once: a tighter answer, whatever it also
      * lets go of. Retiring its pairs asks every refusal again with it. */
     lan.answer = rx;
     pass();
     assert(changed(&lan) && devs_changed == 1 && !refusal_resets);
+    assert(noted(&lan) == CDX_WG_TC_RX);
 
-    /* No memory for a new sample: the last answer stands, and the next pass
-     * asks again. */
+    /* No memory for a new sample: the last answer stands for admission, and
+     * the next pass asks again. cdx, which decides every frame by it and is
+     * told nothing new while memory is short, is told to forget it instead:
+     * the WireGuard fast path keeps off every port until a pass is
+     * published again. */
     lan.answer = 0;
     alloc_fails = true;
     pass();
     assert(ft_tc_dev_bits(&lan) == rx && ft_tc_work.queued);
+    assert(!wg_notes && !wg_publishes && wg_forgets == 1 && !wg_standing);
     alloc_fails = false;
     pass();
     assert(!ft_tc_dev_bits(&lan));
+    assert(!noted(&lan) && wg_publishes == 1 && wg_standing);
 
     /* The binding goes and no pair is left: the sample is forgotten rather
      * than left to go stale, and the worker stops. A pair alone keeps it. */
@@ -333,17 +407,28 @@ int main(void)
     ft_xlat_active = true;
     pass();
     assert(ft_tc_known() && ft_tc_work.queued);
+    /* A registered WireGuard device alone keeps it too: its fast path asks
+     * cdx's copy of the answer of every frame, bound or not. */
     ft_xlat_active = false;
+    ft_wg_registered = 1;
+    pass();
+    assert(ft_tc_known() && ft_tc_work.queued);
+    assert(wg_publishes == 1 && !wg_forgets && wg_standing);
+    /* Nothing left that could use it: forgotten, by cdx too, which keeps
+     * the fast path off every port until a pass is published again. */
+    ft_wg_registered = 0;
     pass();
     assert(!ft_tc_known() && !ft_tc_work.queued);
+    assert(!wg_publishes && wg_forgets == 1 && !wg_standing);
 
-    /* Unload: disabled, so a binding made after queues nothing. */
+    /* Unload: disabled, so a binding made after queues nothing, and cdx
+     * forgets the answer however recent it was. */
     ft_bound = true;
     ft_tc_kick();
     pass();
-    assert(ft_tc_known());
+    assert(ft_tc_known() && wg_standing);
     ft_tc_exit();
-    assert(!ft_tc_known() && !ft_tc_work.queued);
+    assert(!ft_tc_known() && !ft_tc_work.queued && !wg_standing);
     ft_tc_kick();
     assert(!ft_tc_work.queued);
     puts("tc sample: ok");

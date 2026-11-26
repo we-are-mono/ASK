@@ -147,6 +147,7 @@ struct cdx_wg_ops {
 	typeof(wg_fastpath_rx_inline) *rx_inline;
 	typeof(nf_flow_offload_ip_raw) *ft_raw;
 	typeof(nf_flow_table_ingress) *ft_ingress;
+	typeof(nf_flow_table_ingress_chains) *ft_ingress_chains;
 };
 static struct cdx_wg_ops cdx_wg_ops_store;
 static const struct cdx_wg_ops __rcu *cdx_wg_ops;
@@ -167,6 +168,8 @@ static void cdx_wg_put_syms(struct cdx_wg_ops *o)
 		symbol_put(nf_flow_offload_ip_raw);
 	if (o->ft_ingress)
 		symbol_put(nf_flow_table_ingress);
+	if (o->ft_ingress_chains)
+		symbol_put(nf_flow_table_ingress_chains);
 	memset(o, 0, sizeof(*o));
 }
 
@@ -187,8 +190,9 @@ static int cdx_wg_bind(void)
 	o->rx_inline = symbol_get(wg_fastpath_rx_inline);
 	o->ft_raw = symbol_get(nf_flow_offload_ip_raw);
 	o->ft_ingress = symbol_get(nf_flow_table_ingress);
+	o->ft_ingress_chains = symbol_get(nf_flow_table_ingress_chains);
 	if (!o->seal || !o->open || !o->receive || !o->rx_inline ||
-	    !o->ft_raw || !o->ft_ingress) {
+	    !o->ft_raw || !o->ft_ingress || !o->ft_ingress_chains) {
 		cdx_wg_put_syms(o);
 		return -ENOENT;
 	}
@@ -275,13 +279,50 @@ static void cdx_wg_fq_opts(struct qm_mcc_initfq *opts, u32 fqid, u16 channel)
  * return a buffer to its pool instead of confirming it to the driver (the
  * driver's own egress queues confirm every frame, and its confirmation path
  * would look for an skb). Ports are load-once, so the table is filled under
- * the control mutex and RTNL and read without a lock. */
+ * the control mutex and RTNL and read without a lock.
+ *
+ * Each slot also holds what tc runs in software on its port, as the flowtable
+ * adapter last noted it (cdx_wg_tc_note()): the CDX_WG_TC_* bits, with the
+ * number of the pass that noted them above, in one word read together with
+ * the slot's device (cdx_wg_port()). */
 #define CDX_WG_PORTS 16
 static struct {
 	struct net_device *dev;
 	struct eth_iface_info *eth;
+	unsigned long tc;
 } cdx_wg_ports[CDX_WG_PORTS];
 static unsigned int cdx_wg_nports;
+
+#define CDX_WG_TC_ALL		(CDX_WG_TC_TX | CDX_WG_TC_RX)
+#define CDX_WG_TC_PASS_SHIFT	8
+/* The last pass of the tc sample published, 0 while no answer stands: before
+ * the first, and from cdx_wg_tc_forget() to the next. Read per frame. */
+static unsigned long cdx_wg_tc_now;
+/* The pass being noted: numbered from 1, and never reused, so a word a pass
+ * noted is never taken for a later one's. RTNL. The word is one machine word,
+ * read and written whole, and the count above its eight bits of answer must
+ * not wrap: 64 bits, as every kernel cdx builds for has. */
+static unsigned long cdx_wg_tc_next = 1;
+static_assert(sizeof(unsigned long) == sizeof(u64),
+	      "the tc pass count shares a word with the answer and must not wrap");
+
+/* Slot `i` names `dev` from now on. A slot that named another device -- one
+ * before it left the table, as a port that left init_net does -- is cleared
+ * first and named last, so a reader sees either device with its own fields
+ * (cdx_wg_port()); the new one's tc answer starts unknown. RTNL held. */
+static void cdx_wg_port_set(unsigned int i, struct net_device *dev,
+			    struct eth_iface_info *eth)
+{
+	ASSERT_RTNL();
+	if (cdx_wg_ports[i].dev == dev && cdx_wg_ports[i].eth == eth)
+		return;
+	WRITE_ONCE(cdx_wg_ports[i].dev, NULL);
+	smp_wmb();
+	WRITE_ONCE(cdx_wg_ports[i].eth, eth);
+	WRITE_ONCE(cdx_wg_ports[i].tc, 0);
+	smp_wmb();
+	WRITE_ONCE(cdx_wg_ports[i].dev, dev);
+}
 
 static void cdx_wg_ports_update(void)
 {
@@ -298,26 +339,57 @@ static void cdx_wg_ports_update(void)
 		iface = dpa_get_ifinfo_by_netdev(dev);
 		if (!iface || !(iface->if_flags & IF_TYPE_ETHERNET))
 			continue;
-		WRITE_ONCE(cdx_wg_ports[n].eth, &iface->eth_info);
-		WRITE_ONCE(cdx_wg_ports[n].dev, dev);
+		cdx_wg_port_set(n, dev, &iface->eth_info);
 		n++;
 	}
 	smp_store_release(&cdx_wg_nports, n);
 }
 
-static struct eth_iface_info *cdx_wg_port(const struct net_device *dev)
+/* `dev`'s forwarding queues if it is a table port, else NULL; and with `tc`,
+ * what tc runs on it in software as the answer standing now has it: the last
+ * pass published, or the one in progress, which is fresher. Every bit while
+ * none stands for the port -- no pass yet, the sample forgotten, a port the
+ * last pass did not note -- so that every use of it is refused. The device is
+ * read again after the fields: a slot rewritten meanwhile (cdx_wg_port_set())
+ * no longer names it, and is no answer. */
+static struct eth_iface_info *cdx_wg_port(const struct net_device *dev,
+					  unsigned int *tc)
 {
+	unsigned long now = smp_load_acquire(&cdx_wg_tc_now);
 	unsigned int i, n = smp_load_acquire(&cdx_wg_nports);
 
-	for (i = 0; i < n; i++)
-		if (READ_ONCE(cdx_wg_ports[i].dev) == dev)
-			return READ_ONCE(cdx_wg_ports[i].eth);
+	for (i = 0; i < n; i++) {
+		struct eth_iface_info *eth;
+		unsigned long word, pass;
+
+		if (READ_ONCE(cdx_wg_ports[i].dev) != dev)
+			continue;
+		smp_rmb();
+		eth = READ_ONCE(cdx_wg_ports[i].eth);
+		word = READ_ONCE(cdx_wg_ports[i].tc);
+		smp_rmb();
+		if (READ_ONCE(cdx_wg_ports[i].dev) != dev)
+			return NULL;
+		if (tc) {
+			pass = word >> CDX_WG_TC_PASS_SHIFT;
+			*tc = now && (pass == now || pass == now + 1) ?
+			      (unsigned int)(word & CDX_WG_TC_ALL) : CDX_WG_TC_ALL;
+		}
+		return eth;
+	}
 	return NULL;
 }
 
+/* Whether a sealed frame or a decrypted packet may go from here straight onto
+ * `dev`'s forwarding queues; asked of every frame, under RCU. Only a table
+ * port, a DPAA port, which is load-once: the seal's header template holds the
+ * device with a reference nothing drops when a device unregisters
+ * (wg_fp_build()). */
 static bool cdx_wg_can_tx(const struct net_device *dev)
 {
-	if (!cdx_wg_port(dev))
+	unsigned int tc;
+
+	if (!cdx_wg_port(dev, &tc))
 		return false;
 	/* A port a hardware qdisc owns (dpa_enable_ceetm()) sends from its
 	 * tree's class queues: QMan stops serving the channel the forwarding
@@ -326,8 +398,70 @@ static bool cdx_wg_can_tx(const struct net_device *dev)
 	 * of every frame, so a tree takes effect from the next one. */
 	if (READ_ONCE(((struct dpa_priv_s *)netdev_priv(dev))->ceetm_en))
 		return false;
+	/* Nor do the forwarding queues meet a software qdisc or tc filter: a
+	 * port tc runs something on as it sends -- SQM's cake, a police, a
+	 * drop filter -- keeps the slow path, which goes through it, and so
+	 * does one no answer stands for. Taken from the next pass on. */
+	if (tc & CDX_WG_TC_TX)
+		return false;
+#ifdef CONFIG_NETFILTER_EGRESS
+	/* Or a netdev chain on its egress, which __dev_queue_xmit() runs on
+	 * all Linux sends there (nf_hook_egress()): asked as the core asks,
+	 * of the hook list, from this frame on. */
+	if (rcu_access_pointer(dev->nf_hooks_egress))
+		return false;
+#endif
 	return true;
 }
+
+/* Whether a steered datagram received on `port` has to take the port's own
+ * receive, which runs what the raw forward and WireGuard's receive would
+ * skip: tc in software on what the port receives -- SQM's ifb, a police, a
+ * filter -- or a netdev chain on its ingress beside the flowtable's own hook
+ * (nf_flow_table_ingress_chains()); or nothing to say there is none. Under
+ * RCU. */
+static bool cdx_wg_rx_tc(const struct net_device *port)
+{
+	const struct cdx_wg_ops *o = rcu_dereference(cdx_wg_ops);
+	unsigned int tc;
+
+	return !cdx_wg_port(port, &tc) || (tc & CDX_WG_TC_RX) || !o ||
+	       o->ft_ingress_chains(port);
+}
+
+/* The flowtable adapter's tc sample (cdx_wg.h): `dev`'s answer for the pass
+ * in progress; a device not in the table is nothing to the fast path. */
+void cdx_wg_tc_note(const struct net_device *dev, unsigned int tc)
+{
+	unsigned int i;
+
+	ASSERT_RTNL();
+	for (i = 0; i < cdx_wg_nports; i++)
+		if (cdx_wg_ports[i].dev == dev) {
+			WRITE_ONCE(cdx_wg_ports[i].tc,
+				   cdx_wg_tc_next << CDX_WG_TC_PASS_SHIFT |
+				   (tc & CDX_WG_TC_ALL));
+			return;
+		}
+}
+EXPORT_SYMBOL_NS_GPL(cdx_wg_tc_note, "ASK_CDX_FLOWTABLE");
+
+/* The pass noted becomes the answer, after every note it made. */
+void cdx_wg_tc_publish(void)
+{
+	ASSERT_RTNL();
+	smp_store_release(&cdx_wg_tc_now, cdx_wg_tc_next);
+	cdx_wg_tc_next++;
+}
+EXPORT_SYMBOL_NS_GPL(cdx_wg_tc_publish, "ASK_CDX_FLOWTABLE");
+
+/* No answer stands until a pass is published again: the sampling stopped,
+ * and a "no tc" it last said must not outlive it. */
+void cdx_wg_tc_forget(void)
+{
+	WRITE_ONCE(cdx_wg_tc_now, 0);
+}
+EXPORT_SYMBOL_NS_GPL(cdx_wg_tc_forget, "ASK_CDX_FLOWTABLE");
 
 /* Receive steers for WireGuard peers.
  *
@@ -345,9 +479,14 @@ static bool cdx_wg_can_tx(const struct net_device *dev)
  *
  * Security: a steered tuple skips the exception policer
  * CDX_EXPT_ETH_RATELIMIT, and its datagrams skip the netfilter PREROUTING and
- * INPUT hooks (and conntrack, tc ingress and rp_filter with them). Only an
- * established peer's exact five-tuple is ever steered, the one the router
- * itself just sealed for, and WireGuard authenticates every datagram it takes.
+ * INPUT hooks (and conntrack and rp_filter with them). Only an established
+ * peer's exact five-tuple is ever steered, the one the router itself just
+ * sealed for, and WireGuard authenticates every datagram it takes. tc and the
+ * netdev family are not skipped: while tc runs anything in software on what
+ * the port receives, or a netdev chain hooks its ingress beside the
+ * flowtable's own hook, or nothing says neither does, every steered datagram
+ * goes to the port's own receive, which runs them (cdx_wg_rx_tc()) -- SQM's
+ * ifb shaping the download, a police, a drop filter or rule.
  *
  * The fast path only notes a tuple: it claims an empty slot without a lock
  * (EMPTY -> CLAIMING by cmpxchg, the fields written, then PENDING with
@@ -823,14 +962,20 @@ static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	percpu_priv->stats.rx_bytes += len;
 	cdx_wg_count(q, delivered);
 
+	/* The forward stands in for the device's whole receive path, so the
+	 * device has a table only while nothing runs ahead of its hook there --
+	 * no generic XDP program, no tc, no earlier netdev chain -- and the
+	 * port the flow leaves by is one cdx_wg_can_tx() lets it send on. */
 	if ((inner[0] >> 4) != 4 || !(ft = o->ft_ingress(wg)) ||
 	    o->ft_raw(ft, wg, (struct iphdr *)inner, ilen, cdx_wg_can_tx, &x)) {
 		cdx_wg_skip(q, s);
 		cdx_wg_rx_open_stack(q, wg, fd, data, inner, ilen);
 		return true;
 	}
-	/* cdx_wg_can_tx() passed it, so the port is in the table. */
-	eth = cdx_wg_port(x.dev);
+	/* cdx_wg_can_tx() passed it, so the port is in the table -- unless its
+	 * slot was rewritten since, when the packet, already counted to its
+	 * flow, is dropped. */
+	eth = cdx_wg_port(x.dev, NULL);
 	data = inner - ETH_HLEN;
 	ether_addr_copy(data, x.h_dest);
 	ether_addr_copy(data + ETH_ALEN, x.h_source);
@@ -839,12 +984,13 @@ static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	tfd.offset = data - vaddr;
 	tfd.length20 = ilen + ETH_HLEN;
 	tfd.cmd = 0;
-	err = -EBUSY;
-	if (s->owed) {
+	/* Without a port, still owed: the caller gives the place up. */
+	err = -ENODEV;
+	if (likely(eth) && s->owed) {
 		err = cdx_wg_orp_enqueue(q, &eth->fwd_tx_fqinfo[q->txq], &tfd, 0, s->seq);
 		/* Still owed on failure: the caller gives the place up. */
 		s->owed = !!err;
-	} else {
+	} else if (likely(eth)) {
 		/* One CPU's queue: the frames are in order already. */
 		err = cdx_wg_enqueue(&eth->fwd_tx_fqinfo[smp_processor_id() &
 							 (DPAA_FWD_TX_QUEUES - 1)], &tfd);
@@ -864,7 +1010,9 @@ static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd,
  * against the port's per-CPU count, the skb built over the buffer
  * (scatter/gather too, a jumbo frame's) or, for a small frame, copied with
  * the buffer back in the pool, the parse results read for the L4 checksum,
- * and the port's receive counters advanced. */
+ * and the port's receive counters advanced. While tc or a netdev chain runs
+ * on what the port receives (cdx_wg_rx_tc()), the skb goes to the port's
+ * receive as it is, which runs them: not to the raw forward or WireGuard. */
 static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 			  struct cdx_wg_seq *s)
 {
@@ -872,7 +1020,7 @@ static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	struct dpa_priv_s *priv = netdev_priv(port);
 	struct dpa_percpu_priv_s *percpu_priv = raw_cpu_ptr(priv->percpu_priv);
 	struct dpa_bp *dpa_bp = priv->dpa_bp;
-	bool use_gro = false, l4c;
+	bool use_gro = false, l4c, rx_tc;
 	struct sk_buff *skb;
 	int *count_ptr;
 
@@ -886,7 +1034,8 @@ static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	if (unlikely(dpa_bpid2pool(fd->bpid) != dpa_bp ||
 		     (fd->format != qm_fd_contig && fd->format != qm_fd_sg)))
 		goto release;
-	if (cdx_wg_rx_raw(q, fd, s))
+	rx_tc = cdx_wg_rx_tc(port);
+	if (!rx_tc && cdx_wg_rx_raw(q, fd, s))
 		return;
 	cdx_wg_skip(q, s);
 	count_ptr = raw_cpu_ptr(priv->percpu_count);
@@ -916,6 +1065,11 @@ static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	skb_record_rx_queue(skb, raw_smp_processor_id());
 	skb_reset_network_header(skb);
 	skb->skb_iif = port->ifindex;
+	if (rx_tc) {
+		netif_receive_skb(skb);
+		cdx_wg_count(q, to_stack);
+		return;
+	}
 
 	switch (cdx_wg_rx_check(skb)) {
 	case CDX_WG_RX_DROP:
@@ -1358,8 +1512,9 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 	fd.offset = tx.off;
 	fd.length20 = tx.len;
 	fd.cmd = 0;
-	/* cdx_wg_can_tx() passed the port, so it is in the table. */
-	eth = cdx_wg_port(tx.dev);
+	/* cdx_wg_can_tx() passed the port, so it is in the table, unless its
+	 * slot was rewritten since. */
+	eth = cdx_wg_port(tx.dev, NULL);
 	err = -ENODEV;
 	if (likely(eth)) {
 		/* One flow's frames arrive on one seal queue, so on one CPU: a
@@ -1378,11 +1533,22 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 
 /* A frame the seal declined -- no current keypair yet, a handshake to make, a
  * port it may not send on -- handed to the device's own transmit, the
- * Ethernet header the classifier wrote dropped. Copied out: it is the rare
- * case, and a copy leaves the buffer's pool accounting alone whichever pool
- * it came from: an Ethernet port's, or the fragment pool's for a fragment the
- * receive entry made. No offline port's entry, so no frame of SEC's, reaches
- * a seal queue (create_enque_hm(), A453). */
+ * Ethernet header the classifier wrote dropped. Copied out: a copy leaves the
+ * buffer's pool accounting alone whichever pool it came from, an Ethernet
+ * port's, or the fragment pool's for a fragment the receive entry made. No
+ * offline port's entry, so no frame of SEC's, reaches a seal queue
+ * (create_enque_hm(), A453).
+ *
+ * Not always the rare case. A port stays one the seal may not send on for as
+ * long as tc or a netdev chain runs on it (cdx_wg_can_tx()): with SQM on the
+ * WAN, every frame of every flow installed into the device comes here, one
+ * copy and one skb each, before the encryption WireGuard then does in
+ * software, as it would for a frame Linux forwarded itself. Admission cannot
+ * keep those flows in software instead: it judges the direction's own
+ * devices, up to the WireGuard device, and the port a frame is sealed out of
+ * is its peer's, which WireGuard picks per packet from the inner
+ * destination's AllowedIPs and the peer's endpoint route. cdx learns it only
+ * from a seal that went out, which a refused port never gives. */
 static void cdx_wg_seal_slow(struct cdx_wg_dev *w, struct net_device *dev,
 			     const struct qm_fd *fd)
 {

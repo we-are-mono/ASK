@@ -98,11 +98,25 @@ def test_tc_is_never_asked_inside_the_transaction():
     for lock in locks:
         assert lock not in asked.removeprefix("rtnl_lock();"), lock
     called = set(re.findall(r"\b(ft_\w+)\(", asked))
-    reviewed = {"ft_tc_ask", "ft_tc_was", "ft_tc_report", "ft_l2_dev_changed"}
+    reviewed = {"ft_tc_ask", "ft_tc_was", "ft_tc_report", "ft_tc_wg", "ft_l2_dev_changed"}
     assert called <= reviewed, called - reviewed
-    for name in ("ft_tc_ask", "ft_tc_was", "ft_tc_report"):
+    for name in ("ft_tc_ask", "ft_tc_was", "ft_tc_report", "ft_tc_wg"):
         body = function(source, name)
         for lock in locks:
+            assert lock not in body, (name, lock)
+    # cdx is told each answer there too, and takes no lock to note or
+    # publish it: the WireGuard fast path reads it per frame without one.
+    cdx_called = set(re.findall(r"\b(cdx_\w+)\(", asked))
+    assert {"cdx_wg_tc_note", "cdx_wg_tc_publish"} <= cdx_called, cdx_called
+    assert cdx_called <= {"cdx_wg_tc_note", "cdx_wg_tc_publish", "cdx_wg_tc_forget"}, cdx_called
+    # Forget runs with RTNL let go (cdx_wg.h), whichever branch forgets.
+    for forget in re.finditer(r"\bcdx_wg_tc_forget\(\);", worker):
+        before = worker[:forget.start()]
+        assert before.rfind("rtnl_unlock();") >= before.rfind("rtnl_lock();"), "forget under RTNL"
+    wg = (ROOT / "cdx/cdx_wg.c").read_text()
+    for name in sorted(cdx_called):
+        body = function(wg, name)
+        for lock in locks + ("cdx_ft_assert_held", "rcu_read_lock"):
             assert lock not in body, (name, lock)
     for name in ("ft_l2_dev_changed", "ft_l2_mark", "ft_l2_names_dev", "ft_l2_refusals_clear"):
         body = function(source, name)
@@ -125,14 +139,20 @@ def test_tc_sample_worker(tmp_path):
     publishes and forgets, which installed directions a tighter answer
     retires, and what it tells the bridged learner -- a tighter answer
     retires every pair through the device, a looser one retires none and asks
-    the refusals again, and one only routed directions meet does neither."""
+    the refusals again, and one only routed directions meet does neither --
+    and cdx's WireGuard fast path, which is told every device's answer each
+    pass, keeps the sampling going while a WireGuard device is registered,
+    and is told to forget it with the sample (A462)."""
     header = (ROOT / "cdx/ask_flowtable_internal.h").read_text()
     bits = re.findall(r"^#define FT_TC_(?:TX|RX\w*)\s.*$", header, re.MULTILINE)
     assert len(bits) == 4, bits
     police = re.findall(r"^#define CDX_POLICE_\w+\s.*$",
                         (ROOT / "cdx/cdx_police.h").read_text(), re.MULTILINE)
     assert len(police) == 2, police
-    (tmp_path / "tc_sample_bits.inc").write_text("\n".join(bits + police) + "\n")
+    wg = re.findall(r"^#define CDX_WG_TC_(?:TX|RX)\s.*$",
+                    (ROOT / "cdx/cdx_wg.h").read_text(), re.MULTILINE)
+    assert len(wg) == 2, wg
+    (tmp_path / "tc_sample_bits.inc").write_text("\n".join(bits + police + wg) + "\n")
     (tmp_path / "tc_sample.inc").write_text(
         after_includes((ROOT / "cdx/ask_flowtable_tc.c").read_text()))
     binary = tmp_path / "tc_sample"
@@ -147,3 +167,20 @@ def test_tc_sample_worker(tmp_path):
         **os.environ, "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
         "UBSAN_OPTIONS": "halt_on_error=1",
     })
+
+
+def test_a_wireguard_registration_asks_for_a_sample():
+    """cdx keeps the WireGuard fast path off every port until a pass of the
+    tc sample is published, and the sample's worker idles, and has cdx forget,
+    while nothing could use it: every place a registration is counted again
+    -- a new one, and one given back to its watch after the count went
+    through zero -- wakes it, as a binding does, or the fast path would stay
+    off until something else did."""
+    source = re.sub(r"/\*.*?\*/", "", (ROOT / "cdx/ask_flowtable_wg.c").read_text(), flags=re.S)
+    names = re.findall(r"^(?:static )?\w[^\n;(]*\b(\w+)\([^;]*?\)\s*\{", source, re.M)
+    counting = [name for name in names if "ft_wg_registered++" in function(source, name)]
+    assert sorted(counting) == ["ft_wg_unclaim", "ft_wg_work_fn"], counting
+    for name in counting:
+        body = function(source, name)
+        for count in re.finditer(r"ft_wg_registered\+\+", body):
+            assert "ft_tc_kick();" in body[count.end():], name

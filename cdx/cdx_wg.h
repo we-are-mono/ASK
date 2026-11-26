@@ -2,6 +2,7 @@
 #ifndef CDX_WG_H
 #define CDX_WG_H
 
+#include <linux/bits.h>
 #include <linux/types.h>
 
 struct net_device;
@@ -41,6 +42,25 @@ int cdx_wg_dev_add(struct net_device *dev, struct cdx_wg_dev **result);
  * and seal queues. Transaction and RTNL held; every flow egressing through the
  * device retired first. Well defined after the device unregistered. */
 void cdx_wg_dev_del(struct cdx_wg_dev **wdev);
+
+/* What tc runs in software on each DPAA port, for the fast path, which meets
+ * no qdisc and no tc filter on a port: the flowtable adapter samples every
+ * device about once a second while a WireGuard device is registered
+ * (ask_flowtable_tc.c). CDX_WG_TC_TX: tc on what the port sends, which keeps
+ * the seal and the decrypted-inner forward off it. CDX_WG_TC_RX: tc on what
+ * it receives, which hands a steered datagram to the port's own receive.
+ *
+ * A pass notes each device's answer, then publishes them, both under RTNL. A
+ * port is judged by the answer of the last pass published or of the one in
+ * progress; before the first pass, after forget, and for a port the last pass
+ * did not note, no answer stands and the fast path keeps off the port both
+ * ways. Forget runs without RTNL, never during a pass: the sampling stopped,
+ * or a pass could not be made. */
+#define CDX_WG_TC_TX	BIT(0)
+#define CDX_WG_TC_RX	BIT(1)
+void cdx_wg_tc_note(const struct net_device *dev, unsigned int tc);
+void cdx_wg_tc_publish(void);
+void cdx_wg_tc_forget(void);
 
 /* For cdx itself: the egress predicate and the encoder's WireGuard arm. */
 bool cdx_wg_dev_is_open(const struct net_device *dev);

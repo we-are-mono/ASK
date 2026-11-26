@@ -15,7 +15,20 @@
  * that marks the entry used and moves a stale one on to DELAY and PROBE,
  * which confirms its address or learns the new one. Untold, the entry stays
  * stale, and a next hop that changed its address unannounced is sent to at
- * the old one for as long as the flow lives. */
+ * the old one for as long as the flow lives.
+ *
+ * The table the raw path forwards by is production code too:
+ * nf_flow_table_ingress(), over the device's ingress hook list as the tree
+ * defines it. The raw path stands in for everything a packet received on the
+ * WireGuard device meets before the flowtable's hook takes it: a generic XDP
+ * program and tc run ahead of every netdev ingress hook
+ * (__netif_receive_skb_core()), and so does a netdev chain of a lower
+ * priority. While any of them is there, the device has no table to forward
+ * by, and the packet takes the receive path that runs them. And
+ * nf_flow_table_ingress_chains(), which tells cdx whether a netdev chain
+ * runs on what a port receives, beside the flowtable's own hook.
+ *
+ * Run with "neigh", or "ingress" for the half compiled with RAW_INGRESS. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -37,6 +50,12 @@ typedef uint16_t __be16;
 typedef uint32_t __be32;
 
 #define __force
+#define __rcu
+#define rcu_dereference(p) (p)
+#define rcu_access_pointer(p) (p)
+/* As the image's kernels are configured. */
+#define CONFIG_NETFILTER_INGRESS 1
+#define CONFIG_NET_XGRESS 1
 #ifndef __always_inline
 #define __always_inline inline __attribute__((__always_inline__))
 #endif
@@ -58,15 +77,24 @@ enum nf_flow_flags { NF_FLOW_SNAT, NF_FLOW_DNAT, NF_FLOW_CLOSING = 3 };
 enum nf_flowtable_flags { NF_FLOWTABLE_HW_OFFLOAD = 0x1, NF_FLOWTABLE_COUNTER = 0x2 };
 
 struct net { int id; };
+/* neigh_event_send()'s frame to queue: the raw path has none. */
+struct sk_buff;
+struct nf_hook_state;
+/* A generic XDP program, and a device's tcx entry: one exists while a
+ * clsact or ingress qdisc, or a tcx program, is attached. */
+struct bpf_prog { int unused; };
+struct bpf_mprog_entry { int unused; };
+struct nf_hook_entries;
 struct net_device {
 	int ifindex;
 	unsigned char addr_len;
 	unsigned char dev_addr[MAX_ADDR_LEN];
+	struct bpf_prog __rcu *xdp_prog;
+	struct bpf_mprog_entry __rcu *tcx_ingress;
+	struct nf_hook_entries __rcu *nf_hooks_ingress;
 };
 struct dst_entry { struct net_device *dev; u32 cookie; };
 struct rtable { struct dst_entry dst; __be32 rt_gw4; };
-/* neigh_event_send()'s frame to queue: the raw path has none. */
-struct sk_buff;
 typedef struct { unsigned int sequence; } seqlock_t;
 struct neighbour {
 	struct net_device *dev;
@@ -116,8 +144,10 @@ static struct {
 static unsigned long jiffies = NOW;
 
 static struct net net;
-static struct net_device wg = { 5, 0, { 0 } };
-static struct net_device wan = { 4, ETH_ALEN, { 0x02, 0, 0, 0, 0x04, 0x01 } };
+static struct net_device wg = { .ifindex = 5 };
+static struct net_device wan = {
+	.ifindex = 4, .addr_len = ETH_ALEN, .dev_addr = { 0x02, 0, 0, 0, 0x04, 0x01 },
+};
 static struct rtable rt4 = { { &wan, 0x5eed }, 0 };
 static struct neighbour neigh;
 static struct nf_conn conntrack;
@@ -246,6 +276,28 @@ static bool egress_ok(const struct net_device *dev)
 	seen.egress_dev = dev;
 	return true;
 }
+
+#ifdef RAW_INGRESS
+/* What can sit on a device's netdev ingress hook list: an inet or ip
+ * flowtable's hook, whose priv is the table, and a netdev chain's. */
+static unsigned int nf_flow_offload_inet_hook(void *priv, struct sk_buff *skb,
+					      const struct nf_hook_state *state)
+{
+	return 1;
+}
+
+static unsigned int nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+					    const struct nf_hook_state *state)
+{
+	return 1;
+}
+
+static unsigned int netdev_chain(void *priv, struct sk_buff *skb,
+				 const struct nf_hook_state *state)
+{
+	return 1;
+}
+#endif
 
 #include "flowtable_raw_neigh_production.inc"
 
@@ -501,10 +553,130 @@ static void syn(bool closing)
 	expect(xmit.dev == &wan && packet.ip.ttl == 63, "the SYN was not forwarded");
 }
 
-int main(void)
+#ifdef RAW_INGRESS
+static struct nf_flowtable inet_table, ip_table, other_table;
+static unsigned int lists;
+
+/* `n` hooks on a device's ingress list, in priority order as the netfilter
+ * core builds it, or none at all for a negative `n`: free it when done. */
+static struct nf_hook_entries *hooks(int n, const struct nf_hook_entry *entry)
+{
+	struct nf_hook_entries *e;
+
+	if (n < 0)
+		return NULL;
+	e = calloc(1, sizeof(*e) + n * sizeof(e->hooks[0]));
+	if (!e)
+		abort();
+	e->num_hook_entries = n;
+	if (n)
+		memcpy(e->hooks, entry, n * sizeof(e->hooks[0]));
+	return e;
+}
+
+/* nf_flow_table_ingress() of the WireGuard device with those hooks; `want`
+ * is the table it should forward by. */
+static void table(const char *what, int n, const struct nf_hook_entry *entry,
+		  const struct nf_flowtable *want)
+{
+	const struct nf_flowtable *got;
+
+	lists++;
+	snprintf(context, sizeof(context), "%s", what);
+	wg.nf_hooks_ingress = hooks(n, entry);
+	got = nf_flow_table_ingress(&wg);
+	free(wg.nf_hooks_ingress);
+	wg.nf_hooks_ingress = NULL;
+	if (want)
+		expect(got == want, "no table, or another, to forward by: %p, not %p",
+		       (const void *)got, (const void *)want);
+	else
+		expect(!got, "a table to forward by, past what runs ahead of its hook in "
+		       "software, which the raw path skips");
+}
+
+/* nf_flow_table_ingress_chains() of a port with those hooks: whether a
+ * netdev chain, anything but a flowtable's hook, runs on what it receives. */
+static void chains(const char *what, int n, const struct nf_hook_entry *entry, bool want)
+{
+	bool got;
+
+	lists++;
+	snprintf(context, sizeof(context), "%s", what);
+	wan.nf_hooks_ingress = hooks(n, entry);
+	got = nf_flow_table_ingress_chains(&wan);
+	free(wan.nf_hooks_ingress);
+	wan.nf_hooks_ingress = NULL;
+	expect(got == want, want ? "the chain was not seen, which a steered datagram "
+	       "would then skip" : "a flowtable's own hook was taken for a chain");
+}
+
+static void ingress(void)
+{
+	const struct nf_hook_entry inet = { nf_flow_offload_inet_hook, &inet_table };
+	const struct nf_hook_entry ip = { nf_flow_offload_ip_hook, &ip_table };
+	const struct nf_hook_entry other = { nf_flow_offload_inet_hook, &other_table };
+	const struct nf_hook_entry chain = { netdev_chain, NULL };
+	struct bpf_mprog_entry tcx;
+	struct bpf_prog xdp;
+
+	/* The port the peer's datagrams arrive on: ASK's flowtable lists it,
+	 * so its hook is always there, and only a chain beside it counts,
+	 * wherever it sits. */
+	chains("no ingress hook list on the port", -1, NULL, false);
+	chains("an empty ingress hook list on the port", 0, NULL, false);
+	chains("flowtables' hooks alone on the port", 3,
+	       (const struct nf_hook_entry[]){ inet, ip, other }, false);
+	chains("a netdev chain ahead of the port's flowtable", 2,
+	       (const struct nf_hook_entry[]){ chain, inet }, true);
+	chains("a netdev chain behind the port's flowtable", 2,
+	       (const struct nf_hook_entry[]){ inet, chain }, true);
+	chains("a netdev chain alone on the port", 1, &chain, true);
+
+	table("no ingress hook list", -1, NULL, NULL);
+	table("an empty ingress hook list", 0, NULL, NULL);
+
+	/* The table whose hook comes first, of either flowtable family; what
+	 * follows its hook meets only what the table gives back. */
+	table("an inet flowtable's hook alone", 1, &inet, &inet_table);
+	table("an ip flowtable's hook alone", 1, &ip, &ip_table);
+	table("a flowtable's hook ahead of a netdev chain and another table", 3,
+	      (const struct nf_hook_entry[]){ inet, chain, other }, &inet_table);
+
+	/* A netdev chain of a lower priority runs first, on every packet. */
+	table("a netdev chain ahead of the flowtable's hook", 2,
+	      (const struct nf_hook_entry[]){ chain, inet }, NULL);
+
+	/* What runs ahead of every netdev hook: a generic XDP program, and tc
+	 * -- a tcx program, or a clsact or ingress qdisc and its filters. */
+	wg.xdp_prog = &xdp;
+	table("a generic XDP program on the device", 1, &inet, NULL);
+	wg.xdp_prog = NULL;
+	wg.tcx_ingress = &tcx;
+	table("tc on the device's ingress", 1, &inet, NULL);
+	wg.tcx_ingress = NULL;
+	table("the XDP program and tc gone again", 1, &inet, &inet_table);
+}
+#endif
+
+int main(int argc, char **argv)
 {
 	unsigned int cases = sizeof(states) / sizeof(states[0]);
 
+#ifdef RAW_INGRESS
+	if (argc == 2 && !strcmp(argv[1], "ingress")) {
+		ingress();
+		if (failures) {
+			fprintf(stderr, "%u of %u ingress lists went wrong\n", failures, lists);
+			return 1;
+		}
+		printf("%u ingress lists, a table only where nothing runs ahead of its hook, "
+		       "each chain seen\n", lists);
+		return 0;
+	}
+#endif
+	if (argc != 2 || strcmp(argv[1], "neigh"))
+		return 2;
 	inet_pton(AF_INET, "203.0.113.1", &rt4.rt_gw4);
 	for (unsigned int s = 0; s < cases; s++)
 		forward(s);

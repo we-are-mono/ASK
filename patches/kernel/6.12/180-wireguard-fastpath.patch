@@ -28,7 +28,11 @@ Offload entry points (include/net/wg_fastpath.h):
   several CPUs at once: the timers take their turn by cmpxchg, and the
   seal does not refuse the receive CPU once every CPU receives.
 - nf_flow_offload_ip_raw() makes the flowtable's forward decision on a
-  raw IPv4 buffer; nf_flow_table_ingress() finds a device's flowtable.
+  raw IPv4 buffer; nf_flow_table_ingress() finds the flowtable a
+  device's packets meet first, none while a generic XDP program, tc or
+  an earlier netdev chain runs ahead of its hook, which the raw forward
+  would skip; nf_flow_table_ingress_chains() says whether a netdev chain
+  hooks a device's ingress beside its flowtables.
 - wg_fastpath_seal() and wg_fastpath_open() take no peer reference:
   each runs in one RCU read section, which a peer's removal waits for
   once it has set is_dead. They run ChaCha20-Poly1305 in one NEON
@@ -36,6 +40,8 @@ Offload entry points (include/net/wg_fastpath.h):
   call, and in none at 128 bytes or less (ACKs); arm64 exports
   chacha_4block_xor_neon and a poly1305_blocks_arm64() wrapper for it.
   A boot self-test against the library guards it.
+- The seal's header template holds its device with no NETDEV_UNREGISTER
+  release, so the caller's can_tx admits only devices never unregistered.
 ---
  arch/arm64/crypto/chacha-neon-glue.c  |   3 +
  arch/arm64/crypto/poly1305-glue.c     |  14 +
@@ -43,7 +49,7 @@ Offload entry points (include/net/wg_fastpath.h):
  drivers/net/wireguard/allowedips.c    |  35 ++
  drivers/net/wireguard/allowedips.h    |   5 +
  drivers/net/wireguard/device.c        |   8 +
- drivers/net/wireguard/fastpath.c      | 600 ++++++++++++++++++++++++++
+ drivers/net/wireguard/fastpath.c      | 604 ++++++++++++++++++++++++++
  drivers/net/wireguard/main.c          |   1 +
  drivers/net/wireguard/netlink.c       |   6 +-
  drivers/net/wireguard/peer.c          |  18 +-
@@ -55,11 +61,11 @@ Offload entry points (include/net/wg_fastpath.h):
  drivers/net/wireguard/send.c          |  52 ++-
  drivers/net/wireguard/socket.c        |   4 +-
  include/crypto/poly1305.h             |   3 +
- include/net/netfilter/nf_flow_table.h |  17 +
- include/net/wg_fastpath.h             |  59 +++
- net/netfilter/nf_flow_table_inet.c    |  18 +
+ include/net/netfilter/nf_flow_table.h |  22 +
+ include/net/wg_fastpath.h             |  60 +++
+ net/netfilter/nf_flow_table_inet.c    |  54 +++
  net/netfilter/nf_flow_table_ip.c      |  99 +++++
- 22 files changed, 1067 insertions(+), 26 deletions(-)
+ 22 files changed, 1113 insertions(+), 26 deletions(-)
  create mode 100644 drivers/net/wireguard/fastpath.c
  create mode 100644 include/net/wg_fastpath.h
 
@@ -202,10 +208,10 @@ index 055ea38771568..8610fa9ce7c3e 100644
  	.ndo_stop		= wg_stop,
 diff --git a/drivers/net/wireguard/fastpath.c b/drivers/net/wireguard/fastpath.c
 new file mode 100644
-index 0000000000000..ed7b2fdc8a522
+index 0000000000000..5cf74a4a89b82
 --- /dev/null
 +++ b/drivers/net/wireguard/fastpath.c
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,604 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Seal a forwarded IPv4 packet for its peer in place, in the buffer a NIC
@@ -448,6 +454,10 @@ index 0000000000000..ed7b2fdc8a522
 +
 +/* The outer Ethernet, IPv4 and UDP header send4() would put on a packet now,
 + * for a device @can_tx accepts only. Called under rcu_read_lock_bh().
++ * The template holds that device with dev_hold(), which only its rebuild or
++ * the peer's free puts back, nothing on NETDEV_UNREGISTER: @can_tx must
++ * accept only devices that are never unregistered (cdx's load-once DPAA
++ * ports), or unregistering one waits on the template.
 + * ponytail: rebuilt once a second, so a roamed endpoint or a moved neighbour
 + * is followed within a second; compare per packet if that is too slow. */
 +static struct wg_fastpath_tmpl *wg_fp_build(struct wg_peer *peer,
@@ -1284,10 +1294,10 @@ index 090692ec3bc73..628b1e04d0143 100644
  
  static inline void poly1305_final(struct poly1305_desc_ctx *desc, u8 *digest)
 diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
-index fcd87d204ab9b..4a1ef779c2e3c 100644
+index fcd87d204ab9b..aa1044bd76f1b 100644
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -467,6 +467,23 @@ unsigned int nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+@@ -467,6 +467,28 @@ unsigned int nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
  unsigned int nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
  				       const struct nf_hook_state *state);
  
@@ -1305,18 +1315,23 @@ index fcd87d204ab9b..4a1ef779c2e3c 100644
 +			   unsigned int len,
 +			   bool (*can_xmit)(const struct net_device *dev),
 +			   struct nf_flow_raw_xmit *xmit);
-+/* The flowtable hooked on @dev's ingress, if any; under rcu_read_lock(). */
++/* The flowtable a packet @dev receives meets first, if nothing runs ahead of
++ * its hook in software (generic XDP, tc, an earlier netdev chain); under
++ * rcu_read_lock(). */
 +struct nf_flowtable *nf_flow_table_ingress(const struct net_device *dev);
++/* Whether a netdev chain, any hook but a flowtable's, hooks @dev's ingress;
++ * under rcu_read_lock(). */
++bool nf_flow_table_ingress_chains(const struct net_device *dev);
 +
  #if (IS_BUILTIN(CONFIG_NF_FLOW_TABLE) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF)) || \
      (IS_MODULE(CONFIG_NF_FLOW_TABLE) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF_MODULES))
  extern int nf_flow_register_bpf(void);
 diff --git a/include/net/wg_fastpath.h b/include/net/wg_fastpath.h
 new file mode 100644
-index 0000000000000..6ea1c98651d70
+index 0000000000000..41b0157cf26a4
 --- /dev/null
 +++ b/include/net/wg_fastpath.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _NET_WG_FASTPATH_H
 +#define _NET_WG_FASTPATH_H
@@ -1338,7 +1353,8 @@ index 0000000000000..6ea1c98651d70
 +};
 +
 +/* Whether the caller can transmit a sealed frame on @dev now; called in
-+ * softirq, for every packet sealed. */
++ * softirq, for every packet sealed. True only for a device that is never
++ * unregistered: the seal holds it without a NETDEV_UNREGISTER release. */
 +typedef bool (*wg_fastpath_can_tx_t)(const struct net_device *dev);
 +
 +int wg_fastpath_seal(struct net_device *wg_dev, wg_fastpath_can_tx_t can_tx,
@@ -1377,30 +1393,66 @@ index 0000000000000..6ea1c98651d70
 +
 +#endif /* _NET_WG_FASTPATH_H */
 diff --git a/net/netfilter/nf_flow_table_inet.c b/net/netfilter/nf_flow_table_inet.c
-index 4bdcc4f333391..e13311369e276 100644
+index 4bdcc4f333391..ec900574b2f42 100644
 --- a/net/netfilter/nf_flow_table_inet.c
 +++ b/net/netfilter/nf_flow_table_inet.c
-@@ -98,6 +98,24 @@ static struct nf_flowtable_type flowtable_ipv6 = {
+@@ -98,6 +98,60 @@ static struct nf_flowtable_type flowtable_ipv6 = {
  	.owner		= THIS_MODULE,
  };
  
-+/* The flowtable whose hook runs on @dev's ingress, for a driver that forwards
-+ * a packet it holds outside an skb (nf_flow_offload_ip_raw()). A table's
-+ * hook carries its nf_flowtable as priv. Caller holds rcu_read_lock(). */
++/* Whether @entry is a flowtable's hook, which carries its nf_flowtable as
++ * priv, rather than a netdev chain's. */
++static bool nf_flow_table_hook(const struct nf_hook_entry *entry)
++{
++	return entry->hook == nf_flow_offload_inet_hook ||
++	       entry->hook == nf_flow_offload_ip_hook;
++}
++
++/* The flowtable a packet @dev receives meets first, for a driver that
++ * forwards a packet it holds outside an skb (nf_flow_offload_ip_raw()) and so
++ * stands in for all __netif_receive_skb_core() runs before that table's hook.
++ * None while anything runs ahead of the hook in software, which the driver
++ * would skip: a generic XDP program, tc (a tcx program, or a clsact or
++ * ingress qdisc), or a netdev chain of a lower priority. Caller holds
++ * rcu_read_lock(). */
 +struct nf_flowtable *nf_flow_table_ingress(const struct net_device *dev)
++{
++#ifdef CONFIG_NETFILTER_INGRESS
++	const struct nf_hook_entries *e;
++
++	/* As the receive path asks, do_xdp_generic() and sch_handle_ingress()
++	 * running nothing without them. */
++	if (rcu_access_pointer(dev->xdp_prog))
++		return NULL;
++#ifdef CONFIG_NET_XGRESS
++	if (rcu_access_pointer(dev->tcx_ingress))
++		return NULL;
++#endif
++	e = rcu_dereference(dev->nf_hooks_ingress);
++	if (e && e->num_hook_entries && nf_flow_table_hook(&e->hooks[0]))
++		return e->hooks[0].priv;
++#endif
++	return NULL;
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_ingress);
++
++/* Whether a netdev chain -- any hook but a flowtable's -- runs on what @dev
++ * receives, wherever it sits on the list: for a driver that takes packets off
++ * @dev past the stack, where a flowtable of its own always hooks @dev. Caller
++ * holds rcu_read_lock(). */
++bool nf_flow_table_ingress_chains(const struct net_device *dev)
 +{
 +#ifdef CONFIG_NETFILTER_INGRESS
 +	const struct nf_hook_entries *e = rcu_dereference(dev->nf_hooks_ingress);
 +	unsigned int i;
 +
 +	for (i = 0; e && i < e->num_hook_entries; i++)
-+		if (e->hooks[i].hook == nf_flow_offload_inet_hook ||
-+		    e->hooks[i].hook == nf_flow_offload_ip_hook)
-+			return e->hooks[i].priv;
++		if (!nf_flow_table_hook(&e->hooks[i]))
++			return true;
 +#endif
-+	return NULL;
++	return false;
 +}
-+EXPORT_SYMBOL_GPL(nf_flow_table_ingress);
++EXPORT_SYMBOL_GPL(nf_flow_table_ingress_chains);
 +
  static int __init nf_flow_inet_module_init(void)
  {

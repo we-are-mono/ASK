@@ -141,12 +141,18 @@ static bool ft_wg_drained(const struct net_device *dev)
 
 /* Give a claimed registration back to its watch, last on the list so no other
  * device waits behind it. Only this worker frees a watch, and never one that
- * holds a registration. Caller holds ft_wg_lock. */
+ * holds a registration. Caller holds ft_wg_lock.
+ *
+ * Counted again, the registration wants the tc sample again: if the claim
+ * took the count through zero, the sample's worker may have gone idle and had
+ * cdx forget the answer, which keeps the fast path off every port until a
+ * pass is published. */
 static void ft_wg_unclaim(struct ft_wg_watch *w, struct cdx_wg_dev *wdev)
 {
 	w->wdev = wdev;
 	ft_wg_registered++;
 	list_move_tail(&w->list, &ft_wg_watches);
+	ft_tc_kick();
 }
 
 /* Whether a watch other than the device's own still holds a registration for
@@ -230,6 +236,7 @@ static void ft_wg_work_fn(struct work_struct *work)
 
 		if (dev) {
 			struct cdx_wg_dev *made = NULL;
+			bool registered = false;
 
 			/* Re-read the decision under the locks that make it
 			 * true: the device may have gone down or started
@@ -248,6 +255,7 @@ static void ft_wg_work_fn(struct work_struct *work)
 					w->wdev_dev = dev;
 					made = NULL;
 					ft_wg_registered++;
+					registered = true;
 				} else {
 					/* Give up on this device rather than
 					 * spin: an add that failed once fails
@@ -262,6 +270,12 @@ static void ft_wg_work_fn(struct work_struct *work)
 			}
 			mutex_unlock(&ft_wg_lock);
 
+			/* cdx keeps the fast path off every port until it is
+			 * told what tc runs on them: a sample now, rather than
+			 * at the next interval, and the passes from there on
+			 * while the device stays registered. */
+			if (registered)
+				ft_tc_kick();
 			/* The watch went away while the transaction was open:
 			 * do not leak the registration it no longer owns. */
 			if (made)
