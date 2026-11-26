@@ -4269,6 +4269,15 @@ int cdx_tc_block_setup(struct flow_block_offload *f, struct list_head *driver_li
 {
 	struct flow_block_cb *block_cb;
 
+	/* A clsact qdisc's block, which tc always names. nf_tables offloads a
+	 * netdev chain through the same ndo, with a clsact binder type and no
+	 * qdisc, and binds under its commit mutex rather than the RTNL this
+	 * module's lists rely on; its chains carry no police action or DSCP
+	 * map, and a callback bound for one would leave the port busy to
+	 * tc's own clsact. Refused before anything is taken, it stays in
+	 * software, and its unbind finds nothing below. */
+	if (f->command == FLOW_BLOCK_BIND && !f->sch)
+		return -EOPNOTSUPP;
 	f->driver_block_list = driver_list;
 	switch (f->command) {
 	case FLOW_BLOCK_BIND:

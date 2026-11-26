@@ -17,7 +17,8 @@ from _kernel_source import kernel_source
 # The walk through the verbs, then the cases that stand apart from it: each a
 # failure of the hardware, run in a process of its own so that one assertion
 # failing does not hide the next case.
-CASES = ["verbs", "renamed", "block_reference", "matchall_deferred", "matchall_destroy_deferred",
+CASES = ["verbs", "renamed", "block_reference", "nft_bind", "matchall_deferred",
+         "matchall_destroy_deferred",
          "matchall_refused_destroy", "flower_destroy_deferred", "pool",
          "counters_unread", "channel_shut", "locking"]
 

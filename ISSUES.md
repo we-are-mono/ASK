@@ -152,6 +152,9 @@ result independently of those temporary files.
 
 ## Open
 
+- [x] **A477 — an nft `flags offload` netdev chain bound cdx's police block callback.** A later tc clsact on the
+  port then failed busy; only binds naming a qdisc (tc's) are taken now (_:/^cdx: bind filter callbacks for tc/_).
+
 - [x] **A310 — cdx's clsact police/DSCP block callbacks could outlive the module, on a failed init or an unload.** tc
   is served only once init can no longer fail, and each bound callback pins the module (_:/^cdx: let no tc filter/_).
 

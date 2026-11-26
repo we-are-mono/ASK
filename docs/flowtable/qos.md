@@ -560,7 +560,10 @@ driver can take it off sooner. So each holds a reference on cdx from its bind
 until tc frees it (`cdx_tc_block_setup()`), and `rmmod cdx` is refused while
 any is bound; and the ndo is registered by the last step of module init
 (`cdx_htb_start()`), since a module whose init fails is freed whatever
-references it holds.
+references it holds. Only tc's own clsact blocks are bound: an nf_tables
+`flags offload` netdev chain reaches the same ndo with a clsact binder type
+but no qdisc, carries no police action or DSCP map, and is refused, so it
+runs in software and leaves the port free for a clsact.
 
 *Proved on hardware, 2026-09-17.* `ethtool -k eth3` reports `hw-tc-offload:
 on`, and with the ndo present a policy still binds — `bindings: 2`, so

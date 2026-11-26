@@ -203,12 +203,17 @@ enum flow_block_binder_type {
     FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS,
 };
 struct flow_block { struct list_head cb_list; };
+/* The qdisc a tc block belongs to, which tc always names and nf_tables never
+ * does. */
+struct Qdisc { int unused; };
+static struct Qdisc clsact;
 struct flow_block_offload {
     enum flow_block_command command;
     enum flow_block_binder_type binder_type;
     struct flow_block *block;
     struct list_head cb_list;
     struct list_head *driver_block_list;
+    struct Qdisc *sch;
 };
 typedef int flow_setup_cb_t(enum tc_setup_type type, void *type_data, void *cb_priv);
 struct flow_block_cb {
@@ -1272,7 +1277,8 @@ static bool replay_fails;
 static int tc_block(struct net_device *d, struct flow_block *block,
                     enum flow_block_command command, enum flow_block_binder_type binder)
 {
-    struct flow_block_offload bo = { .command = command, .binder_type = binder, .block = block };
+    struct flow_block_offload bo = { .command = command, .binder_type = binder, .block = block,
+        .sch = &clsact };
     struct flow_block_cb *cb, *next;
     int rc;
 
@@ -1364,12 +1370,41 @@ static void block_reference(void)
     assert(this_module.refs == 0 && list_empty(&b3.cb_list) && allocations == before);
 }
 
+/* nf_tables offloads a netdev chain through the same ndo, with the binder type
+ * a clsact ingress block has and no qdisc (nft_flow_block_offload_init()),
+ * under its commit mutex rather than RTNL. A chain never carries a police
+ * action, so its bind is refused before anything is taken: the chain stays
+ * in software, and a clsact added to the port after it is not turned away as
+ * busy. */
+static void nft_bind(void)
+{
+    struct flow_block chain, b4;
+    struct flow_block_offload bo = { .command = FLOW_BLOCK_BIND,
+        .binder_type = FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS, .block = &chain };
+    unsigned before = allocations;
+
+    INIT_LIST_HEAD(&chain.cb_list);
+    INIT_LIST_HEAD(&bo.cb_list);
+    INIT_LIST_HEAD(&b4.cb_list);
+    assert(cdx_police_setup_block(&dev, &bo) == -EOPNOTSUPP);
+    assert(list_empty(&bo.cb_list) && !this_module.refs && allocations == before);
+    /* Its unbind finds nothing, and answers as for any bind refused. */
+    bo.command = FLOW_BLOCK_UNBIND;
+    assert(cdx_police_setup_block(&dev, &bo) == -EOPNOTSUPP);
+    /* tc's clsact on the same port binds, and lets go. */
+    assert(tc_block(&dev, &b4, FLOW_BLOCK_BIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == 0);
+    assert(this_module.refs == 1);
+    assert(tc_block(&dev, &b4, FLOW_BLOCK_UNBIND, FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS) == 0);
+    assert(!this_module.refs && allocations == before);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } cases[] = {
         { "verbs", verbs },
         { "renamed", renamed },
         { "block_reference", block_reference },
+        { "nft_bind", nft_bind },
         { "matchall_deferred", matchall_deferred },
         { "matchall_destroy_deferred", matchall_destroy_deferred },
         { "matchall_refused_destroy", matchall_refused_destroy },
