@@ -190,6 +190,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A480 — a multicast root's early failure returned an uninitialized result.** One that read as the full bucket
+  went unlogged as capacity; every way out before the add now says FAILURE (_:/^cdx: say FAILURE from a multicast root/_).
+
 - [x] **A479 — netconsole on a DPAA port polled QMan portals that were another CPU's, or unset.** netpoll's budget-0
   poll now leaves the portal alone; no poll controller under the portal's NAPI (_:/^sdk_dpaa: keep netpoll off the QMan portals/_).
 

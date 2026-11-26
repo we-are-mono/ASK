@@ -37,6 +37,39 @@ def test_mcast_root_hop_semantics(tmp_path):
     run_process([str(binary)], check=True, timeout=30)
 
 
+def test_mcast_root_insert_failures(tmp_path):
+    """Every way out of the root's insert before the table holds it says
+    FAILURE, frees what it took and clears the entry's record; only the
+    table's full bucket says -EXFULL, which the caller takes for capacity and
+    does not log. Built with warnings as errors, which is what proves that no
+    way out reads a result nothing has set: an early one that did could come
+    back as the full bucket and go unreported."""
+    source = (ROOT / "cdx/cdx_ehash.c").read_text()
+    header = (kernel_line.sdk() / HEADER).read_text()
+    misc = (ROOT / "cdx/misc.h").read_text()
+    (tmp_path / "mcast_insert_defines.inc").write_text("".join(
+        re.search(rf"^#define {name}\b.*$", text, re.M).group() + "\n"
+        for text, names in ((misc, ("SUCCESS", "FAILURE")),
+                            (header, ("EHASH_ADD_BUCKET_FULL", "MAX_EN_EHASH_ENTRY_SIZE",
+                                      "TBLENTRY_OPC_ALIGN", "MAX_OPCODES",
+                                      "SET_TIMESTAMP_ENABLE", "SET_STATS_ENABLE",
+                                      "SET_OPC_OFFSET", "SET_PARAM_OFFSET",
+                                      "GET_PARAM_OFFSET")))
+        for name in names))
+    (tmp_path / "mcast_insert.inc").write_text(
+        function(source, "insert_mcast_entry_in_classif_table"))
+    binary = tmp_path / "mcast_insert"
+    run_process([
+        os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
+        str(Path(__file__).with_name("mcast_insert.c")), "-o", str(binary),
+    ], check=True)
+    run_process([str(binary)], check=True, timeout=30, env={
+        **os.environ, "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
+        "UBSAN_OPTIONS": "halt_on_error=1",
+    })
+
+
 def test_bridge_mode_reaches_root_and_cannot_change_on_replace():
     from _host_mcast_backend import (code)
     adapter = flowtable_source()

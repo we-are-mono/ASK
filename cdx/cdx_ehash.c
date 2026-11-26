@@ -1975,15 +1975,17 @@ int insert_mcast_entry_in_classif_table(struct _tCtEntry *entry,
 	uint16_t flags;
 	uint32_t key_size;
 	uint8_t *ptr;
-	int retval;
-	
+	/* What every way out before the table answers says: only the add can
+	 * make it the full bucket the caller leaves unlogged. */
+	int retval = FAILURE;
+
 	DPA_INFO("%s::\n", __func__);
 #ifdef CDX_DPA_DEBUG
 /*	display_ctentry(entry); */
 #endif
-	
+
 	entry->ct = NULL;
-	tbl_entry = NULL;	
+	tbl_entry = NULL;
 	
 	info = kzalloc(sizeof(struct ins_entry_info), GFP_KERNEL);
 	if (!info)
