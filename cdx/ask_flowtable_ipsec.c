@@ -439,37 +439,63 @@ struct ft_policy_tuple {
 	__be16 sport, dport;
 };
 
-static bool ft_policy_selects(const struct xfrm_policy *pol, u8 family, u8 proto,
-			      const struct ft_policy_tuple *tuples, unsigned int n)
+/* @fl is the caller's, zeroed once for a whole walk rather than once a
+ * question: every question writes all that the selector match reads in its
+ * family -- the protocol, both addresses and both ports -- and nothing a
+ * question writes in one family lands where the other family's match reads
+ * anything it does not write itself, so the rest stays zero throughout. */
+static bool ft_policy_selects(const struct ft_policy_change *change, u8 family, u8 proto,
+			      const struct ft_policy_tuple *tuples, unsigned int n,
+			      struct flowi *fl)
 {
-	struct flowi fl;
 	unsigned int i;
 
-	if (pol->family != family)
+	if (change->family != family)
 		return false;
-	/* Every field a tuple sets is set for each one; the rest stay zero. */
-	memset(&fl, 0, sizeof(fl));
-	fl.flowi_proto = proto;
+	fl->flowi_proto = proto;
 	for (i = 0; i < n; i++) {
 		if (family == AF_INET) {
-			fl.u.ip4.saddr = tuples[i].src->ip;
-			fl.u.ip4.daddr = tuples[i].dst->ip;
-			fl.u.ip4.fl4_sport = tuples[i].sport;
-			fl.u.ip4.fl4_dport = tuples[i].dport;
+			fl->u.ip4.saddr = tuples[i].src->ip;
+			fl->u.ip4.daddr = tuples[i].dst->ip;
+			fl->u.ip4.fl4_sport = tuples[i].sport;
+			fl->u.ip4.fl4_dport = tuples[i].dport;
 		} else {
-			fl.u.ip6.saddr = tuples[i].src->in6;
-			fl.u.ip6.daddr = tuples[i].dst->in6;
-			fl.u.ip6.fl6_sport = tuples[i].sport;
-			fl.u.ip6.fl6_dport = tuples[i].dport;
+			fl->u.ip6.saddr = tuples[i].src->in6;
+			fl->u.ip6.daddr = tuples[i].dst->in6;
+			fl->u.ip6.fl6_sport = tuples[i].sport;
+			fl->u.ip6.fl6_dport = tuples[i].dport;
 		}
-		if (xfrm_selector_match(&pol->selector, &fl, family))
+		if (xfrm_selector_match(&change->selector, fl, family))
 			return true;
 	}
 	return false;
 }
 
-bool ft_policy_covers(const struct xfrm_policy *pol,
-		      const struct cdx_ft_rule *rule)
+/* What a policy change reported says of the directions it can select, copied
+ * out of the policy the event only lends. No policy at all is a default that
+ * changed, and a mark or an interface in the key bound it by what a
+ * direction's rule does not carry. A policy with an if_id selects none of
+ * them: every lookup made for an admissible direction carries if_id 0, and
+ * xfrm_policy_match() wants the two equal (A463). */
+void ft_policy_change_of(const struct xfrm_policy *pol,
+			 struct ft_policy_change *change)
+{
+	memset(change, 0, sizeof(*change));
+	change->none = pol && pol->if_id;
+	if (change->none)
+		return;
+	change->unbounded = !pol || pol->mark.v || pol->mark.m ||
+			    pol->selector.ifindex;
+	if (change->unbounded)
+		return;
+	memcpy(&change->selector, &pol->selector, sizeof(change->selector));
+	change->family = pol->family;
+}
+
+/* Whether the change can select one of the direction's tuples, asked through
+ * @fl, which the caller zeroed (ft_policy_selects()). */
+bool ft_policy_covers(const struct ft_policy_change *change,
+		      const struct cdx_ft_rule *rule, struct flowi *fl)
 {
 	const struct ft_policy_tuple tuples[] = {
 		{ &rule->new_src, &rule->new_dst, rule->new_sport, rule->new_dport },
@@ -479,18 +505,17 @@ bool ft_policy_covers(const struct xfrm_policy *pol,
 		{ &rule->src, &rule->dst, rule->sport, rule->dport },
 	};
 
-	if (pol && pol->if_id)
+	if (change->none)
 		return false;
-	if (!pol || pol->mark.v || pol->mark.m || pol->selector.ifindex ||
-	    rule->in_tunnel.present || rule->out_tunnel.present)
+	if (change->unbounded || rule->in_tunnel.present || rule->out_tunnel.present)
 		return true;
 	if (rule->xlat_family)
 		/* The arriving tuple and its reverse; the translated ones. */
-		return ft_policy_selects(pol, rule->family, rule->proto, &tuples[4], 1) ||
-		       ft_policy_selects(pol, rule->family, rule->proto, &tuples[2], 1) ||
-		       ft_policy_selects(pol, rule->xlat_family, rule->proto, &tuples[0], 1) ||
-		       ft_policy_selects(pol, rule->xlat_family, rule->proto, &tuples[3], 1);
-	return ft_policy_selects(pol, rule->family, rule->proto, tuples, ARRAY_SIZE(tuples));
+		return ft_policy_selects(change, rule->family, rule->proto, &tuples[4], 1, fl) ||
+		       ft_policy_selects(change, rule->family, rule->proto, &tuples[2], 1, fl) ||
+		       ft_policy_selects(change, rule->xlat_family, rule->proto, &tuples[0], 1, fl) ||
+		       ft_policy_selects(change, rule->xlat_family, rule->proto, &tuples[3], 1, fl);
+	return ft_policy_selects(change, rule->family, rule->proto, tuples, ARRAY_SIZE(tuples), fl);
 }
 
 /* The receiving end of a direction, or with `reverse` of the other one: the
@@ -616,18 +641,18 @@ denied:
  * dependency here: Linux stops using its cached lookup immediately, the flow
  * is readmitted from scratch on the next packet, and the SA it then names is
  * whichever one the policy resolves to by that point.
+ *
+ * Synchronous, and through the SA's records: the directions sending and
+ * receiving through it, at a cost of those alone, under a lock the deletion
+ * may already hold bottom halves off for (A469).
  */
 static void ft_ipsec_retire_sa(u16 handle)
 {
-	struct cdx_ft_entry *entry;
-
 	if (!handle)
 		return;
 	spin_lock_bh(&ft_watch_lock);
-	list_for_each_entry(entry, &ft_neigh_entries, neigh_list)
-		if (entry->rule.sa_handle == handle ||
-		    entry->rule.in_sa_handle == handle)
-			ft_owner_invalidate(entry->owner, &ft_ipsec_invalidations);
+	ft_dep_invalidate(FT_DEP_SA_OUT, handle, &ft_ipsec_invalidations);
+	ft_dep_invalidate(FT_DEP_SA_IN, handle, &ft_ipsec_invalidations);
 	spin_unlock_bh(&ft_watch_lock);
 }
 
@@ -639,11 +664,8 @@ static void ft_ipsec_retire_sa(u16 handle)
  * the SA transmits into its own path. Caller holds ft_watch_lock. */
 static void ft_ipsec_path_moved(u16 handle)
 {
-	struct cdx_ft_entry *entry;
-
-	list_for_each_entry(entry, &ft_neigh_entries, neigh_list)
-		if (handle && entry->rule.sa_handle == handle)
-			ft_owner_invalidate(entry->owner, &ft_mtu_invalidations);
+	if (handle)
+		ft_dep_invalidate(FT_DEP_SA_OUT, handle, &ft_mtu_invalidations);
 }
 
 /* ------------------------------------------- following a peer that moves
@@ -833,28 +855,22 @@ void ft_ipsec_neigh_moved(struct neighbour *neigh)
 	}
 }
 
-/* A route covering this prefix changed, so the gateway an SA's frames leave
- * by may have. Unlike the neighbour case there is nothing to compare here --
- * the answer is whatever the FIB now returns -- so every SA under the prefix
- * is re-resolved and the work discards the ones that did not move.
- * Caller holds ft_watch_lock.
+/* Routes changed, so the gateway an SA's frames leave by may have. Unlike the
+ * neighbour case there is nothing to compare here -- the answer is whatever
+ * the FIB now returns -- so every SA whose peer a changed prefix covers is
+ * re-resolved and the work discards the ones that did not move. @covered
+ * answers for the changes the retirement worker took over (ft_changes_apply()),
+ * once a watch however many there were. Caller holds ft_watch_lock.
  */
-void ft_ipsec_route_moved(u8 family, const void *dst, __be32 mask,
-			  unsigned int prefixlen)
+void ft_ipsec_routes_moved(bool (*covered)(const void *changes, u8 family,
+					   const union nf_inet_addr *addr),
+			   const void *changes)
 {
 	struct ft_ipsec_watch *watch;
 
-	list_for_each_entry(watch, &ft_ipsec_watches, list) {
-		if (watch->family != family)
-			continue;
-		if (family == AF_INET) {
-			if ((watch->peer.ip ^ *(const __be32 *)dst) & mask)
-				continue;
-		} else if (!ipv6_prefix_equal(&watch->peer.in6, dst, prefixlen)) {
-			continue;
-		}
-		ft_ipsec_mark(watch);
-	}
+	list_for_each_entry(watch, &ft_ipsec_watches, list)
+		if (covered(changes, watch->family, &watch->peer))
+			ft_ipsec_mark(watch);
 }
 
 /* Everything, for the events that say only that routing changed. */

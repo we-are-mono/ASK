@@ -101,8 +101,27 @@ the entry's list lifetime. The two dependencies a station can drive from the
 LAN at packet rate are indexed the same way: bridge FDB events look up flows by
 destination MAC and VID, neighbour updates by neighbour object, so a MAC flood
 costs one bucket per learn rather than a walk under the bridge's hash lock.
-Administrative notifications (prefix, device, policy, nexthop) still walk the
-bounded watch list, because one such change can affect every flow.
+Device events and an SA's deletion find their flows through records, one per
+device and per SA handle that a published flow depends on, each holding a link
+from every such flow: an event costs the flows it affects, and nothing for a
+device or SA no flow uses. The SA's retirement stays synchronous, before its
+handle can be reused.
+
+A prefix or policy change can cover any flow, so no record names what it
+affects, and patch 140 raises a route event per alias -- a table flush or a
+link going down is one per route. The notifier only notes the change, in a
+bounded set (`FT_ROUTE_CHANGES` prefixes per family, `FT_POLICY_CHANGES`
+selectors, and whether a rule or nexthop change retires everything), and the
+retirement worker matches all it noted against every flow in one walk per run,
+under the transaction, right before its scan. What that marks leaves with the
+scan that would have taken it out had the notifier marked it, so a stale flow
+stays in hardware no longer than before. The set coalesces nested prefixes and
+repeated selectors. A prefix past its room merges the two noted neighbours that
+share the longest prefix into that prefix, which covers both, so a partial
+table's flap leaves the flows of the rest alone; selectors past theirs count as
+any policy. Either retires more than the changes did, never less, and
+Netfilter re-offers what it retired, which admission revalidates. No notifier
+walks the table (A469).
 
 Patch 140 supplies borrowed conntrack, both selected destinations, effective
 directional MTU and the table's accounting requirement. Context version 5 also
@@ -611,8 +630,10 @@ The required ordering and wait boundaries are:
   On contention they drop RTNL, wait for and release the mutex, then retry.
   Shutdown stops its timer before releasing both locks between cleanup retries.
 - Netfilter work flushes always happen outside a backend transaction.
-- Notifiers inspect immutable dependencies under `ft_watch_lock`, latch
-  invalidation and queue work. They never start a backend transaction, with
+- Notifiers inspect immutable dependencies under `ft_watch_lock` -- through an
+  index or record, never by walking every flow -- latch invalidation or note
+  a route or policy change, and queue work. They never start a backend
+  transaction, with
   one exception: a port's `NETDEV_GOING_DOWN` takes every direction and
   bridged pair through the port out of the hardware itself, a batch per hold
   of the transaction, under the RTNL the event arrives with. Nothing holding

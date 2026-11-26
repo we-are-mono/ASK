@@ -109,16 +109,136 @@ static u32 ft_fdb_key(const u8 *mac, u16 vid)
 	return jhash2(key, ARRAY_SIZE(key), ft_hash_seed);
 }
 
+/* Where a record sits in ft_deps: a device pointer and an SA handle never
+ * share a key, the kind kept in the top bits. */
+static unsigned long ft_dep_hash(enum ft_dep_kind kind, unsigned long key)
+{
+	return key ^ ((unsigned long)kind << (BITS_PER_LONG - 2));
+}
+
+/* The record of what @key names, or NULL while no published direction depends
+ * on it. Under ft_watch_lock, or the transaction, which every change to the
+ * records also takes. */
+struct ft_dep *ft_dep_find(enum ft_dep_kind kind, unsigned long key)
+{
+	struct ft_dep *dep;
+
+	hash_for_each_possible(ft_deps, dep, node, ft_dep_hash(kind, key))
+		if (dep->kind == kind && dep->key == key)
+			return dep;
+	return NULL;
+}
+
+/* The part a device plays in a direction that depends on it: a port, a device
+ * the rule names, or one its walk crossed. ft_crossed_hold() keeps every device
+ * the rule names off the crossed list, so the three never overlap, and an
+ * unpublish reads the same answer as the publish it undoes. */
+static enum ft_device_role ft_dep_role(const struct cdx_ft_entry *entry,
+				       const struct ft_dep *dep)
+{
+	const struct net_device *dev = (const struct net_device *)dep->key;
+
+	if (entry->rule.in == dev || entry->rule.out == dev)
+		return FT_DEV_PORT;
+	return ft_rule_names(&entry->rule, dev) ? FT_DEV_NAMED : FT_DEV_CROSSED;
+}
+
+/* Link an entry to the record of @key, making the record if there is none.
+ * In the admission's transaction, which every change to the records takes,
+ * so what the lookup found stays until the link is published or given back;
+ * the allocation may sleep, and its failure refuses the direction with
+ * nothing published. */
+static int ft_dep_add(struct cdx_ft_entry *entry, enum ft_dep_kind kind,
+		      unsigned long key)
+{
+	struct ft_dep *dep = ft_dep_find(kind, key);
+	struct ft_dep_link *link;
+	unsigned int i;
+
+	/* Two links to one record would free it under the second. */
+	for (i = 0; dep && i < entry->ndeps; i++)
+		if (WARN_ON_ONCE(entry->deps[i].dep == dep))
+			return 0;
+	if (!dep) {
+		dep = kzalloc(sizeof(*dep), GFP_KERNEL);
+		if (!dep)
+			return -ENOMEM;
+		dep->key = key;
+		dep->kind = kind;
+		INIT_LIST_HEAD(&dep->links);
+		spin_lock_bh(&ft_watch_lock);
+		hash_add(ft_deps, &dep->node, ft_dep_hash(kind, key));
+		spin_unlock_bh(&ft_watch_lock);
+	}
+	link = &entry->deps[entry->ndeps++];
+	INIT_LIST_HEAD(&link->node);
+	link->dep = dep;
+	link->entry = entry;
+	return 0;
+}
+
+/* The records of everything an entry depends on that a device event or an
+ * SA's deletion names: each device its rule names, each its walk crossed --
+ * which ft_crossed_hold() keeps apart from those and from one another -- and
+ * the SA at either end, the links sized to exactly those once the crossed
+ * devices are known. Before the entry is published, which links it to them
+ * (ft_watch_publish()); ft_neigh_detach() gives back whatever this got,
+ * published or not. In the transaction, under the admission's RTNL. */
+int ft_deps_resolve(struct cdx_ft_entry *entry)
+{
+	const struct net_device *devs[FT_RULE_DEVICES];
+	unsigned int i, n = ft_rule_devices(&entry->rule, devs);
+	int rc = 0;
+
+	cdx_ft_assert_held();
+	entry->deps = kcalloc(n + entry->ncrossed + !!entry->rule.sa_handle +
+			      !!entry->rule.in_sa_handle, sizeof(*entry->deps), GFP_KERNEL);
+	if (!entry->deps)
+		return -ENOMEM;
+	for (i = 0; !rc && i < n; i++)
+		rc = ft_dep_add(entry, FT_DEP_DEV, (unsigned long)devs[i]);
+	for (i = 0; !rc && i < entry->ncrossed; i++)
+		rc = ft_dep_add(entry, FT_DEP_DEV, (unsigned long)entry->crossed[i]);
+	if (!rc && entry->rule.sa_handle)
+		rc = ft_dep_add(entry, FT_DEP_SA_OUT, entry->rule.sa_handle);
+	if (!rc && entry->rule.in_sa_handle)
+		rc = ft_dep_add(entry, FT_DEP_SA_IN, entry->rule.in_sa_handle);
+	return rc;
+}
+
+/* Mark every direction that depends on what @key names, at the cost of those
+ * directions alone. Caller holds ft_watch_lock. */
+void ft_dep_invalidate(enum ft_dep_kind kind, unsigned long key, atomic64_t *counter)
+{
+	struct ft_dep *dep = ft_dep_find(kind, key);
+	struct ft_dep_link *link;
+
+	lockdep_assert_held(&ft_watch_lock);
+	if (!dep)
+		return;
+	list_for_each_entry(link, &dep->links, node)
+		ft_owner_invalidate(link->entry->owner, counter);
+}
+
 /* Put an entry on the watch list and into the indexes its dependencies name.
  * Called with ft_watch_lock held. */
 static void ft_watch_publish(struct cdx_ft_entry *entry)
 {
+	unsigned int i;
+
 	list_add_tail(&entry->neigh_list, &ft_neigh_entries);
 	if (entry->rule.out_bridge)
 		hash_add(ft_fdb_watch, &entry->fdb_node,
 			 ft_fdb_key(entry->rule.dst_mac, entry->rule.out_bridge_vid));
 	if (entry->neigh)
 		hash_add(ft_neigh_watch, &entry->neigh_node, (unsigned long)entry->neigh);
+	for (i = 0; i < entry->ndeps; i++) {
+		struct ft_dep_link *link = &entry->deps[i];
+
+		list_add_tail(&link->node, &link->dep->links);
+		if (link->dep->kind == FT_DEP_DEV)
+			link->dep->roles[ft_dep_role(entry, link->dep)]++;
+	}
 }
 
 int ft_neigh_attach(struct cdx_ft_entry *entry)
@@ -131,9 +251,10 @@ int ft_neigh_attach(struct cdx_ft_entry *entry)
 	 * device is NOARP, arp_constructor() rewrites the key of every
 	 * neighbour on it to INADDR_ANY and leaves the hardware address zero,
 	 * so there is nothing to validate against and nothing to keep warm.
-	 * Publish the entry on the watch list all the same -- that list is what
-	 * every device and route notifier scans, and an entry missing from it
-	 * is retired by nothing at all. */
+	 * Publish the entry on the watch list all the same -- that list, and
+	 * the device and SA records publication links it to, are how every
+	 * route, policy, device and SA change reaches it, and an entry missing
+	 * from them is retired by nothing at all. */
 	/* A WireGuard egress resolves no neighbour either: its address is made
 	 * up (cdx_ft_wg_mac()) and the device itself is the dependency. */
 	if (entry->rule.out_session.present || cdx_ft_wg_dev(entry->rule.out)) {
@@ -190,10 +311,14 @@ int ft_neigh_attach(struct cdx_ft_entry *entry)
 /* Watch-list membership and neighbour ownership are no longer the same thing:
  * a PPPoE egress is published with no neighbour at all. Unlink by the list's
  * own emptiness, which admission initialises, so this stays correct both for
- * an entry that never reached the list and for one holding no neighbour. */
+ * an entry that never reached the list and for one holding no neighbour. The
+ * same for each record link, and a record left with no link goes: the one an
+ * admission refused after making it as well as one whose last direction this
+ * is. In the transaction, as every change to the records is. */
 void ft_neigh_detach(struct cdx_ft_entry *entry)
 {
 	struct neighbour *neigh = entry->neigh;
+	unsigned int i;
 
 	spin_lock_bh(&ft_watch_lock);
 	if (!list_empty(&entry->neigh_list))
@@ -202,7 +327,24 @@ void ft_neigh_detach(struct cdx_ft_entry *entry)
 		hash_del(&entry->fdb_node);
 	if (!hlist_unhashed(&entry->neigh_node))
 		hash_del(&entry->neigh_node);
+	for (i = 0; i < entry->ndeps; i++) {
+		struct ft_dep_link *link = &entry->deps[i];
+		struct ft_dep *dep = link->dep;
+
+		if (!list_empty(&link->node)) {
+			list_del_init(&link->node);
+			if (dep->kind == FT_DEP_DEV)
+				dep->roles[ft_dep_role(entry, dep)]--;
+		}
+		if (list_empty(&dep->links)) {
+			hash_del(&dep->node);
+			kfree(dep);
+		}
+	}
+	entry->ndeps = 0;
 	spin_unlock_bh(&ft_watch_lock);
+	kfree(entry->deps);
+	entry->deps = NULL;
 	if (!neigh)
 		return;
 	entry->neigh = NULL;
@@ -343,52 +485,50 @@ bool ft_entry_uses(const struct cdx_ft_entry *entry, const struct net_device *de
 static bool ft_device_used(const struct net_device *dev)
 {
 	struct cdx_ft_binding *binding;
-	struct cdx_ft_entry *entry;
+	struct ft_dep *dep;
 
 	lockdep_assert_held(&ft_watch_lock);
 	/* Bindings matter before the first flow arrives, and a directional
 	 * flow's egress need not have an ingress binding of its own. Compare
-	 * pinned device objects, never names or recyclable interface indices. */
+	 * pinned device objects, never names or recyclable interface indices:
+	 * a published direction that uses the device -- names it or crossed it
+	 * (ft_entry_uses()) -- links the device's record. */
 	list_for_each_entry(binding, &ft_bindings, list)
 		if (binding->dev == dev)
 			return true;
-	list_for_each_entry(entry, &ft_neigh_entries, neigh_list)
-		if (ft_entry_uses(entry, dev))
-			return true;
-	return false;
+	dep = ft_dep_find(FT_DEP_DEV, (unsigned long)dev);
+	return dep && !list_empty(&dep->links);
 }
 
-/* The strongest part @dev plays here. Pinned device objects are compared,
+/* The strongest part @dev plays here, read off the bindings, which are
+ * bounded, and the device's record. Pinned device objects are compared,
  * never names or recyclable interface indices. A physical port is never
  * crossed -- a path's walk ends on it -- so a crossed device is never a
  * port as well. */
 static enum ft_device_role ft_device_role(const struct net_device *dev)
 {
-	bool port = false, named = false, crossed = false;
+	enum ft_device_role role = FT_DEV_UNUSED;
 	struct cdx_ft_binding *binding;
-	struct cdx_ft_entry *entry;
+	struct ft_dep *dep;
 
 	spin_lock_bh(&ft_watch_lock);
 	list_for_each_entry(binding, &ft_bindings, list)
-		port |= binding->dev == dev;
-	list_for_each_entry(entry, &ft_neigh_entries, neigh_list) {
-		port |= entry->rule.in == dev || entry->rule.out == dev;
-		named |= ft_rule_names(&entry->rule, dev);
-		crossed |= ft_entry_crosses(entry, dev);
-	}
+		if (binding->dev == dev)
+			role = FT_DEV_PORT;
+	dep = ft_dep_find(FT_DEP_DEV, (unsigned long)dev);
+	if (dep && role != FT_DEV_PORT)
+		role = dep->roles[FT_DEV_PORT] ? FT_DEV_PORT :
+		       dep->roles[FT_DEV_NAMED] ? FT_DEV_NAMED :
+		       dep->roles[FT_DEV_CROSSED] ? FT_DEV_CROSSED : FT_DEV_UNUSED;
 	spin_unlock_bh(&ft_watch_lock);
-	return port ? FT_DEV_PORT : named ? FT_DEV_NAMED :
-	       crossed ? FT_DEV_CROSSED : FT_DEV_UNUSED;
+	return role;
 }
 
+/* Every direction that uses @dev, through its record. */
 static void ft_device_retire(const struct net_device *dev, atomic64_t *counter)
 {
-	struct cdx_ft_entry *entry;
-
 	spin_lock_bh(&ft_watch_lock);
-	list_for_each_entry(entry, &ft_neigh_entries, neigh_list)
-		if (ft_entry_uses(entry, dev))
-			ft_owner_invalidate(entry->owner, counter);
+	ft_dep_invalidate(FT_DEP_DEV, (unsigned long)dev, counter);
 	spin_unlock_bh(&ft_watch_lock);
 }
 
@@ -774,10 +914,331 @@ int ft_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
 	return NOTIFY_DONE;
 }
 
+/* ------------------------------------------------ route and policy changes
+ *
+ * A route or an XFRM policy can cover any direction -- a prefix covers
+ * addresses, a selector tuples -- so no record names what one affects. Patch
+ * 140 raises one route event per alias, so a table flush or a link going down
+ * raises one per route, and matching each against every direction under
+ * ft_watch_lock cost the routes times the table with bottom halves off, while
+ * every neighbour and FDB notifier spun on the same lock (A469). A notifier
+ * only notes the change, then, in a bounded set, and the retirement worker
+ * matches all it noted since its last run against every direction in one walk
+ * (ft_changes_apply()), in process context, right before its scan: what that
+ * marks leaves the hardware with the scan that would have taken it out had the
+ * notifier marked it, so no stale direction stays in hardware any longer than
+ * before. Linux's own flow is declined from the same mark; until then the
+ * hardware entry, which carries the flow, is as stale as it always was.
+ *
+ * The set coalesces: a prefix inside one already noted adds nothing, one
+ * holding others replaces them, and a selector noted already is not noted
+ * again. What does not fit degrades to what covers it: a prefix past the
+ * family's room merges the two noted neighbours sharing the longest prefix
+ * into that prefix, which holds both, so a partial table's flap still leaves
+ * the flows of the rest alone; past FT_POLICY_CHANGES selectors, any policy,
+ * which retires every direction. Either retires more than the changes did,
+ * never less: Netfilter offers each again on its next packet, and admission
+ * validates what it then borrows. Either way the worker walks the table once a
+ * run, however many events arrived. */
+#define FT_ROUTE_CHANGES 256
+#define FT_POLICY_CHANGES 32
+
+struct ft_route_change {
+	union nf_inet_addr dst;
+	u8 prefixlen;
+};
+
+struct ft_changes {
+	/* Per family, IPv4 first, sorted by first address and disjoint, since
+	 * none holds another; with room for the one a merge then makes room
+	 * for. */
+	struct ft_route_change route[2][FT_ROUTE_CHANGES + 1];
+	unsigned int routes[2];
+	struct ft_policy_change policy[FT_POLICY_CHANGES];
+	unsigned int policies;
+	/* A policy change no selector bounds, or more than fit. */
+	bool any_policy;
+	/* A routing change with no prefix to scope it, which retires every
+	 * direction and follows every SA, and what it counts as. */
+	atomic64_t *every;
+};
+
+/* What the notifiers noted, under ft_watch_lock; and what the retirement
+ * worker is matching, which only it touches. */
+static struct ft_changes ft_changes;
+static struct ft_changes ft_changes_matched;
+
+/* Whether @addr is in the prefix @dst/@prefixlen, both of @family. */
+static bool ft_prefix_holds(u8 family, const union nf_inet_addr *dst, u8 prefixlen,
+			    const union nf_inet_addr *addr)
+{
+	if (family == AF_INET6)
+		return ipv6_prefix_equal(&dst->in6, &addr->in6, prefixlen);
+	return !((dst->ip ^ addr->ip) & inet_make_mask(prefixlen));
+}
+
+/* The first address of @addr/@prefixlen, which the set orders prefixes by. */
+static void ft_prefix_start(u8 family, union nf_inet_addr *start,
+			    const union nf_inet_addr *addr, u8 prefixlen)
+{
+	memset(start, 0, sizeof(*start));
+	if (family == AF_INET6)
+		ipv6_addr_prefix(&start->in6, &addr->in6, prefixlen);
+	else
+		start->ip = addr->ip & inet_make_mask(prefixlen);
+}
+
+/* The first of @n sorted prefixes that starts above @addr, or with @at at or
+ * above it. */
+static unsigned int ft_route_find(const struct ft_route_change *route, unsigned int n,
+				  const union nf_inet_addr *addr, bool at)
+{
+	unsigned int lo = 0, hi = n;
+
+	while (lo < hi) {
+		unsigned int mid = lo + (hi - lo) / 2;
+		int cmp = memcmp(&route[mid].dst, addr, sizeof(*addr));
+
+		if (cmp < 0 || (cmp == 0 && !at))
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* How long a prefix holding both @a and @b can be: their common leading bits,
+ * and no more than either's own length. */
+static u8 ft_route_common(u8 family, const struct ft_route_change *a,
+			  const struct ft_route_change *b)
+{
+	unsigned int bits = 0, i, words = family == AF_INET6 ? 4 : 1;
+
+	for (i = 0; i < words; i++) {
+		u32 diff = be32_to_cpu(a->dst.ip6[i] ^ b->dst.ip6[i]);
+
+		if (diff) {
+			bits += 32 - fls(diff);
+			break;
+		}
+		bits += 32;
+	}
+	if (bits > a->prefixlen)
+		bits = a->prefixlen;
+	if (bits > b->prefixlen)
+		bits = b->prefixlen;
+	return bits;
+}
+
+/* One prefix too many: the two neighbours sharing the longest prefix become
+ * that prefix, with whatever else of the set it holds -- the merge that
+ * reaches least past what was noted, which it all still covers. */
+static void ft_route_merge(u8 family, struct ft_route_change *route, unsigned int *n)
+{
+	unsigned int i, best = 0, first, last;
+	struct ft_route_change merged;
+	u8 len, longest = 0;
+
+	for (i = 0; i + 1 < *n; i++) {
+		len = ft_route_common(family, &route[i], &route[i + 1]);
+		if (!i || len > longest) {
+			best = i;
+			longest = len;
+		}
+	}
+	ft_prefix_start(family, &merged.dst, &route[best].dst, longest);
+	merged.prefixlen = longest;
+	/* Sorted and disjoint, so what it holds is together around the pair. */
+	for (first = best;
+	     first && ft_prefix_holds(family, &merged.dst, longest, &route[first - 1].dst); first--)
+		;
+	for (last = best + 1;
+	     last + 1 < *n && ft_prefix_holds(family, &merged.dst, longest, &route[last + 1].dst); last++)
+		;
+	route[first] = merged;
+	memmove(&route[first + 1], &route[last + 1], (*n - last - 1) * sizeof(*route));
+	*n -= last - first;
+}
+
+/* Note a change to a route of @family at @dst/@prefixlen, and send the worker
+ * after it. In whatever context the routing core reports it: under RTNL for
+ * IPv4, in softirq under the FIB table lock for IPv6, so it only takes
+ * ft_watch_lock, which never nests the other way round; at a cost of the set,
+ * never of the table. */
+static void ft_route_changed(u8 family, const union nf_inet_addr *dst, u8 prefixlen)
+{
+	unsigned int f = family == AF_INET6, n, i, j;
+	struct ft_route_change *route = ft_changes.route[f];
+	struct ft_route_change change = { .prefixlen = prefixlen };
+
+	ft_prefix_start(family, &change.dst, dst, prefixlen);
+	spin_lock_bh(&ft_watch_lock);
+	n = ft_changes.routes[f];
+	i = ft_route_find(route, n, &change.dst, true);
+	/* Held by one starting where it does, no longer than it, or by the one
+	 * before, which can only hold it by being shorter. */
+	if ((i < n && !memcmp(&route[i].dst, &change.dst, sizeof(change.dst)) &&
+	     route[i].prefixlen <= prefixlen) ||
+	    (i && ft_prefix_holds(family, &route[i - 1].dst, route[i - 1].prefixlen, &change.dst)))
+		goto noted;
+	/* What it holds starts where it does or after, all together. */
+	for (j = i; j < n && ft_prefix_holds(family, &change.dst, prefixlen, &route[j].dst); j++)
+		;
+	memmove(&route[i + 1], &route[j], (n - j) * sizeof(*route));
+	route[i] = change;
+	n = n + 1 - (j - i);
+	if (n > FT_ROUTE_CHANGES)
+		ft_route_merge(family, route, &n);
+	ft_changes.routes[f] = n;
+noted:
+	spin_unlock_bh(&ft_watch_lock);
+	ft_retire_kick();
+}
+
+/* Note a policy change, as a route's is noted. Under the XFRM policy lock,
+ * possibly from a timer: borrowed for the call, so what the worker judges by
+ * is copied out. */
+static void ft_policy_changed(const struct xfrm_policy *pol)
+{
+	struct ft_policy_change change;
+	unsigned int i;
+
+	ft_policy_change_of(pol, &change);
+	if (change.none)
+		return;
+	spin_lock_bh(&ft_watch_lock);
+	if (ft_changes.any_policy)
+		goto noted;
+	if (change.unbounded) {
+		ft_changes.any_policy = true;
+		goto noted;
+	}
+	for (i = 0; i < ft_changes.policies; i++)
+		if (ft_changes.policy[i].family == change.family &&
+		    !memcmp(&ft_changes.policy[i].selector, &change.selector,
+			    sizeof(change.selector)))
+			goto noted;
+	if (ft_changes.policies == FT_POLICY_CHANGES)
+		ft_changes.any_policy = true;
+	else
+		ft_changes.policy[ft_changes.policies++] = change;
+noted:
+	spin_unlock_bh(&ft_watch_lock);
+	ft_retire_kick();
+}
+
+/* Whether a noted change covers @addr, of @family. The noted prefixes are
+ * disjoint and sorted by their first address, so the only one that can hold
+ * @addr is the last that starts at or below it. */
+static bool ft_route_covered(const struct ft_changes *c, u8 family,
+			     const union nf_inet_addr *addr)
+{
+	const struct ft_route_change *route = c->route[family == AF_INET6];
+	unsigned int i = ft_route_find(route, c->routes[family == AF_INET6], addr, false);
+
+	return i && ft_prefix_holds(family, &route[i - 1].dst, route[i - 1].prefixlen, addr);
+}
+
+/* The same, as the SA watches are asked it (ft_ipsec_routes_moved()). */
+static bool ft_route_noted(const void *changes, u8 family, const union nf_inet_addr *addr)
+{
+	return ft_route_covered(changes, family, addr);
+}
+
+/* The routes a direction depends on. The outer route of an egress tunnel is
+ * one of its own, in the outer header's family rather than the flow's, and
+ * nothing borrowed from the flow watches it: the inner destination is on the
+ * tunnel device whatever the outer route does. After NAT, current egress uses
+ * new_dst; reverse egress uses src -- both, even if only one direction is
+ * installed. Every table's and DSCP alias is matched conservatively: a new
+ * more-specific route can supersede one that never emitted a deletion event.
+ * Each in its own family: a translated direction's new_dst is in the other
+ * one, and so is the route its egress was found by. */
+static bool ft_routes_cover(const struct ft_changes *c, const struct cdx_ft_rule *rule)
+{
+	return (rule->out_tunnel.present &&
+		ft_route_covered(c, rule->out_tunnel.family, &rule->out_tunnel.remote)) ||
+	       ft_route_covered(c, ft_new_family(rule), &rule->new_dst) ||
+	       ft_route_covered(c, rule->family, &rule->src);
+}
+
+/* What retires a direction the noted changes cover, by the counter it is
+ * counted under, or NULL. One already retired is passed over. @fl is the
+ * walk's, zeroed once (ft_policy_covers()). */
+static atomic64_t *ft_changes_cover(const struct ft_changes *c,
+				    const struct cdx_ft_entry *entry, struct flowi *fl)
+{
+	unsigned int i;
+
+	if (!ft_owner_valid(entry->owner))
+		return NULL;
+	if (c->every)
+		return c->every;
+	if (ft_routes_cover(c, &entry->rule))
+		return &ft_route_invalidations;
+	if (c->any_policy)
+		return &ft_ipsec_policy_invalidations;
+	for (i = 0; i < c->policies; i++)
+		if (ft_policy_covers(&c->policy[i], &entry->rule, fl))
+			return &ft_ipsec_policy_invalidations;
+	return NULL;
+}
+
+/* Match what the notifiers noted since the last run against every direction
+ * and every SA's peer, and mark what it covers. In the retirement worker,
+ * right before its scan, under the transaction: every publication and removal
+ * takes it, so the watch list holds still without ft_watch_lock, which is
+ * held only to take the noted set over and to follow the SAs. One walk however
+ * many changes were noted, each direction asked at a cost of the set's
+ * logarithm for its routes and of FT_POLICY_CHANGES for policies, and each SA
+ * watch of the logarithm. True when it marked a direction, which the scan then
+ * takes out. */
+bool ft_changes_apply(void)
+{
+	struct ft_changes *c = &ft_changes_matched;
+	struct cdx_ft_entry *entry;
+	bool marked = false;
+	struct flowi fl;
+	unsigned int f;
+
+	cdx_ft_assert_held();
+	spin_lock_bh(&ft_watch_lock);
+	for (f = 0; f < 2; f++) {
+		c->routes[f] = ft_changes.routes[f];
+		memcpy(c->route[f], ft_changes.route[f], c->routes[f] * sizeof(c->route[f][0]));
+		ft_changes.routes[f] = 0;
+	}
+	/* An SA whose peer is under a changed prefix is resolved again;
+	 * nothing re-offers an SA the way a packet re-offers a flow. */
+	if (c->routes[0] || c->routes[1])
+		ft_ipsec_routes_moved(ft_route_noted, c);
+	c->policies = ft_changes.policies;
+	memcpy(c->policy, ft_changes.policy, c->policies * sizeof(c->policy[0]));
+	c->any_policy = ft_changes.any_policy;
+	c->every = ft_changes.every;
+	ft_changes.policies = 0;
+	ft_changes.any_policy = false;
+	ft_changes.every = NULL;
+	spin_unlock_bh(&ft_watch_lock);
+	if (c->every)
+		ft_ipsec_all_moved();
+	if (!c->routes[0] && !c->routes[1] && !c->policies && !c->any_policy && !c->every)
+		return false;
+	memset(&fl, 0, sizeof(fl));
+	list_for_each_entry(entry, &ft_neigh_entries, neigh_list) {
+		atomic64_t *counter = ft_changes_cover(c, entry, &fl);
+
+		if (counter && ft_owner_mark(entry->owner)) {
+			atomic64_inc(counter);
+			marked = true;
+		}
+	}
+	return marked;
+}
+
 static int ft_route_event(const struct netevent_ipv4_route *event)
 {
-	struct cdx_ft_entry *entry;
-	__be32 mask;
+	union nf_inet_addr dst = {};
 
 	if (!net_eq(event->net, &init_net))
 		return NOTIFY_DONE;
@@ -786,35 +1247,8 @@ static int ft_route_event(const struct netevent_ipv4_route *event)
 		ft_ipsec_all_moved();
 		return NOTIFY_DONE;
 	}
-	mask = inet_make_mask(event->prefixlen);
-	spin_lock_bh(&ft_watch_lock);
-	ft_ipsec_route_moved(AF_INET, &event->dst, mask, event->prefixlen);
-	list_for_each_entry(entry, &ft_neigh_entries, neigh_list) {
-		/* The outer route of an egress tunnel is a dependency of its
-		 * own, in the outer header's family rather than the flow's,
-		 * and nothing borrowed from the flow watches it: the inner
-		 * destination is on the tunnel device whatever the outer
-		 * route does. Matched on the outer destination, by the same
-		 * conservative rule as the inner endpoints below. */
-		if (entry->rule.out_tunnel.present &&
-		    entry->rule.out_tunnel.family == AF_INET &&
-		    !((entry->rule.out_tunnel.remote.ip ^ event->dst) & mask)) {
-			ft_owner_invalidate(entry->owner, &ft_route_invalidations);
-			continue;
-		}
-		/* After NAT, current egress uses new_dst; reverse egress uses src.
-		 * Check both endpoints even if only one direction installed. Match
-		 * all tables/DSCP aliases conservatively: a new more-specific route
-		 * can supersede a route which never emitted a deletion event. Each
-		 * in its own family: a translated direction's new_dst is in the
-		 * other one, and so is the route its egress was found by. */
-		if ((ft_new_family(&entry->rule) == AF_INET &&
-		     !((entry->rule.new_dst.ip ^ event->dst) & mask)) ||
-		    (entry->rule.family == AF_INET &&
-		     !((entry->rule.src.ip ^ event->dst) & mask)))
-			ft_owner_invalidate(entry->owner, &ft_route_invalidations);
-	}
-	spin_unlock_bh(&ft_watch_lock);
+	dst.ip = event->dst;
+	ft_route_changed(AF_INET, &dst, event->prefixlen);
 	return NOTIFY_DONE;
 }
 
@@ -823,7 +1257,7 @@ static int ft_route_event(const struct netevent_ipv4_route *event)
  * other way round. */
 static int ft_route6_event(const struct netevent_ipv6_route *event)
 {
-	struct cdx_ft_entry *entry;
+	union nf_inet_addr dst = {};
 
 	if (!net_eq(event->net, &init_net))
 		return NOTIFY_DONE;
@@ -832,23 +1266,8 @@ static int ft_route6_event(const struct netevent_ipv6_route *event)
 		ft_ipsec_all_moved();
 		return NOTIFY_DONE;
 	}
-	spin_lock_bh(&ft_watch_lock);
-	ft_ipsec_route_moved(AF_INET6, &event->dst, 0, event->prefixlen);
-	list_for_each_entry(entry, &ft_neigh_entries, neigh_list) {
-		if (entry->rule.out_tunnel.present &&
-		    entry->rule.out_tunnel.family == AF_INET6 &&
-		    ipv6_prefix_equal(&entry->rule.out_tunnel.remote.in6, &event->dst,
-				      event->prefixlen)) {
-			ft_owner_invalidate(entry->owner, &ft_route_invalidations);
-			continue;
-		}
-		if ((ft_new_family(&entry->rule) == AF_INET6 &&
-		     ipv6_prefix_equal(&entry->rule.new_dst.in6, &event->dst, event->prefixlen)) ||
-		    (entry->rule.family == AF_INET6 &&
-		     ipv6_prefix_equal(&entry->rule.src.in6, &event->dst, event->prefixlen)))
-			ft_owner_invalidate(entry->owner, &ft_route_invalidations);
-	}
-	spin_unlock_bh(&ft_watch_lock);
+	dst.in6 = event->dst;
+	ft_route_changed(AF_INET6, &dst, event->prefixlen);
 	return NOTIFY_DONE;
 }
 
@@ -866,14 +1285,9 @@ int ft_neigh_event(struct notifier_block *nb, unsigned long event, void *ptr)
 		 * hardware backend while the XFRM policy lock is held. Only the
 		 * directions the changed policy can select are retired: every
 		 * published handle is watched, so Linux no longer retires the
-		 * rest on the generation alone. */
-		spin_lock_bh(&ft_watch_lock);
-		list_for_each_entry(entry, &ft_neigh_entries, neigh_list)
-			if (ft_owner_valid(entry->owner) &&
-			    ft_policy_covers(change->pol, &entry->rule))
-				ft_owner_invalidate(entry->owner,
-						    &ft_ipsec_policy_invalidations);
-		spin_unlock_bh(&ft_watch_lock);
+		 * rest on the generation alone. Which those are the retirement
+		 * worker works out, before its scan takes them out. */
+		ft_policy_changed(change->pol);
 		/* An output policy can govern a routed multicast copy, which
 		 * nothing else about the group changes to report: every group
 		 * is asked again. The kick only queues work. */
@@ -909,20 +1323,21 @@ int ft_neigh_event(struct notifier_block *nb, unsigned long event, void *ptr)
 }
 
 /* Every flow retired and every SA asked to follow its path again, the bindings
- * and admission left up: for a routing change with no prefix to scope it. The
- * caller's RTNL section also invalidates every cached route, so an admission
- * still queued revalidates against the new routing, as after a prefix's
- * change. */
+ * and admission left up: for a routing change with no prefix to scope it.
+ * Noted for the retirement worker like a prefix's change, so a burst of them
+ * -- IPv4 raises one per nexthop it syncs -- costs one walk. The caller's RTNL
+ * section also invalidates every cached route, so an admission still queued
+ * revalidates against the new routing, as after a prefix's change; one that
+ * revalidated in between (6.18 drops RTNL before a rule's flush) is retired
+ * too if it is published before the worker's walk, which a walk inside the
+ * notifier never reached. The first cause noted is what the walk counts. */
 static void ft_retire_all(atomic64_t *counter)
 {
-	struct cdx_ft_entry *entry;
-
 	spin_lock_bh(&ft_watch_lock);
-	list_for_each_entry(entry, &ft_neigh_entries, neigh_list)
-		ft_owner_invalidate(entry->owner, counter);
+	if (!ft_changes.every)
+		ft_changes.every = counter;
 	spin_unlock_bh(&ft_watch_lock);
-	/* Nothing re-offers an SA the way a packet re-offers a flow. */
-	ft_ipsec_all_moved();
+	ft_retire_kick();
 }
 
 int ft_fib_event(struct notifier_block *nb, unsigned long event, void *ptr)

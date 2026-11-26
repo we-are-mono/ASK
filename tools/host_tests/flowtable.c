@@ -87,6 +87,21 @@ static bool ipv6_prefix_equal(const struct in6_addr *a, const struct in6_addr *b
     if (bits && ((a->s6_addr[whole] ^ b->s6_addr[whole]) >> (8 - bits))) return false;
     return true;
 }
+/* The kernel's: the prefix's first address, every bit past it cleared. */
+static void ipv6_addr_prefix(struct in6_addr *pfx, const struct in6_addr *addr, int plen)
+{
+    unsigned whole = plen / 8, bits = plen & 7;
+
+    assert(plen >= 0 && plen <= 128);
+    memset(pfx, 0, sizeof(*pfx));
+    memcpy(pfx->s6_addr, addr->s6_addr, whole);
+    if (bits)
+        pfx->s6_addr[whole] = addr->s6_addr[whole] & (0xff00 >> bits);
+}
+#define BITS_PER_LONG 64
+#define be32_to_cpu(x) ntohl(x)
+/* The kernel's: the 1-based position of the most significant bit set. */
+static int fls(unsigned int x) { return x ? 32 - __builtin_clz(x) : 0; }
 struct ipv6hdr { u8 prefix[8]; struct in6_addr saddr, daddr; };
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
 #define U8_MAX 0xffU
@@ -175,11 +190,20 @@ struct list_head { struct list_head *next, *prev; };
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 /* Only ever handed a const pointer here, which the kernel's keeps const. */
 #define container_of_const(p, t, m) ((const t *)((const char *)(p) - offsetof(t, m)))
+/* Every node a list or hash walk visits with ft_watch_lock held, and with it
+ * or the backend transaction held: what a dependency notifier costs under the
+ * lock every softirq notifier spins on, and what an event costs in all, the
+ * worker's share included (A469). The walks below count through
+ * watch_visit(), defined once the transaction's lock is. */
+static bool ft_watch_lock;
+static unsigned long watch_visits, locked_visits;
+static void watch_visit(void);
 #define list_for_each_entry(p, h, m) \
-    for (p = list_entry((h)->next, typeof(*p), m); &p->m != (h); p = list_entry(p->m.next, typeof(*p), m))
+    for (p = list_entry((h)->next, typeof(*p), m); &p->m != (h) && (watch_visit(), 1); \
+         p = list_entry(p->m.next, typeof(*p), m))
 #define list_for_each_entry_safe(p, n, h, m) \
     for (p = list_entry((h)->next, typeof(*p), m), n = list_entry(p->m.next, typeof(*p), m); \
-         &p->m != (h); p = n, n = list_entry(n->m.next, typeof(*n), m))
+         &p->m != (h) && (watch_visit(), 1); p = n, n = list_entry(n->m.next, typeof(*n), m))
 static void list_add_tail(struct list_head *e, struct list_head *h)
 { e->next = h; e->prev = h->prev; h->prev->next = e; h->prev = e; }
 static void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; }
@@ -203,7 +227,7 @@ struct seq_file { int unused; };
 #define hlist_entry list_entry
 #define hlist_for_each_entry(p, h, m) \
     for (struct hlist_node *node_ = (h)->first; \
-         node_ && ((p) = list_entry(node_, typeof(*(p)), m), 1); node_ = node_->next)
+         node_ && ((p) = list_entry(node_, typeof(*(p)), m), watch_visit(), 1); node_ = node_->next)
 #define DEFINE_HASHTABLE(n, bits) struct hlist_head n[1 << (bits)]
 static unsigned long hash_ptr(const void *p, unsigned bits)
 { return ((uintptr_t)p * UINT64_C(0x61c8864680b583eb)) >> (64 - bits); }
@@ -216,12 +240,12 @@ static bool hlist_unhashed(const struct hlist_node *n) { return !n->pprev; }
 #define hash_add(t, n, k) hlist_add(&(t)[hash_slot(t, k)], n)
 #define hash_for_each_possible(t, p, m, k) \
     for (struct hlist_node *node_ = (t)[hash_slot(t, k)].first; \
-         node_ && ((p) = list_entry(node_, typeof(*(p)), m), 1); node_ = node_->next)
+         node_ && ((p) = list_entry(node_, typeof(*(p)), m), watch_visit(), 1); node_ = node_->next)
 /* Every entry of every bucket. */
 #define hash_for_each(t, b, p, m) \
     for ((b) = 0; (b) < ARRAY_SIZE(t); (b)++) \
         for (struct hlist_node *node_ = (t)[b].first; \
-             node_ && ((p) = list_entry(node_, typeof(*(p)), m), 1); node_ = node_->next)
+             node_ && ((p) = list_entry(node_, typeof(*(p)), m), watch_visit(), 1); node_ = node_->next)
 /* Every entry of every bucket, with the next node read before the body runs,
  * so the body may free the entry. */
 #define hash_for_each_safe(t, b, n, p, m) \
@@ -956,7 +980,18 @@ static u32 ft_hash_seed;
 static LIST_HEAD(ft_neigh_entries);
 static DEFINE_HASHTABLE(ft_fdb_watch, CDX_FT_HASH_BITS);
 static DEFINE_HASHTABLE(ft_neigh_watch, CDX_FT_HASH_BITS);
-static bool ft_watch_lock;
+static DEFINE_HASHTABLE(ft_deps, FT_DEP_HASH_BITS);
+/* The device and SA records that exist, each an allocation of its own: what
+ * a case adds to the entries it counts allocations for. */
+static unsigned dep_records(void)
+{
+    struct ft_dep *dep;
+    unsigned b, n = 0;
+
+    hash_for_each(ft_deps, b, dep, node)
+        n++;
+    return n;
+}
 static LIST_HEAD(ft_block_list);
 static LIST_HEAD(ft_dev_stats);
 static bool ft_dev_stats_lock;
@@ -1001,6 +1036,11 @@ static unsigned private_pending, legacy_pending;
 static int retry_error;
 static void (*cleanup_hook)(void);
 static struct { struct { bool mutex; } ctrl; } instance, *cdx_info = &instance;
+static void watch_visit(void)
+{
+    watch_visits += ft_watch_lock;
+    locked_visits += ft_watch_lock || cdx_info->ctrl.mutex;
+}
 static void mutex_lock(bool *m) { assert(!*m); *m = true; }
 static void mutex_unlock(bool *m) { assert(*m); *m = false; }
 /* Every attempt counts, won or lost: an offer answered without RTNL is one
@@ -1417,8 +1457,20 @@ static void ft_ipsec_watch_flush(void) { }
 static unsigned ipsec_marked_neigh, ipsec_marked_route, ipsec_marked_all,
 		ipsec_marked_device;
 static void ft_ipsec_neigh_moved(struct neighbour *n) { ipsec_marked_neigh++; }
-static void ft_ipsec_route_moved(u8 family, const void *dst, __be32 mask,
-				 unsigned int prefixlen) { ipsec_marked_route++; }
+/* The route follow is asked once a pass, with what answers for the changes the
+ * pass took over; a case names a peer and reads whether that was covered. */
+static union nf_inet_addr ipsec_route_peer;
+static u8 ipsec_route_peer_family;
+static bool ipsec_route_peer_covered;
+static void ft_ipsec_routes_moved(bool (*covered)(const void *changes, u8 family,
+                                                  const union nf_inet_addr *addr),
+                                  const void *changes)
+{
+    assert(ft_watch_lock);
+    ipsec_marked_route++;
+    ipsec_route_peer_covered = ipsec_route_peer_family &&
+                               covered(changes, ipsec_route_peer_family, &ipsec_route_peer);
+}
 static void ft_ipsec_all_moved(void) { ipsec_marked_all++; }
 static void ft_ipsec_device_moved(const struct net_device *d) { ipsec_marked_device++; }
 /* Policy resolution for both ends of a direction, which needs xfrm. A case
@@ -1611,8 +1663,17 @@ static int neigh_event_send(struct neighbour *n, void *skb)
     neigh_uses++;
     return neigh_send_error;
 }
-static void *kzalloc(size_t n, int flags) { if (allocation_fail) return NULL; allocated++; return calloc(1, n); }
-static void kfree(void *p) { assert(allocated); allocated--; free(p); }
+/* Fails the allocation that many from now, once: the first is 1. */
+static unsigned allocation_fail_nth;
+static void *kzalloc(size_t n, int flags)
+{
+    if (allocation_fail || (allocation_fail_nth && !--allocation_fail_nth)) return NULL;
+    allocated++;
+    return calloc(1, n);
+}
+static void *kcalloc(size_t n, size_t size, int flags) { return kzalloc(n * size, flags); }
+/* NULL is nothing to free, as for the kernel's. */
+static void kfree(void *p) { if (!p) return; assert(allocated); allocated--; free(p); }
 static int ft_rule_callback(enum tc_setup_type t, void *data, void *priv);
 static int ft_neigh_event(struct notifier_block *nb, unsigned long event, void *ptr);
 typedef int (*rule_callback_t)(enum tc_setup_type, void *, void *);
@@ -2702,12 +2763,13 @@ static void test_ipv6(void)
     /* An IPv4 notification can never match an IPv6 flow, whatever it says. */
     struct netevent_ipv4_route legacy = { .net = &init_net, .dst = 0, .prefixlen = 0 };
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &legacy);
-    assert(!handle.invalid && ft_route_invalidations == invalidations);
+    ft_retire_workfn(NULL);
+    assert(!handle.invalid && ft_route_invalidations == invalidations && ft_count == 1);
     /* The current egress destination, matched on its prefix rather than whole. */
     event.dst = addr6(0xfc00beef, 0);
     ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &event);
-    assert(handle.invalid && ft_route_invalidations == invalidations + 1 && !ft_invalid);
     ft_retire_workfn(NULL);
+    assert(handle.invalid && ft_route_invalidations == invalidations + 1 && !ft_invalid);
     assert(!ft_count && !ft_handle_refs && !ft_neighbour_refs);
 
     /* The reverse direction's egress is this flow's source, so a route change
@@ -2716,9 +2778,8 @@ static void test_ipv6(void)
     assert(ft_replace(&binding, &cls) == 0 && ft_count == 1);
     event.dst = addr6(0xfc00dead, 0);
     ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &event);
-    assert(handle.invalid);
     ft_retire_workfn(NULL);
-    assert(!ft_count);
+    assert(handle.invalid && !ft_count);
 
     /* A prefix length no address can have means the event cannot be matched
      * selectively, so everything is retired. */
@@ -3222,6 +3283,14 @@ static void test_vlan(void)
     assert(ft_replace(&binding, &cls) == 0 && ft_count == 1);
     cdx_ft_end();
     assert(out.refs == 1 && out_tag.refs == 1 && in_tag.refs == 1 && !in.refs);
+    /* The tags name the VLAN devices the rule names already: four records,
+     * linked once each, the links sized to exactly those. */
+    {
+        struct cdx_ft_entry *e = ft_find(&binding, cls.cookie);
+
+        assert(e->rule.out_vlan[0].ifindex == out_tag.ifindex && !e->ncrossed);
+        assert(e->ndeps == 4 && dep_records() == 4);
+    }
     ft_device_retire(&in_tag, &ft_mtu_invalidations);
     assert(handle.invalid);
     ft_retire_workfn(NULL);
@@ -5169,11 +5238,12 @@ static void test_tunnel(void)
     cdx_ft_end();
     v4route.dst = htonl(0xcb0071c9);
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &v4route);
-    assert(!handle.invalid && ft_route_invalidations == routes);
+    ft_retire_workfn(NULL);
+    assert(!handle.invalid && ft_route_invalidations == routes && ft_count == 1);
     v4route.dst = TNL4_REMOTE;
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &v4route);
-    assert(handle.invalid && ft_route_invalidations == routes + 1);
     ft_retire_workfn(NULL);
+    assert(handle.invalid && ft_route_invalidations == routes + 1);
     drop_dev_records();
     assert(!ft_count && !allocated && !ft_neighbour_refs);
 
@@ -5187,11 +5257,12 @@ static void test_tunnel(void)
     cdx_ft_end();
     v6route.dst = addr6(TNL6_PREFIX, 9);
     ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &v6route);
-    assert(!handle.invalid && ft_route_invalidations == routes);
+    ft_retire_workfn(NULL);
+    assert(!handle.invalid && ft_route_invalidations == routes && ft_count == 1);
     v6route.dst = tnl6_remote();
     ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &v6route);
-    assert(handle.invalid && ft_route_invalidations == routes + 1);
     ft_retire_workfn(NULL);
+    assert(handle.invalid && ft_route_invalidations == routes + 1);
     drop_dev_records();
     assert(!ft_count && !allocated && !ft_neighbour_refs && !ip6tnl.refs);
 }
@@ -5688,10 +5759,11 @@ static void test_snat(void)
         /* An unrelated translated-address prefix is not a routed endpoint.
          * The client route must retire even a lone reply direction. */
         struct netevent_ipv4_route event = { &init_net, htonl(0xcb007104), 32 };
-        ft_route_event(&event); assert(!handle.invalid);
+        ft_route_event(&event); ft_retire_workfn(NULL);
+        assert(!handle.invalid && ft_count == 1);
         event.dst = htonl(0xc0000202);
-        ft_route_event(&event); assert(handle.invalid && !ft_invalid);
-        ft_retire_workfn(NULL);
+        ft_route_event(&event); ft_retire_workfn(NULL);
+        assert(handle.invalid && !ft_invalid);
         assert(!ft_count && !allocated && !live_hw && !ft_handle_refs && !ft_neighbour_refs);
     }
 }
@@ -5744,8 +5816,8 @@ static void test_dnat(void)
         }
         assert(ft_replace(&binding, &cls) == 0);
         struct netevent_ipv4_route event = { &init_net, htonl(0xcb007104), 32 };
-        ft_route_event(&event); assert(handle.invalid);
-        ft_retire_workfn(NULL);
+        ft_route_event(&event); ft_retire_workfn(NULL);
+        assert(handle.invalid);
         assert(!ft_count && !allocated && !live_hw && !ft_handle_refs && !ft_neighbour_refs);
     }
 }
@@ -5814,8 +5886,8 @@ static void test_double_nat(void)
         assert(ft_replace(&binding, &cls) == 0);
         /* Even one installed direction retains both routed dependencies. */
         struct netevent_ipv4_route event = { &init_net, htonl(0xcb007105), 32 };
-        ft_route_event(&event); assert(handle.invalid);
-        ft_retire_workfn(NULL);
+        ft_route_event(&event); ft_retire_workfn(NULL);
+        assert(handle.invalid);
         assert(!ft_count && !allocated && !live_hw && !ft_handle_refs && !ft_neighbour_refs);
     }
     /* Same-port source-only/destination-only NAT is still outside the
@@ -6344,7 +6416,10 @@ static void test_connections(void)
     }
     test_iterator(ARRAY_SIZE(entries));
     assert(ft_count == ARRAY_SIZE(entries) && live_hw == ft_count);
-    assert(allocated == ft_count && neighbour.refs == ft_count);
+    /* The entries, each with its links, and the records of the two ports all
+     * of them share. */
+    assert(dep_records() == 2 && allocated == 2 * ft_count + dep_records() &&
+           neighbour.refs == ft_count);
     assert(ft_neighbour_refs == ft_count && out.refs == (int)ft_count);
 
     /* Full admission must preserve idempotent updates and reject duplicate
@@ -6846,11 +6921,13 @@ static void test_batched_retirement(void)
         }
         transaction_busy = false;
         cls.command = FLOW_CLS_REPLACE;
-        assert(gens[0].refs == 3 && gens[1].refs == 3 && allocated == 4);
+        /* Two entries with their links, the two ports' records, and two
+         * deferred records. */
+        assert(gens[0].refs == 3 && gens[1].refs == 3 && allocated == 6 + dep_records());
         unlinked = unlinks;
         ft_deferred_destroys_drop();
         assert(!ft_deferred_destroys.first && gens[0].refs == 2 && gens[1].refs == 2);
-        assert(allocated == 2 && ft_count == 2 && unlinks == unlinked);
+        assert(allocated == 4 + dep_records() && ft_count == 2 && unlinks == unlinked);
         while (ft_entries.next != &ft_entries)
             assert(ft_remove(list_entry(ft_entries.next, struct cdx_ft_entry, list)) == 0);
         assert(gens[0].refs == 1 && gens[1].refs == 1 && !allocated && !ft_handle_refs);
@@ -8196,6 +8273,21 @@ static void test_mtu_port_bound(void)
     in.mtu = out.mtu = in_tag.mtu = 1500;
 }
 
+/* The retirement worker's match of what the route and policy notifiers noted,
+ * alone: it marks, and asks for the scan as the worker does, without running
+ * the scan that would take the marked out. */
+static bool changes_matched(void)
+{
+    bool marked;
+
+    cdx_ft_begin();
+    marked = ft_changes_apply();
+    if (marked)
+        atomic_set(&ft_retire_scan, 1);
+    cdx_ft_end();
+    return marked;
+}
+
 static void test_ipsec_generation_retirement(void)
 {
     fixture();
@@ -8246,6 +8338,7 @@ static void test_ipsec_generation_retirement(void)
             change.pol = unrelated[i];
             xfrm_genid++;
             ft_neigh_event(NULL, NETEVENT_XFRM_POLICY_UPDATE, &change);
+            assert(work_queued_retire && !changes_matched());
             assert(!handle.invalid && ft_count == 1);
         }
         cls.command = FLOW_CLS_REPLACE;
@@ -8258,7 +8351,9 @@ static void test_ipsec_generation_retirement(void)
         /* What can select the direction retires it: a selector naming its
          * destination, by itself or as the reverse direction's source, one
          * bounded by a mark, which the walk cannot judge, and a change no
-         * single policy bounds. */
+         * single policy bounds. Each is noted by the notifier and matched by
+         * the retirement worker, here without the scan that would take the
+         * direction out. */
         struct xfrm_policy covering[] = {
             { .family = AF_INET, .selector = { .daddr.ip = htonl(0xc6336402), .prefixlen_d = 32 } },
             { .family = AF_INET, .selector = { .saddr.ip = htonl(0xc6336402), .prefixlen_s = 32 } },
@@ -8270,6 +8365,7 @@ static void test_ipsec_generation_retirement(void)
             u64 retired = ft_ipsec_policy_invalidations;
             handle.invalid = false;
             ft_neigh_event(NULL, NETEVENT_XFRM_POLICY_UPDATE, &change);
+            assert(!handle.invalid && changes_matched());
             assert(handle.invalid && ft_count == 1);
             assert(ft_ipsec_policy_invalidations == retired + 1);
         }
@@ -8283,6 +8379,17 @@ static void test_ipsec_generation_retirement(void)
  * ends: a selector naming exactly one of them -- addresses and ports --
  * covers the direction, and the same addresses under other ports do not. What
  * the selector cannot bound covers it whatever the selector says. */
+/* What the worker asks of a direction about a policy change noted from @pol. */
+static bool policy_covers(const struct xfrm_policy *pol, const struct cdx_ft_rule *r)
+{
+    struct ft_policy_change change;
+    struct flowi fl;
+
+    memset(&fl, 0, sizeof(fl));
+    ft_policy_change_of(pol, &change);
+    return ft_policy_covers(&change, r, &fl);
+}
+
 static void test_policy_covers_tuples(void)
 {
     struct cdx_ft_rule r;
@@ -8306,42 +8413,446 @@ static void test_policy_covers_tuples(void)
             .saddr.ip = tuples[i].s, .daddr.ip = tuples[i].d, .prefixlen_s = 32, .prefixlen_d = 32,
             .sport = tuples[i].sp, .dport = tuples[i].dp, .sport_mask = 0xffff, .dport_mask = 0xffff,
             .proto = IPPROTO_UDP } };
-        assert(ft_policy_covers(&pol, &r));
+        assert(policy_covers(&pol, &r));
         pol.selector.sport = htons(9);
-        assert(!ft_policy_covers(&pol, &r));
+        assert(!policy_covers(&pol, &r));
         pol.selector.sport = tuples[i].sp;
         pol.selector.proto = IPPROTO_TCP;
-        assert(!ft_policy_covers(&pol, &r));
+        assert(!policy_covers(&pol, &r));
     }
     /* Addresses no tuple pairs that way are no selection either. */
     struct xfrm_policy across = { .family = AF_INET, .selector = {
         .saddr.ip = b, .daddr.ip = d, .prefixlen_s = 32, .prefixlen_d = 32 } };
-    assert(!ft_policy_covers(&across, &r));
+    assert(!policy_covers(&across, &r));
     /* A default (no policy), a mark or an interface in the key, and a
      * tunnelled direction cover it whatever the selector names -- even a
      * policy of the other family. */
     struct xfrm_policy other = { .family = AF_INET6 };
-    assert(!ft_policy_covers(&other, &r));
-    assert(ft_policy_covers(NULL, &r));
-    other.mark.v = 1; assert(ft_policy_covers(&other, &r)); other.mark.v = 0;
-    other.mark.m = 0xff; assert(ft_policy_covers(&other, &r)); other.mark.m = 0;
-    other.selector.ifindex = 3; assert(ft_policy_covers(&other, &r)); other.selector.ifindex = 0;
-    r.out_tunnel.present = true; assert(ft_policy_covers(&other, &r)); r.out_tunnel.present = false;
-    r.in_tunnel.present = true; assert(ft_policy_covers(&other, &r)); r.in_tunnel.present = false;
-    assert(!ft_policy_covers(&other, &r));
+    assert(!policy_covers(&other, &r));
+    assert(policy_covers(NULL, &r));
+    other.mark.v = 1; assert(policy_covers(&other, &r)); other.mark.v = 0;
+    other.mark.m = 0xff; assert(policy_covers(&other, &r)); other.mark.m = 0;
+    other.selector.ifindex = 3; assert(policy_covers(&other, &r)); other.selector.ifindex = 0;
+    r.out_tunnel.present = true; assert(policy_covers(&other, &r)); r.out_tunnel.present = false;
+    r.in_tunnel.present = true; assert(policy_covers(&other, &r)); r.in_tunnel.present = false;
+    assert(!policy_covers(&other, &r));
     /* An XFRM interface's policy (an if_id) is selected only by a lookup
      * naming that interface, and no lookup a direction is admitted on names
      * one: it covers nothing, not even a direction its selector names
      * exactly, whatever else it carries -- a mark, an interface, a
-     * tunnelled direction. */
+     * tunnelled direction (A463). */
     struct xfrm_policy xfrmi = { .family = AF_INET, .if_id = 7, .selector = {
         .saddr.ip = a, .daddr.ip = b, .prefixlen_s = 32, .prefixlen_d = 32 } };
-    assert(!ft_policy_covers(&xfrmi, &r));
-    xfrmi.mark.v = 1; xfrmi.mark.m = 0xff; assert(!ft_policy_covers(&xfrmi, &r));
-    xfrmi.selector.ifindex = 3; assert(!ft_policy_covers(&xfrmi, &r));
-    r.out_tunnel.present = true; assert(!ft_policy_covers(&xfrmi, &r)); r.out_tunnel.present = false;
-    r.in_tunnel.present = true; assert(!ft_policy_covers(&xfrmi, &r)); r.in_tunnel.present = false;
-    xfrmi.if_id = 0; assert(ft_policy_covers(&xfrmi, &r));
+    assert(!policy_covers(&xfrmi, &r));
+    xfrmi.mark.v = 1; xfrmi.mark.m = 0xff; assert(!policy_covers(&xfrmi, &r));
+    xfrmi.selector.ifindex = 3; assert(!policy_covers(&xfrmi, &r));
+    r.out_tunnel.present = true; assert(!policy_covers(&xfrmi, &r)); r.out_tunnel.present = false;
+    r.in_tunnel.present = true; assert(!policy_covers(&xfrmi, &r)); r.in_tunnel.present = false;
+    xfrmi.if_id = 0; assert(policy_covers(&xfrmi, &r));
+}
+
+/* A469: a dependency notifier runs under ft_watch_lock, with bottom halves
+ * off, while every neighbour and FDB notifier spins on the same lock; patch
+ * 140 raises one route event per alias, so a table flush is as many events as
+ * routes. What an event costs under that lock must not grow with the table,
+ * and a storm of them must cost a bounded total -- while what they do affect
+ * is retired exactly as before.
+ *
+ * The directions are IPv4, from 10.0.0.1 onwards to the fixture's
+ * destination, each a generation of its own: every seventh sent through SA
+ * 0x31 and every eleventh received through SA 0x32. */
+#define SCALE_SA_OUT 0x31
+#define SCALE_SA_IN 0x32
+static struct nf_flow_offload_handle scale_handles[CDX_FT_MAX_ENTRIES];
+static unsigned scale_count;
+
+static bool scale_sends(unsigned i) { return i % 7 == 3; }
+static bool scale_receives(unsigned i) { return i % 11 == 4; }
+
+static void scale_install(unsigned n)
+{
+    fixture();
+    for (unsigned i = 0; i < n; i++) {
+        cls.cookie = 1000 + i;
+        ik.src = htonl(0x0a000001 + i);
+        scale_handles[i] = (struct nf_flow_offload_handle){ .refs = 1 };
+        cls.nf_handle = &scale_handles[i];
+        xfrm_policies = scale_sends(i) || scale_receives(i);
+        ipsec_sa = scale_sends(i) ? SCALE_SA_OUT : 0;
+        ipsec_in_sa = scale_receives(i) ? SCALE_SA_IN : 0;
+        assert(ft_replace(&binding, &cls) == 0);
+    }
+    xfrm_policies = false;
+    ipsec_sa = ipsec_in_sa = 0;
+    scale_count = n;
+    assert(ft_count == n);
+}
+
+/* The retirement worker, as the workqueue would run it: until it stops
+ * asking for itself. */
+static void scale_drain(void)
+{
+    while (work_queued_retire) {
+        work_queued_retire = false;
+        ft_retire_workfn(NULL);
+    }
+}
+
+static struct cdx_ft_entry *scale_entry(unsigned i)
+{
+    struct cdx_ft_entry *e;
+
+    cls.cookie = 1000 + i;
+    e = ft_find(&binding, cls.cookie);
+    assert(!e || e->owner == &e->nf_owner.owner);
+    return e;
+}
+
+static void scale_remove(void)
+{
+    for (unsigned i = 0; i < scale_count; i++) {
+        struct cdx_ft_entry *e = scale_entry(i);
+
+        if (e)
+            assert(ft_remove(e) == 0);
+        assert(scale_handles[i].refs == 1);
+    }
+    assert(!ft_count && !ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    cls.nf_handle = &handle;
+    scale_count = 0;
+}
+
+enum { SCALE_ROUTE4, SCALE_ROUTE6, SCALE_POLICY, SCALE_SA, SCALE_MTU, SCALE_UPPER,
+       SCALE_EVENTS };
+static const char *const scale_names[SCALE_EVENTS] = {
+    "IPv4 route", "IPv6 route", "policy", "SA delete", "device MTU", "device upper" };
+
+/* What each event costs under ft_watch_lock when it affects none of n
+ * directions; and that, run through the worker, it retired none. */
+static void scale_idle_costs(unsigned n, unsigned long cost[SCALE_EVENTS])
+{
+    struct netevent_ipv4_route r4 = { .net = &init_net, .dst = htonl(0xcb007100), .prefixlen = 24 };
+    struct netevent_ipv6_route r6 = { .net = &init_net, .dst = addr6(0x20010db8, 0),
+                                      .prefixlen = 32 };
+    struct xfrm_policy elsewhere = { .family = AF_INET,
+        .selector = { .daddr.ip = htonl(0xcb007109), .prefixlen_d = 32 } };
+    struct xfrm_flowtable_change change = { .net = &init_net, .pol = &elsewhere };
+    struct netdev_notifier_info mtu = { .dev = &decoy };
+    struct netdev_notifier_changeupper_info joined = { .info.dev = &decoy, .upper_dev = &br,
+                                                       .linking = true };
+    unsigned long before;
+
+    scale_install(n);
+#define SCALE_COST(i, call) do { before = watch_visits; call; cost[i] = watch_visits - before; } while (0)
+    SCALE_COST(SCALE_ROUTE4, ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &r4));
+    SCALE_COST(SCALE_ROUTE6, ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &r6));
+    SCALE_COST(SCALE_POLICY, ft_neigh_event(NULL, NETEVENT_XFRM_POLICY_UPDATE, &change));
+    SCALE_COST(SCALE_SA, ft_ipsec_retire_sa(0x77));
+    SCALE_COST(SCALE_MTU, ft_netdev_event(NULL, NETDEV_CHANGEMTU, &mtu));
+    SCALE_COST(SCALE_UPPER, ft_netdev_event(NULL, NETDEV_CHANGEUPPER, &joined));
+#undef SCALE_COST
+    scale_drain();
+    assert(ft_count == n);
+    for (unsigned i = 0; i < n; i++)
+        assert(!scale_handles[i].invalid);
+    scale_remove();
+}
+
+static void test_dependency_event_scale(void)
+{
+    unsigned long small[SCALE_EVENTS], full[SCALE_EVENTS];
+    bool flat = true;
+
+    /* An event that affects nothing costs the same at a thousand directions
+     * as at a full table, and next to nothing at either. */
+    scale_idle_costs(1000, small);
+    scale_idle_costs(CDX_FT_MAX_ENTRIES, full);
+    for (unsigned i = 0; i < SCALE_EVENTS; i++) {
+        if (small[i] != full[i] || full[i] > 4) {
+            fprintf(stderr, "A469: %s visits %lu nodes under ft_watch_lock at 1000 "
+                    "directions, %lu at %u\n", scale_names[i], small[i], full[i],
+                    CDX_FT_MAX_ENTRIES);
+            flat = false;
+        }
+    }
+    assert(flat);
+
+    /* A flush of sixty-four routes, none of them any direction's, costs
+     * nothing under the lock and one look at each direction in all; one of
+     * sixty-four that cover half the table retires exactly that half, and
+     * costs no walk of the table per route. */
+    for (unsigned covering = 0; covering < 2; covering++) {
+        unsigned long watch, locked;
+
+        scale_install(CDX_FT_MAX_ENTRIES);
+        watch = watch_visits;
+        locked = locked_visits;
+        for (unsigned r = 0; r < 64; r++) {
+            struct netevent_ipv4_route flush = { .net = &init_net, .prefixlen = 24,
+                .dst = htonl((covering ? 0x0a000000 : 0xac100000) + (r << 8)) };
+
+            ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &flush);
+        }
+        if (watch_visits - watch > 64 * 4)
+            fprintf(stderr, "A469: a 64-route flush visits %lu nodes under ft_watch_lock\n",
+                    watch_visits - watch);
+        assert(watch_visits - watch <= 64 * 4);
+        scale_drain();
+        if (locked_visits - locked > 4 * CDX_FT_MAX_ENTRIES)
+            fprintf(stderr, "A469: a 64-route flush visits %lu nodes in all\n",
+                    locked_visits - locked);
+        assert(locked_visits - locked <= 4 * CDX_FT_MAX_ENTRIES);
+        for (unsigned i = 0; i < CDX_FT_MAX_ENTRIES; i++) {
+            /* 10.0.0.0/18 holds the first 16383 sources: 10.0.0.1 up to
+             * 10.0.63.255. */
+            bool dead = covering && 0x0a000001 + i < 0x0a004000;
+
+            assert(scale_handles[i].invalid == dead && !scale_entry(i) == dead);
+        }
+        assert(ft_count == CDX_FT_MAX_ENTRIES - (covering ? 0x3fff : 0));
+        scale_remove();
+    }
+
+    /* Each kind of event retires exactly what it did before. An SA going
+     * away retires every direction sent or received through it, at once,
+     * before its handle can be reused, at a cost of those directions; a
+     * route, what leaves for it or arrives from it; a policy, what its
+     * selector can choose; a device, what uses it. */
+    {
+        struct netevent_ipv4_route r4 = { .net = &init_net, .dst = htonl(0x0a000100),
+                                          .prefixlen = 24 };
+        struct xfrm_policy one = { .family = AF_INET,
+            .selector = { .saddr.ip = htonl(0x0a000205), .prefixlen_s = 32 } };
+        struct xfrm_flowtable_change change = { .net = &init_net, .pol = &one };
+        struct netdev_notifier_info mtu = { .dev = &out };
+        u64 retired = ft_route_invalidations + ft_ipsec_invalidations +
+                      ft_ipsec_policy_invalidations;
+        u64 mtus = ft_mtu_invalidations;
+        unsigned sends = 0, receives = 0, dead = 0, before;
+
+        scale_install(1000);
+        for (unsigned i = 0; i < 1000; i++) {
+            sends += scale_sends(i);
+            receives += scale_receives(i);
+        }
+        before = watch_visits;
+        ft_ipsec_retire_sa(SCALE_SA_OUT);
+        assert(watch_visits - before <= sends + 4);
+        for (unsigned i = 0; i < 1000; i++)
+            assert(scale_handles[i].invalid == scale_sends(i));
+        before = watch_visits;
+        ft_ipsec_retire_sa(SCALE_SA_IN);
+        assert(watch_visits - before <= receives + 4);
+        for (unsigned i = 0; i < 1000; i++)
+            assert(scale_handles[i].invalid == (scale_sends(i) || scale_receives(i)));
+        ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &r4);
+        ft_neigh_event(NULL, NETEVENT_XFRM_POLICY_UPDATE, &change);
+        scale_drain();
+        for (unsigned i = 0; i < 1000; i++) {
+            u32 src = 0x0a000001 + i;
+            bool gone = scale_sends(i) || scale_receives(i) ||
+                        (src & 0xffffff00) == 0x0a000100 || src == 0x0a000205;
+
+            assert(scale_handles[i].invalid == gone && !scale_entry(i) == gone);
+            dead += gone;
+        }
+        assert(ft_count == 1000 - dead);
+        assert(ft_route_invalidations + ft_ipsec_invalidations +
+               ft_ipsec_policy_invalidations == retired + dead);
+        /* The device every direction leaves by retires the rest, and only
+         * at their cost. */
+        before = watch_visits;
+        ft_netdev_event(NULL, NETDEV_CHANGEMTU, &mtu);
+        assert(watch_visits - before <= 1000 - dead + 4);
+        scale_drain();
+        assert(!ft_count && ft_mtu_invalidations == mtus + 1000 - dead);
+        scale_remove();
+    }
+}
+
+/* What the route and policy notifiers note between two runs of the worker,
+ * and the records an admission makes. The set coalesces, and past its room
+ * merges what it holds into prefixes that cover it, which retires more but
+ * never less, still in one walk; one run of the worker consumes it. A record
+ * lives exactly as long as a published direction depends on it, and an
+ * admission refused while making its records gives back those it made. */
+static void test_dependency_changes(void)
+{
+    struct xfrm_policy pol = { .family = AF_INET,
+        .selector = { .daddr.ip = htonl(0xcb007109), .prefixlen_d = 32 } };
+    union nf_inet_addr a;
+    unsigned long watch, locked;
+
+    /* A prefix holding the noted ones replaces them, one inside a noted one
+     * adds nothing, and each is kept as its first address; the other
+     * family's are its own. */
+    fixture();
+    assert(!ft_changes.routes[0] && !ft_changes.routes[1]);
+    a = v4(htonl(0x0a000180)); ft_route_changed(AF_INET, &a, 25);
+    a = v4(htonl(0x0a000100)); ft_route_changed(AF_INET, &a, 24);
+    assert(ft_changes.routes[0] == 1 && ft_changes.route[0][0].prefixlen == 24);
+    a = v4(htonl(0x0a0001ff)); ft_route_changed(AF_INET, &a, 32);
+    assert(ft_changes.routes[0] == 1);
+    a = v4(htonl(0x0a020304)); ft_route_changed(AF_INET, &a, 16);
+    assert(ft_changes.routes[0] == 2 && is4(&ft_changes.route[0][1].dst, htonl(0x0a020000)));
+    memset(&a, 0, sizeof(a));
+    a.in6 = addr6(0x20010db8, 7);
+    ft_route_changed(AF_INET6, &a, 32);
+    assert(ft_changes.routes[1] == 1 && !ft_changes.route[1][0].dst.ip6[3]);
+    /* A selector noted already is not noted again; a change no selector
+     * bounds stands for every policy. */
+    ft_policy_changed(&pol);
+    ft_policy_changed(&pol);
+    assert(ft_changes.policies == 1 && !ft_changes.any_policy);
+    ft_policy_changed(NULL);
+    assert(ft_changes.any_policy && work_queued_retire);
+    /* One run takes it all over. */
+    assert(!changes_matched());
+    assert(!ft_changes.routes[0] && !ft_changes.routes[1] && !ft_changes.policies &&
+           !ft_changes.any_policy && !ft_changes.every);
+
+    /* Past its room a family's set merges the two neighbours sharing the
+     * longest prefix: one /24 past 256 noted ones of 172.16/16 merges
+     * 172.16.0.0/24 and 172.16.1.0/24 into their /23 and keeps every other
+     * as it was, the new one included; everything noted stays covered, and
+     * nothing past it is. Past their room the policies are any policy. */
+    for (unsigned r = 0; r < FT_ROUTE_CHANGES; r++) {
+        a = v4(htonl(0xac100000 + (r << 8)));
+        ft_route_changed(AF_INET, &a, 24);
+    }
+    assert(ft_changes.routes[0] == FT_ROUTE_CHANGES);
+    a = v4(htonl(0xc0a80500)); ft_route_changed(AF_INET, &a, 24);
+    assert(ft_changes.routes[0] == FT_ROUTE_CHANGES);
+    assert(is4(&ft_changes.route[0][0].dst, htonl(0xac100000)) &&
+           ft_changes.route[0][0].prefixlen == 23);
+    assert(is4(&ft_changes.route[0][1].dst, htonl(0xac100200)) &&
+           ft_changes.route[0][1].prefixlen == 24);
+    assert(is4(&ft_changes.route[0][FT_ROUTE_CHANGES - 1].dst, htonl(0xc0a80500)) &&
+           ft_changes.route[0][FT_ROUTE_CHANGES - 1].prefixlen == 24);
+    for (unsigned r = 0; r < FT_ROUTE_CHANGES; r++) {
+        a = v4(htonl(0xac100001 + (r << 8)));
+        assert(ft_route_covered(&ft_changes, AF_INET, &a));
+    }
+    a = v4(htonl(0xc0a80509)); assert(ft_route_covered(&ft_changes, AF_INET, &a));
+    a = v4(htonl(0xc0a80609)); assert(!ft_route_covered(&ft_changes, AF_INET, &a));
+    a = v4(htonl(0x0a000001)); assert(!ft_route_covered(&ft_changes, AF_INET, &a));
+    /* One the merged prefix holds adds nothing. */
+    a = v4(htonl(0xac100180)); ft_route_changed(AF_INET, &a, 25);
+    assert(ft_changes.routes[0] == FT_ROUTE_CHANGES && !ft_changes.routes[1]);
+    for (unsigned p = 0; p <= FT_POLICY_CHANGES; p++) {
+        pol.selector.daddr.ip = htonl(0xcb007100 + p);
+        ft_policy_changed(&pol);
+    }
+    assert(ft_changes.policies == FT_POLICY_CHANGES && ft_changes.any_policy);
+    /* The SA watches are asked of the same set, once each: a peer under a
+     * merged prefix follows its route, one past them does not. */
+    ipsec_route_peer_family = AF_INET;
+    ipsec_route_peer = v4(htonl(0xac100109));
+    assert(!changes_matched() && ipsec_route_peer_covered);
+    a = v4(htonl(0xac100000)); ft_route_changed(AF_INET, &a, 24);
+    ipsec_route_peer = v4(htonl(0xac100109));
+    assert(!changes_matched() && !ipsec_route_peer_covered);
+    ipsec_route_peer_family = 0;
+
+    /* So a flood of /32s past the room -- every other source of the first
+     * 600 directions -- retires each direction a noted route covers and the
+     * few the merges reach next to them, in one walk with nothing walked
+     * under the lock, and none further: 10.0.3.0 onwards stays. */
+    scale_install(1000);
+    watch = watch_visits;
+    locked = locked_visits;
+    for (unsigned k = 0; k < 300; k++) {
+        struct netevent_ipv4_route flood = { .net = &init_net, .prefixlen = 32,
+                                             .dst = htonl(0x0a000001 + 2 * k) };
+
+        ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &flood);
+    }
+    assert(watch_visits == watch);
+    scale_drain();
+    assert(locked_visits - locked <= 4 * 1000);
+    for (unsigned i = 0; i < 1000; i++) {
+        if (i < 600 && !(i & 1))
+            assert(scale_handles[i].invalid);
+        if (0x0a000001 + i >= 0x0a000300)
+            assert(!scale_handles[i].invalid && scale_entry(i));
+    }
+    scale_remove();
+    /* And a flood of either family that holds nothing of an IPv6 direction
+     * leaves it alone; its own prefix retires it. */
+    fixture6();
+    assert(ft_replace(&binding, &cls) == 0);
+    for (unsigned r = 0; r <= FT_ROUTE_CHANGES; r++) {
+        struct netevent_ipv4_route flood = { .net = &init_net, .prefixlen = 32,
+                                             .dst = htonl(0xac100000 + r) };
+        struct netevent_ipv6_route flood6 = { .net = &init_net, .prefixlen = 128,
+                                              .dst = addr6(0x20010db8, r) };
+
+        ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &flood);
+        ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &flood6);
+    }
+    ft_retire_workfn(NULL);
+    assert(!handle.invalid && ft_count == 1);
+    {
+        struct netevent_ipv6_route own = { .net = &init_net, .prefixlen = 64,
+                                           .dst = addr6(0xfc00beef, 0) };
+
+        ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &own);
+    }
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && !ft_count && !allocated);
+
+    /* A direction admitted after a change was noted and before the worker
+     * matched it is matched with the rest: retired if it depends on the
+     * noted prefix, left alone if it does not. */
+    {
+        struct nf_flow_offload_handle later = { .refs = 1 };
+        struct netevent_ipv4_route noted = { .net = &init_net, .dst = htonl(0x0a090000),
+                                             .prefixlen = 16 };
+
+        fixture();
+        ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &noted);
+        assert(work_queued_retire);
+        ik.src = htonl(0x0a090001);
+        assert(ft_replace(&binding, &cls) == 0);
+        cls.cookie++; ik.src = htonl(0x0a080001); cls.nf_handle = &later;
+        assert(ft_replace(&binding, &cls) == 0 && ft_count == 2);
+        assert(!handle.invalid && !later.invalid);
+        ft_retire_workfn(NULL);
+        assert(handle.invalid && !later.invalid && ft_count == 1);
+        assert(ft_find(&binding, cls.cookie));
+        assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+        assert(!ft_count && !allocated && later.refs == 1);
+        cls.nf_handle = &handle;
+    }
+
+    /* A record two directions share stays until the second goes, and counts
+     * the part its device plays in each. */
+    {
+        struct nf_flow_offload_handle other = { .refs = 1 };
+        struct ft_dep *port;
+
+        fixture();
+        assert(ft_replace(&binding, &cls) == 0);
+        cls.cookie++; pk.src++; cls.nf_handle = &other;
+        assert(ft_replace(&binding, &cls) == 0 && dep_records() == 2);
+        port = ft_dep_find(FT_DEP_DEV, (unsigned long)&out);
+        assert(port && port->roles[FT_DEV_PORT] == 2 && !port->roles[FT_DEV_NAMED]);
+        assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+        assert(ft_dep_find(FT_DEP_DEV, (unsigned long)&out) == port && port->roles[FT_DEV_PORT] == 1);
+        cls.cookie--;
+        assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+        assert(!dep_records() && !allocated && other.refs == 1);
+        cls.nf_handle = &handle;
+    }
+    /* Refused at its links, at its first record and at its second: nothing
+     * is left of any, the record it had made included. */
+    for (unsigned nth = 2; nth <= 4; nth++) {
+        fixture();
+        allocation_fail_nth = nth;
+        assert(ft_replace(&binding, &cls) == -ENOMEM);
+        assert(!allocation_fail_nth && !ft_count && !dep_records() && !allocated);
+        assert(handle.refs == 1 && !ft_handle_refs && !ft_neighbour_refs && !in.refs && !out.refs);
+    }
 }
 
 static void test_selective_routes(void)
@@ -8370,15 +8881,19 @@ static void test_selective_routes(void)
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &event);
     event.net = &init_net; event.dst = htonl(0xc0000203);
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &event);
-    assert(!contexts[0].invalid && !contexts[1].invalid);
+    ft_retire_workfn(NULL);
+    assert(!contexts[0].invalid && !contexts[1].invalid && ft_count == 4);
     /* A more-specific addition has no old-route pointer. It still marks both
-     * directions, including the opposite direction's destination. */
+     * directions, including the opposite direction's destination: noted by
+     * the notifier, the second time as the same change, and matched by the
+     * retirement worker, whose run takes out what that marks. */
     event.dst = htonl(0xc0000202);
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &event);
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &event);
+    assert(!contexts[0].invalid && work_queued_retire);
+    ft_retire_workfn(NULL);
     assert(contexts[0].invalid && !contexts[1].invalid && !ft_invalid);
     assert(ft_route_invalidations == invalidations + 1);
-    ft_retire_workfn(NULL);
     /* Each retired direction had counted since its last report, and
      * reported it through the generation's handle on its way out. */
     assert(ft_count == 2 && contexts[0].refs == 1 && contexts[1].refs == 3);
@@ -8394,8 +8909,8 @@ static void test_selective_routes(void)
     assert(ft_remove(entries[3]) == 0);
     event.dst = htonl(0xcb007100); event.prefixlen = 24;
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &event);
-    assert(contexts[1].invalid);
     ft_retire_workfn(NULL);
+    assert(contexts[1].invalid);
     assert(!ft_count && !ft_handle_refs && !ft_neighbour_refs && ft_errors == errors);
     assert(ft_route_invalidations == invalidations + 2);
     /* The direction removed by hand reported as it went, the other as the
@@ -8441,12 +8956,15 @@ static void test_selective_routes(void)
         info.family = AF_BRIDGE;
         ft_fib_event(NULL, policy[i].event, &info);
         assert(!handle.invalid && !other.invalid && !ft_invalid && ipsec_marked_all == marked);
+        /* Two of them in a row are one change to the retirement worker:
+         * one walk marks both flows, and the SAs are asked again once. */
         info.family = policy[i].family;
         ft_fib_event(NULL, policy[i].event, &info);
         ft_fib_event(NULL, policy[i].event, &info);
-        assert(handle.invalid && other.invalid && !ft_invalid);
-        assert(*policy[i].counter == counted + 2 && ipsec_marked_all == marked + 2);
+        assert(!handle.invalid && !other.invalid && work_queued_retire);
         ft_retire_workfn(NULL);
+        assert(handle.invalid && other.invalid && !ft_invalid);
+        assert(*policy[i].counter == counted + 2 && ipsec_marked_all == marked + 1);
         assert(!ft_count && !ft_handle_refs && !ft_neighbour_refs && !allocated);
         assert(handle.refs == 1 && other.refs == 1);
         assert(ft_bound == bound && ft_rearms == rearms);
@@ -11264,10 +11782,12 @@ static void test_xlat_routes(void)
      * the upload's new_dst, which is IPv4. */
     event6.dst = addr6(XLAT_SERVER, 0);
     ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &event6);
+    assert(!changes_matched());
     assert(ft_owner_valid(xlat_entry(0)->owner) && ft_route_invalidations == routes);
     /* The server's IPv4 route: the upload's egress. */
     event4.dst = htonl(XLAT_SERVER);
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &event4);
+    assert(changes_matched());
     assert(!ft_owner_valid(xlat_entry(0)->owner) && ft_route_invalidations == routes + 1);
     ft_retire_workfn(NULL);
     assert(!ft_count && xlat_expired_calls == 1);
@@ -11277,6 +11797,7 @@ static void test_xlat_routes(void)
     event6.dst = addr6(0xfd000000, 0);
     event6.prefixlen = 64;
     ft_neigh_event(NULL, NETEVENT_IPV6_ROUTE_UPDATE, &event6);
+    assert(changes_matched());
     assert(!ft_owner_valid(xlat_entry(0)->owner) && ft_route_invalidations == routes + 2);
     ft_retire_workfn(NULL);
     assert(!ft_count && xlat_expired_calls == 2);
@@ -11302,7 +11823,7 @@ static void test_xlat_policy(void)
     r.new_sport = htons(61001); r.new_dport = htons(5000);
 #define XLAT_POLICY(fam, s, d) (pol = (struct xfrm_policy){ .family = (fam), .selector = { \
     .saddr = (s), .daddr = (d), .prefixlen_s = (fam) == AF_INET ? 32 : 128, \
-    .prefixlen_d = (fam) == AF_INET ? 32 : 128 } }, ft_policy_covers(&pol, &r))
+    .prefixlen_d = (fam) == AF_INET ? 32 : 128 } }, policy_covers(&pol, &r))
     assert(XLAT_POLICY(AF_INET6, client, mapped));
     assert(XLAT_POLICY(AF_INET6, mapped, client));
     assert(XLAT_POLICY(AF_INET, r.new_src, r.new_dst));
@@ -11315,7 +11836,7 @@ static void test_xlat_policy(void)
     assert(!XLAT_POLICY(AF_INET, client, mapped));
     assert(!XLAT_POLICY(AF_INET6, r.new_src, r.new_dst));
     /* What covers every direction covers a translated one too. */
-    assert(ft_policy_covers(NULL, &r));
+    assert(policy_covers(NULL, &r));
 }
 
 /* The paths the walk derives for a translated direction as for any: a bridge
@@ -11598,7 +12119,10 @@ int main(void)
     for (unsigned cycle = 0; cycle < 128; cycle++) {
         if (cycle & 1) tcp_fixture(); else fixture();
         assert(ft_replace(&binding, &cls) == 0);
-        assert(ft_count == 1 && allocated == 1 && live_hw == 1 && out.refs == 1);
+        /* The entry and its links to the records of the two ports it
+         * depends on, sized to exactly those, and the records. */
+        assert(ft_count == 1 && dep_records() == 2 && allocated == 2 + dep_records() &&
+               ft_find(&binding, cls.cookie)->ndeps == 2 && live_hw == 1 && out.refs == 1);
         assert(ft_replace(&binding, &cls) == 0); /* exact duplicate is idempotent */
         cls.cookie++; assert(ft_replace(&binding, &cls) == -EEXIST); cls.cookie--;
         struct cdx_ft_entry *e = ft_find(&binding, cls.cookie); assert(e);
@@ -11683,6 +12207,8 @@ int main(void)
     test_mtu_port_bound();
     test_ipsec_generation_retirement();
     test_policy_covers_tuples();
+    test_dependency_event_scale();
+    test_dependency_changes();
     test_nexthop_objects();
     test_qos_decode();
     test_egress_drain();

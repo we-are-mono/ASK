@@ -1276,6 +1276,22 @@ otherwise drop every packet in software, while the hardware forwarded the same
 flow. The lookup can only refuse, because the second lookup still chooses the
 transform. Without SNAT the two tuples are the same.
 
+Once a direction is published, a policy change retires it only if the changed
+policy's selector can select one of its tuples. The notifier notes the
+selector, and the retirement worker matches it against every direction before
+its scan ([architecture](architecture.md), A469). Up to `FT_POLICY_CHANGES`
+(32) distinct selectors are kept between two runs of the worker. Past that the
+change counts as any policy, and every offloaded direction retires once,
+clear-text ones included; Netfilter offers each again, and admission asks
+policy afresh. Reaching that takes more than 32 distinct selectors changing
+inside one run. A child's in and fwd policies share a selector and its out
+policy reverses it, so that is a flap of more than about sixteen children at
+once, while SA installs hold the transaction and keep the worker waiting. A
+change no selector bounds -- a default, or a policy keyed on a mark or an
+interface -- retires every direction the same way, as it always has. A policy
+with an if_id is not noted at all: no lookup made for an admissible direction
+carries one, so it selects none of them (A463).
+
 One subtlety, found by KASAN rather than by reading: on success
 `xfrm_bundle_create()` links the destination into the bundle and takes over the
 caller's reference to it. `XFRM_LOOKUP_KEEP_DST_REF` does not prevent that; it
@@ -1898,8 +1914,9 @@ since Linux's own bound moved with the path already, and the path is recorded
 even when the peer does not resolve at that moment. The entry is rebuilt at
 the new MTU, retried like any rebuild if the hardware refuses it, without
 retiring the directions a second time. A port MTU change marks the SAs riding
-the port and a route event marks those under the changed prefix, as for a
-moved peer.
+the port and a route change those under the changed prefix, as for a moved
+peer -- when the retirement worker matches what the route events noted, in
+the run they queue ([architecture](architecture.md), A469).
 
 The route is the FIB's, asked the way the kernel routes a bundle's outer
 packet (`__ip_route_output_key()`, as `__xfrm4_dst_lookup()` does), and never

@@ -52,11 +52,22 @@ def test_decoder_and_lifecycle(tmp_path):
         # One tuple a policy's selector is asked about.
         + re.search(r"^struct ft_policy_tuple \{.*?^\};\n", source, re.M | re.S).group()
     )
-    names = ["ft_fault", "ft_devices_hold", "ft_devices_put", "ft_rule_names", "ft_crossed_hold", "ft_crossed_hold_all", "ft_crossed_put_all",
+    names = ["ft_fault", "ft_devices_hold", "ft_devices_put", "ft_rule_names", "ft_rule_devices", "ft_crossed_hold", "ft_crossed_hold_all",
+             "ft_crossed_put_all",
              "ft_find", "ft_retire_kick", "ft_retire_marked", "ft_handle_invalidate", "ft_owner_invalidate",
              "ft_owner_attach", "ft_nf_owner_hold", "ft_owner_release", "ft_owner_is_handle", "ft_neigh_invalidate", "ft_neigh_matches",
              "ft_neigh_table", "ft_neigh_check", "ft_neigh_moved", "ft_neigh_resolve", "ft_nexthop_usable",
-             "ft_route_next_hop", "ft_next_hop", "ft_dst_current", "ft_routes_valid", "ft_offer_routes_current", "ft_offer_current", "ft_policy_selects", "ft_policy_covers", "ft_fdb_key", "ft_watch_publish", "ft_neigh_attach", "ft_neigh_detach", "ft_neigh_used",
+             "ft_route_next_hop", "ft_next_hop", "ft_dst_current", "ft_routes_valid", "ft_offer_routes_current", "ft_offer_current", "ft_policy_selects",
+             "ft_policy_change_of", "ft_policy_covers", "ft_fdb_key",
+             # The device and SA records, ahead of the publication that
+             # links an entry to them.
+             "ft_dep_hash", "ft_dep_find", "ft_dep_role", "ft_dep_add", "ft_deps_resolve", "ft_dep_invalidate",
+             "ft_watch_publish", "ft_neigh_attach", "ft_neigh_detach", "ft_neigh_used",
+             # What the route and policy notifiers note, and the worker's
+             # match of it.
+             "ft_prefix_holds", "ft_prefix_start", "ft_route_find", "ft_route_common", "ft_route_merge",
+             "ft_route_changed", "ft_policy_changed", "ft_route_covered", "ft_route_noted",
+             "ft_routes_cover", "ft_changes_cover", "ft_changes_apply",
              "ft_route_event", "ft_route6_event", "ft_neigh_event", "ft_retire_all", "ft_fib_event", "ft_nexthop_event",
              "ft_ppp_rx_overhead", "ft_tunnel_under",
              "ft_dev_stats_release",
@@ -71,7 +82,10 @@ def test_decoder_and_lifecycle(tmp_path):
              "ft_key_holder", "ft_entry_alloc", "ft_install", "ft_install_current",
              "ft_replace", "ft_entry_bounded", "ft_stats", "ft_request_owned", "ft_offer_installed", "ft_admission_fault", "ft_rule_callback",
              "ft_invalid_complete", "ft_drained", "ft_can_rearm", "ft_rearm", "ft_rearm_workfn",
-             "ft_retire_list", "ft_retire_bound", "ft_release"]
+             "ft_retire_list", "ft_retire_bound", "ft_release",
+             # What an SA's deletion retires, which runs at once, under the
+             # watch lock, before its handle can be reused.
+             "ft_ipsec_retire_sa"]
     # The translated sessions' admission source, behind the install it
     # shares with Netfilter's and ahead of the module's exit and the
     # restart hook, which reach it: its owner and the table naming its ops,
@@ -98,8 +112,14 @@ def test_decoder_and_lifecycle(tmp_path):
     owner = ["ft_nf_handle", "ft_nf_owner_valid", "ft_nf_owner_invalidate", "ft_nf_owner_account",
              "ft_nf_owner_used", "ft_nf_owner_release"]
     (tmp_path / "flowtable_production.inc").write_text(
+        # What a policy change keeps of its policy, past the harness's own
+        # selector; and the set the route and policy notifiers note changes
+        # in, with its bounds, as declared.
+        re.search(r"^struct ft_policy_change \{.*?^\};\n", source, re.M | re.S).group()
+        + source[source.index("#define FT_ROUTE_CHANGES"):
+                 source.index("/* Whether @addr is in the prefix")]
         # The stopped-port sweep's queue, lock and work item, as declared.
-        source[source.index("struct ft_stopped {"):source.index("static void ft_port_stopped(")]
+        + source[source.index("struct ft_stopped {"):source.index("static void ft_port_stopped(")]
         # Whether the retirement worker has to walk the table, and the record
         # a deletion that found the transaction held leaves it instead, with
         # the list they wait on, as declared.

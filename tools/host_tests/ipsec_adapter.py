@@ -65,6 +65,8 @@ def test_ipsec_adapter(tmp_path):
              rule.index("/* Process-context transactions")]
         + backend[backend.index("#define CDX_IPSEC_KEY_MAX"):
                   backend.index("/* SA operations run inside")]
+        # What an SA's directions are linked to the flowtable's records by.
+        + re.search(r"^enum ft_dep_kind \{.*?\};\n", source, re.M).group()
         # Up to the work item, which is the kernel's and not a type.
         + source[source.index("struct ft_ipsec_route {"):
                  source.index("static void ft_ipsec_follow_work(struct work_struct")]
@@ -101,7 +103,7 @@ def test_ipsec_adapter(tmp_path):
         "ft_ipsec_receiving", "ft_ipsec_handle",
         "ft_ipsec_mark", "ft_ipsec_watch_find", "ft_ipsec_watch_unsampled",
         "ft_ipsec_path_moved",
-        "ft_ipsec_neigh_moved", "ft_ipsec_route_moved",
+        "ft_ipsec_neigh_moved", "ft_ipsec_routes_moved",
         "ft_ipsec_all_moved", "ft_ipsec_device_moved", "ft_ipsec_egress_changed",
         "ft_ipsec_rebuild_pending",
         "ft_ipsec_watch_add", "ft_ipsec_watch_del", "ft_ipsec_watch_flush",

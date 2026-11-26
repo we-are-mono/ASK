@@ -49,6 +49,10 @@ LIST_HEAD(ft_neigh_entries);
  * and lifetime as ft_neigh_entries. */
 DEFINE_HASHTABLE(ft_fdb_watch, CDX_FT_HASH_BITS);
 DEFINE_HASHTABLE(ft_neigh_watch, CDX_FT_HASH_BITS);
+/* The device and SA records (struct ft_dep), by what each names: device
+ * events and an SA's deletion reach their flows through them. Changed only
+ * in the transaction and under ft_watch_lock both. */
+DEFINE_HASHTABLE(ft_deps, FT_DEP_HASH_BITS);
 DEFINE_SPINLOCK(ft_watch_lock);
 LIST_HEAD(ft_block_list);
 /* Device counter records, VLAN and ppp alike. Mutated under the backend
@@ -167,8 +171,9 @@ static atomic_t ft_retire_scan = ATOMIC_INIT(0);
 /* The retirement work runs wherever the scheduler finds room, not on the CPU
  * that queued it. Queued per CPU, it went on queueing itself on that CPU, and
  * on one the softirq of traffic sent back to software took up, a batch that
- * ran for 15 ms held the transaction for up to 950 ms (A402). */
-static void ft_retire_kick(void)
+ * ran for 15 ms held the transaction for up to 950 ms (A402). The route and
+ * policy notifiers queue it too, for what they note (ft_changes_apply()). */
+void ft_retire_kick(void)
 {
 	if (!READ_ONCE(ft_stopping))
 		queue_work(system_unbound_wq, &ft_retire_work);
@@ -431,6 +436,27 @@ bool ft_rule_names(const struct cdx_ft_rule *rule, const struct net_device *dev)
 	return rule->in == dev || rule->out == dev ||
 		rule->in_logical == dev || rule->out_logical == dev ||
 		rule->in_bridge == dev || rule->out_bridge == dev;
+}
+
+/* Each device the rule names, once, into @devs; how many. */
+unsigned int ft_rule_devices(const struct cdx_ft_rule *rule,
+			     const struct net_device *devs[FT_RULE_DEVICES])
+{
+	const struct net_device *named[FT_RULE_DEVICES] = {
+		rule->in, rule->out, rule->in_logical, rule->out_logical,
+		rule->in_bridge, rule->out_bridge,
+	};
+	unsigned int i, j, n = 0;
+
+	for (i = 0; i < ARRAY_SIZE(named); i++) {
+		if (!named[i])
+			continue;
+		for (j = 0; j < n && devs[j] != named[i]; j++)
+			;
+		if (j == n)
+			devs[n++] = named[i];
+	}
+	return n;
 }
 
 /* Hold one device the walk crossed, by the index the rule recorded it under,
@@ -921,6 +947,13 @@ static void ft_retire_workfn(struct work_struct *work)
 	 * costs nothing like a walk of the table, which only marked owners
 	 * nothing names need. */
 	more = ft_retire_deferred();
+	/* Then what the route and policy notifiers noted since the last run,
+	 * matched against every direction now, right before the scan: what it
+	 * marks leaves with the scan that would have taken it out had its
+	 * notifier marked it itself, so the hardware keeps it no longer. An
+	 * unload retires everything on its own. */
+	if (!ft_stopping && ft_changes_apply())
+		atomic_set(&ft_retire_scan, 1);
 	/* A failed retirement escalates to the existing global recovery.
 	 * That worker proves a barrier or stops the datapath before
 	 * reporting completion. Nothing rearms while CDX's latch holds:
@@ -2812,7 +2845,8 @@ struct cdx_ft_entry *ft_entry_alloc(const struct cdx_ft_rule *rule,
 
 /* The install every admission source shares, under the transaction and the
  * admission's RTNL: the devices the rule names and the ones its walk crossed
- * held, the neighbour attached and the entry published on the watch list --
+ * held, the records of those and of its SAs found or made, the neighbour
+ * attached and the entry published on the watch list and those records --
  * before the hardware entry exists, so a notifier during the insertion
  * latches what the source's recheck then finds -- the device records claimed,
  * the hardware entry added through the backend, and the entry published on
@@ -2830,9 +2864,12 @@ int ft_install(struct cdx_ft_entry *entry, struct list_head *owned)
 
 	ft_devices_hold(entry);
 	/* Before the watch list can see the entry, so an event on any of them
-	 * finds it from the moment it is published. */
+	 * finds it from the moment it is published -- through the records of
+	 * every device and SA it depends on, made here if need be. */
 	ft_crossed_hold_all(entry);
-	rc = ft_neigh_attach(entry);
+	rc = ft_deps_resolve(entry);
+	if (!rc)
+		rc = ft_neigh_attach(entry);
 	if (!rc) {
 		/* Claimed before the hardware entry exists, so the indices the
 		 * encoder writes name a record this entry already holds a
@@ -2864,9 +2901,13 @@ int ft_install(struct cdx_ft_entry *entry, struct list_head *owned)
 
 /* The recheck every source makes once its entry is published and watched, on
  * top of whatever of its own no lock ordered against the decode: no global
- * invalidation latched, and the owner still wanting the direction -- a
- * notifier that fired during the insertion marked one or the other. False
- * means the source takes the entry out again. */
+ * invalidation latched, and the owner still wanting the direction. A
+ * neighbour, FDB, device or SA notifier that fired during the insertion
+ * marked one or the other; a route or policy notifier marks nothing, only
+ * notes the change -- the source's own recheck of its routes and policy
+ * generation catches one that raced the insertion, and the retirement
+ * worker's match of the noted change retires the entry after it if not.
+ * False means the source takes the entry out again. */
 bool ft_install_current(const struct cdx_ft_entry *entry)
 {
 	return !atomic_read(&ft_invalid) && ft_owner_valid(entry->owner);

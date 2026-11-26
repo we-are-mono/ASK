@@ -162,6 +162,41 @@ struct cdx_ft_dev_stats {
  * egress. How far a change to it reaches follows from which. */
 enum ft_device_role { FT_DEV_UNUSED, FT_DEV_CROSSED, FT_DEV_NAMED, FT_DEV_PORT };
 
+/* What a device event or an SA's deletion names that a direction depends on:
+ * a device, or an SA by its handle at the sending or the receiving end. Each
+ * has one record while any direction on the watch list depends on it, holding
+ * a link from each, so the event reaches what it affects through the record
+ * instead of walking every direction under ft_watch_lock, which a softirq
+ * notifier may be spinning on (A469). An admission makes a record, in the
+ * transaction that publishes the first direction depending on it, and the
+ * unlink of the last one frees it under ft_watch_lock; notifiers read the
+ * records under that lock. */
+enum ft_dep_kind { FT_DEP_DEV, FT_DEP_SA_OUT, FT_DEP_SA_IN };
+
+struct ft_dep {
+	struct hlist_node node;
+	/* The device, or the SA's handle. */
+	unsigned long key;
+	enum ft_dep_kind kind;
+	struct list_head links;
+	/* A device's links by the part it plays in each direction, so its
+	 * strongest is read off the record. */
+	unsigned int roles[FT_DEV_PORT + 1];
+};
+
+/* One direction's dependence on one record: on the record's links while the
+ * direction is on the watch list. */
+struct ft_dep_link {
+	struct list_head node;
+	struct ft_dep *dep;
+	struct cdx_ft_entry *entry;
+};
+
+/* Records are as many as the devices and SAs flows run through, not flows. */
+#define FT_DEP_HASH_BITS 8
+/* The most devices a rule names, each in a field of its own. */
+#define FT_RULE_DEVICES 6
+
 /* What a direction has counted since it was last reported, in the units
  * Netfilter counts in -- the ingress framing ft_l2_overhead() names taken off
  * the hardware's bytes -- and when the hardware last saw a frame of it, in
@@ -226,9 +261,10 @@ static inline bool ft_owner_valid(const struct ft_owner *owner)
 
 /* A mark with nothing else to it, for unload: ft_stopping, set in the same
  * transaction, keeps the retirement worker away, and each binding's release
- * takes its entries out after. Everything else marks an entry's owner with
- * ft_owner_invalidate(), which counts the mark and sends the retirement
- * worker after it. */
+ * takes its entries out after; and for the retirement worker's own match of
+ * what the notifiers noted, whose scan follows (ft_changes_apply()). Everything
+ * else marks an entry's owner with ft_owner_invalidate(), which counts the
+ * mark and sends the retirement worker after it. */
 static inline bool ft_owner_mark(struct ft_owner *owner)
 {
 	return owner->ops->invalidate(owner);
@@ -306,6 +342,10 @@ struct cdx_ft_entry {
 	struct cdx_ft_counters reported;
 	/* The counter pass that last reported it (ft_stats_workfn()). */
 	u32 pass;
+	/* The records it depends on, one link each, in an array sized to them
+	 * exactly once the walk's crossed devices are known (ft_deps_resolve()). */
+	struct ft_dep_link *deps;
+	unsigned int ndeps;
 };
 
 /* How much an IPv6 header is longer than an IPv4 one, without options: what a
@@ -325,9 +365,11 @@ static inline u8 ft_new_family(const struct cdx_ft_rule *rule)
  * independently without eviction. The deployed TCP/UDP classifiers each have
  * 32768 buckets and dynamically allocated entries, one pair per family, so
  * this single budget is the more conservative bound once both are in use.
- * Keep software indexes at a maximum average load of two; dependency
- * invalidation remains a bounded walk because a single route/device/neighbour
- * event can affect every flow.
+ * Keep software indexes at a maximum average load of two. A dependency event
+ * reaches the flows it affects through an index -- the neighbour, FDB, device
+ * and SA records -- or, for a route or policy, is noted for the retirement
+ * worker, which matches what was noted against every flow in one walk per run
+ * (ft_changes_apply()); no notifier walks the table.
  */
 #define CDX_FT_MAX_ENTRIES 32768U
 #define CDX_FT_HASH_BITS 14
@@ -927,6 +969,7 @@ extern u32 ft_hash_seed;
 extern struct list_head ft_neigh_entries;
 extern struct hlist_head ft_fdb_watch[1 << (CDX_FT_HASH_BITS)];
 extern struct hlist_head ft_neigh_watch[1 << (CDX_FT_HASH_BITS)];
+extern struct hlist_head ft_deps[1 << (FT_DEP_HASH_BITS)];
 extern spinlock_t ft_watch_lock;
 extern struct list_head ft_block_list;
 extern struct list_head ft_dev_stats;
@@ -980,6 +1023,9 @@ void ft_owner_invalidate(struct ft_owner *owner, atomic64_t *counter);
 void ft_owner_attach(struct cdx_ft_entry *entry, struct ft_owner *owner);
 void ft_neigh_invalidate(struct cdx_ft_entry *entry);
 bool ft_rule_names(const struct cdx_ft_rule *rule, const struct net_device *dev);
+unsigned int ft_rule_devices(const struct cdx_ft_rule *rule,
+			     const struct net_device *devs[FT_RULE_DEVICES]);
+void ft_retire_kick(void);
 void ft_dev_stats_gone(const struct net_device *dev);
 void ft_dev_stats_drop_all(void);
 void ft_deferred_destroys_drop(void);
@@ -1040,9 +1086,13 @@ bool ft_neigh_moved(u8 family, struct net_device *dev,
 bool ft_neigh_resolve(u8 family, struct net_device *dev,
 		      const union nf_inet_addr *dst, u8 *mac);
 bool ft_nexthop_usable(u8 family, const union nf_inet_addr *next_hop);
+struct ft_dep *ft_dep_find(enum ft_dep_kind kind, unsigned long key);
+void ft_dep_invalidate(enum ft_dep_kind kind, unsigned long key, atomic64_t *counter);
+int ft_deps_resolve(struct cdx_ft_entry *entry);
 int ft_neigh_attach(struct cdx_ft_entry *entry);
 void ft_neigh_detach(struct cdx_ft_entry *entry);
 bool ft_neigh_used(struct cdx_ft_entry *entry, bool active);
+bool ft_changes_apply(void);
 void ft_invalidate_work(struct work_struct *work);
 bool ft_entry_uses(const struct cdx_ft_entry *entry, const struct net_device *dev);
 int ft_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr);
@@ -1058,14 +1108,28 @@ extern atomic64_t ft_egress_changes;
 extern struct work_struct ft_ipsec_follow;
 extern struct delayed_work ft_ipsec_stats;
 extern struct work_struct ft_ipsec_retire;
-bool ft_policy_covers(const struct xfrm_policy *pol,
-		      const struct cdx_ft_rule *rule);
+/* What a policy change says about the directions it can select, kept for the
+ * retirement worker to judge them by (ft_changes_apply()): the changed
+ * policy's selector and family, or that nothing the walk reads bounds it -- no
+ * one policy, or a mark or an interface in its key -- or, for an if_id, that
+ * it selects none of them. */
+struct ft_policy_change {
+	struct xfrm_selector selector;
+	u16 family;
+	bool unbounded;
+	bool none;
+};
+void ft_policy_change_of(const struct xfrm_policy *pol,
+			 struct ft_policy_change *change);
+bool ft_policy_covers(const struct ft_policy_change *change,
+		      const struct cdx_ft_rule *rule, struct flowi *fl);
 bool ft_ipsec_handle(const struct flow_cls_offload *cls,
 		     struct cdx_ft_rule *rule, struct net_device *out,
 		     struct net_device *in);
 void ft_ipsec_neigh_moved(struct neighbour *neigh);
-void ft_ipsec_route_moved(u8 family, const void *dst, __be32 mask,
-			  unsigned int prefixlen);
+void ft_ipsec_routes_moved(bool (*covered)(const void *changes, u8 family,
+					   const union nf_inet_addr *addr),
+			   const void *changes);
 void ft_ipsec_all_moved(void);
 void ft_ipsec_device_moved(const struct net_device *dev);
 void ft_ipsec_egress_changed(const struct net_device *dev);

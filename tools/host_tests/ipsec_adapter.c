@@ -1195,6 +1195,19 @@ static void ft_owner_invalidate(struct ft_owner *owner, atomic64_t *count)
 {
 	retirement_mark(&owner->valid, count);
 }
+/* What an SA's records reach, as the flowtable keeps them (compiled and
+ * proven in flowtable.c): every direction sending through the SA by its handle
+ * at the sending end, every one receiving through it at the receiving end.
+ * Asked under the watch lock. */
+static void ft_dep_invalidate(enum ft_dep_kind kind, unsigned long key, atomic64_t *count)
+{
+	struct cdx_ft_entry *entry;
+
+	assert(ft_watch_lock && kind != FT_DEP_DEV);
+	list_for_each_entry(entry, &ft_neigh_entries, neigh_list)
+		if ((kind == FT_DEP_SA_OUT ? entry->rule.sa_handle : entry->rule.in_sa_handle) == key)
+			ft_owner_invalidate(entry->owner, count);
+}
 
 /* The route the FIB should answer with, and the neighbour on it. Every answer
  * is held, as the kernel's is, so a lookup the adapter does not release
@@ -1344,6 +1357,33 @@ static bool xfrm_flowtable_enabled(struct net *net)
 }
 
 #include "ipsec_production.inc"
+
+/* One changed prefix, asked of the watches the way the retirement worker asks
+ * them about every prefix it took over (ft_ipsec_routes_moved()). */
+struct prefix_change {
+	u8 family;
+	const void *dst;
+	__be32 mask;
+	unsigned int prefixlen;
+};
+
+static bool prefix_covers(const void *changes, u8 family, const union nf_inet_addr *addr)
+{
+	const struct prefix_change *c = changes;
+
+	if (family != c->family)
+		return false;
+	if (family == AF_INET)
+		return !((addr->ip ^ *(const __be32 *)c->dst) & c->mask);
+	return ipv6_prefix_equal(&addr->in6, c->dst, c->prefixlen);
+}
+
+static void route_moved(u8 family, const void *dst, __be32 mask, unsigned int prefixlen)
+{
+	struct prefix_change c = { family, dst, mask, prefixlen };
+
+	ft_ipsec_routes_moved(prefix_covers, &c);
+}
 
 /* xfrm calls a provider bonding cannot borrow with the state's own device
  * (xfrm_dev_state_add(), xfrm_dev_state_delete()) where the line passes one,
@@ -3136,7 +3176,7 @@ static void test_watch_follows_gateway(void)
 	 * table full -- says nothing about the router, which the watch keeps:
 	 * the router's own answer is still what retries it. */
 	route_neigh = NULL;
-	ft_ipsec_route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
+	route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
 	ft_ipsec_follow_work(NULL);
 	route_neigh = &gateway;
 	works_scheduled = 0;
@@ -3153,7 +3193,7 @@ static void test_watch_follows_gateway(void)
 	/* The route then moves to another router: the watch follows the new
 	 * one's events from the pass that found it. */
 	route_neigh = &peer_neigh;
-	ft_ipsec_route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
+	route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
 	ft_ipsec_follow_work(NULL);
 	assert(ether_addr_equal(sa_pool[0].dst_mac, PEER_MAC));
 	works_scheduled = 0;
@@ -3263,21 +3303,21 @@ static void test_watch_route_and_device(void)
 	 * change there is nothing to compare at the notifier -- the answer is
 	 * whatever the FIB now returns -- so the work re-resolves and drops
 	 * the ones that did not move. */
-	ft_ipsec_route_moved(AF_INET, &peer, V4_SLASH24, 24);
+	route_moved(AF_INET, &peer, V4_SLASH24, 24);
 	assert(works_scheduled == 1);
 	ft_ipsec_follow_work(NULL);
 	assert(sa_next_hop_calls == 0);		/* the peer is where it was */
 
 	/* The same event once the gateway's address really has changed. */
 	ether_addr_copy(peer_neigh.ha, MOVED_MAC);
-	ft_ipsec_route_moved(AF_INET, &peer, V4_SLASH24, 24);
+	route_moved(AF_INET, &peer, V4_SLASH24, 24);
 	ft_ipsec_follow_work(NULL);
 	assert(sa_next_hop_calls == 1);
 	assert(ether_addr_equal(sa_pool[0].dst_mac, MOVED_MAC));
 
 	/* A prefix that does not cover the peer is not this SA's business. */
 	works_scheduled = 0;
-	ft_ipsec_route_moved(AF_INET, &elsewhere, V4_SLASH24, 24);
+	route_moved(AF_INET, &elsewhere, V4_SLASH24, 24);
 	assert(works_scheduled == 0);
 
 	/* An event that says only that routing changed marks everything. */
@@ -3434,7 +3474,7 @@ static void test_watch_path_mtu(void)
 	/* A route to the peer through a narrower hop. The route event marks
 	 * the watch; the work rebuilds and retires. */
 	wan_route.dst.mtu = 1492;
-	ft_ipsec_route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
+	route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
 	assert(works_scheduled == 1);
 	ft_ipsec_follow_work(NULL);
 	assert(sa_next_hop_calls == 1 && sa_pool[0].path_mtu == 1492);
@@ -3610,7 +3650,7 @@ static void test_peer_route_is_the_fibs(void)
 	assert(sa_pool[0].path_mtu == 1500);
 	route_bundle = &bundle;
 	assert(accounting_passes(3) == 0);
-	ft_ipsec_route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
+	route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
 	ft_ipsec_follow_work(NULL);
 	assert(sa_next_hop_calls == 0 && sa_pool[0].path_mtu == 1500);
 	assert(dev_holds == 0 && wan_route.dst.refs == 0);
@@ -3651,7 +3691,7 @@ static void test_watch_answer_during_probe(void)
 	peer_neigh.nud_state = NUD_FAILED;
 	wan_route.dst.mtu = 1400;
 	probe_answers = true;
-	ft_ipsec_route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
+	route_moved(AF_INET, &(__be32){ PEER_IP }, 0xffffffff, 32);
 	assert(works_scheduled == 1);
 	ft_ipsec_follow_work(NULL);
 	assert(neigh_probes == 1 && sa_next_hop_calls == 0 && flows_retired());
