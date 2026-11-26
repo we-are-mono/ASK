@@ -1952,6 +1952,10 @@ static bool dpa_ipsec_inb_dpovrd(const struct xfrm_state *x,
 	}
 	switch (*nh >> 4) {
 	case IPVERSION:
+		/* No floor of five words, as dpa_ipsec_dpovrd() has for what the
+		 * stack sends: a received header shorter than that never reaches
+		 * xfrm_input(), ip_rcv_core() dropping it (GRO takes only five),
+		 * and in a transport SA's next round the header is the same. */
 		if (ip_len != (nh[0] & 0xf) * 4)
 			return false;
 		at = offsetof(struct iphdr, protocol);
