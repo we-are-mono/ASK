@@ -46,8 +46,10 @@ config FSL_DPAA_ETH_JUMBO_FRAME
 	  NOTE: This option can only be used if FSL_FM_MAX_FRAME_SIZE
 	  is set to 9600 bytes.
 	  The buffers are larger than a page and are carved from compound
-	  pages, three to an order-3 page; the skb truesize follows the
-	  frame length rather than the buffer size.
+	  pages, three to an order-3 page. An skb built over one pins the
+	  whole buffer and is charged for it (its truesize), so a frame of
+	  up to 256 bytes is copied into an skb of its own instead, and its
+	  buffer goes straight back to the pool.
 
 config FSL_DPAA_TS
 	bool "Linux compliant timestamping"

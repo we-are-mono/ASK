@@ -698,9 +698,12 @@ MODULE_PARM_DESC(wg_rx_spread, "WireGuard receive: 1 opens each tunnel on every 
 #define CDX_WG_CSUM_VALID	0xFFFF
 
 /* A packet the open path decrypted but cannot send out of a port itself,
- * handed to the WireGuard device as an skb over the same buffer, as its own
- * receive path hands one on (wg_packet_consume_data_done()). Built from the
- * frame as received, then cut to the plaintext. */
+ * handed to the WireGuard device as an skb, as its own receive path hands one
+ * on (wg_packet_consume_data_done()). Built from the frame as received, as
+ * the port's receive builds it (over the same buffer, or a copy of a small
+ * frame, its buffer back in the pool), then cut to the plaintext. `data` and
+ * `inner` only give offsets once it is built: a copied frame's buffer may
+ * hold the next frame by then, so everything else is read from the skb. */
 static void cdx_wg_rx_open_stack(struct cdx_wg_rxq *q, struct net_device *wg,
 				 const struct qm_fd *fd, u8 *data, u8 *inner,
 				 unsigned int ilen)
@@ -719,12 +722,13 @@ static void cdx_wg_rx_open_stack(struct cdx_wg_rxq *q, struct net_device *wg,
 	}
 	dma_unmap_single(dpa_bp->dev, qm_fd_addr(fd), dpa_bp->size,
 			 DMA_BIDIRECTIONAL);
-	skb = contig_fd_to_skb(priv, fd, &use_gro, false);
+	skb = contig_fd_to_skb(priv, fd, &use_gro, count_ptr, false);
 	(*count_ptr)--;
 	__skb_pull(skb, inner - data);
 	__skb_trim(skb, ilen);
 	skb->dev = wg;
-	skb->protocol = (inner[0] >> 4) == 4 ? htons(ETH_P_IP) : htons(ETH_P_IPV6);
+	skb->protocol = (skb->data[0] >> 4) == 4 ? htons(ETH_P_IP) :
+						    htons(ETH_P_IPV6);
 	skb_reset_mac_header(skb);
 	skb_reset_network_header(skb);
 	skb->pkt_type = PACKET_HOST;
@@ -767,6 +771,13 @@ static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	wg = cdx_wg_rxq_dev(q);
 	if (!wg || unlikely(!o))
 		return false;
+	/* The buffer is still mapped for the device: it is read and decrypted
+	 * in place, and sent on from there, without a sync either way. That is
+	 * sound only because the device tree marks the DPAA Ethernet devices
+	 * the pool is mapped for, FMan and the SoC bus dma-coherent
+	 * (qoriq-dpaa-eth.dtsi, qoriq-fman3-0.dtsi, fsl-ls1046a.dtsi); a
+	 * non-coherent integration would need dma_sync_single_for_cpu() before
+	 * and dma_sync_single_for_device() after. */
 	vaddr = phys_to_virt(qm_fd_addr(fd));
 	data = vaddr + dpa_fd_offset(fd);
 	len = dpa_fd_length(fd);
@@ -850,9 +861,10 @@ static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 /* One steered frame, under rcu_read_lock(). It was received by `port` and
  * enqueued as it arrived, so it is taken exactly as the port's own receive
  * would take it (priv_rx_default_dqrr(), _dpa_rx()): the port's pool refilled
- * against the port's per-CPU count, the skb built zero-copy over the buffer
- * (scatter/gather too, a jumbo frame's), the parse results read for the L4
- * checksum, and the port's receive counters advanced. */
+ * against the port's per-CPU count, the skb built over the buffer
+ * (scatter/gather too, a jumbo frame's) or, for a small frame, copied with
+ * the buffer back in the pool, the parse results read for the L4 checksum,
+ * and the port's receive counters advanced. */
 static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 			  struct cdx_wg_seq *s)
 {
@@ -885,7 +897,7 @@ static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 			 DMA_BIDIRECTIONAL);
 	l4c = !!(READ_ONCE(port->features) & NETIF_F_RXCSUM);
 	if (likely(fd->format == qm_fd_contig)) {
-		skb = contig_fd_to_skb(priv, fd, &use_gro, l4c);
+		skb = contig_fd_to_skb(priv, fd, &use_gro, count_ptr, l4c);
 	} else {
 		skb = sg_fd_to_skb(priv, fd, &use_gro, count_ptr, l4c);
 		percpu_priv->rx_sg++;

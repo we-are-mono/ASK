@@ -281,8 +281,10 @@ void dpa_set_eth_ifinfo(struct dpa_priv_s *priv, void* ifinfo);
 void dpa_reset_eth_ifinfo(struct dpa_priv_s *priv);
 int dpa_update_eth_if(struct dpa_priv_s *priv);
 struct sk_buff *__hot contig_fd_to_skb(const struct dpa_priv_s *priv,
-				       const struct qm_fd *fd,
-				       bool *use_gro, bool dcl4c_valid);
+				       const struct qm_fd *fd, bool *use_gro,
+				       int *count_ptr, bool dcl4c_valid);
+struct sk_buff *dpa_rx_copybreak(const struct dpa_priv_s *priv,
+				 const struct qm_fd *fd, int *count_ptr);
 struct sk_buff *__hot sg_fd_to_skb(const struct dpa_priv_s *priv,
 				   const struct qm_fd *fd, bool *use_gro,
 				   int *count_ptr, bool dcl4c_valid);

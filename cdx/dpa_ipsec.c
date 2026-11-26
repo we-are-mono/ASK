@@ -1291,10 +1291,10 @@ static int add_ipsec_bpool(struct ipsec_info *info)
 	 * ob_rq_encrypted never increments).
 	 *
 	 * act_skb=true is load-bearing: ipsec_exception_pkt_handler routes
-	 * inbound-decrypt-result frames through contig_fd_to_skb, which reads
-	 * an embedded skb back-pointer at vaddr - sizeof(void *). Without
-	 * skb-backed buffers the read returns slab poison and the cb faults
-	 * in softirq context.
+	 * scatter/gather inbound-decrypt results through sg_fd_to_skb, which
+	 * reads an embedded skb back-pointer at each buffer's
+	 * vaddr - sizeof(void *). Without skb-backed buffers the read returns
+	 * slab poison and the cb faults in softirq context.
 	 */
 	if (dpaa_bp_alloc_n_add_buffs(bp, IPSEC_BUFCOUNT, 1)) {
 		DPAIPSEC_ERROR("%s::dpaa_bp_alloc_n_add_buffs failed for ipsec\n",

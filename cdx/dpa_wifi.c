@@ -217,8 +217,15 @@ static struct sk_buff* sec_frag_fd_to_vwd_skb(const struct qm_dqrr_entry *dq, st
 	return skb;
 }
 
+/* An skb for a contiguous frame in an Ethernet pool, which the caller took
+ * out of @count_ptr: a small frame's copy, its buffer back in the pool
+ * (dpa_rx_copybreak()), or the skb the buffer was seeded with, around the
+ * frame. That one keeps build_skb()'s truesize, the whole buffer, which it
+ * pins until the radio has sent it, so the Wi-Fi device's qdisc and its
+ * driver's queues bound what they hold by what it costs. After a copy the
+ * caller must read nothing of the buffer, which may hold the next frame. */
 static struct sk_buff *__hot contig_fd_to_vwd_skb(const struct dpa_priv_s *priv,
-		const struct qm_fd *fd)
+		const struct qm_fd *fd, int *count_ptr)
 {
 	struct dpa_bp *dpa_bp;
 	dma_addr_t addr;
@@ -239,6 +246,9 @@ static struct sk_buff *__hot contig_fd_to_vwd_skb(const struct dpa_priv_s *priv,
 
 	dma_unmap_single(dpa_bp->dev, addr, dpa_bp->size,
 			 DMA_BIDIRECTIONAL);
+	skb = dpa_rx_copybreak(priv, fd, count_ptr);
+	if (skb)
+		return skb;
 	DPA_READ_SKB_PTR(skb, skbh, vaddr, -1);
 	if (!skb)
 		return NULL;
@@ -250,10 +260,6 @@ static struct sk_buff *__hot contig_fd_to_vwd_skb(const struct dpa_priv_s *priv,
 	}	
 #endif
 
-	/* The Ethernet pool uses the SDK's truesize accounting. */
-	if (likely(!fm_has_errata_a050385())) {
-		skb->truesize = SKB_TRUESIZE(dpa_fd_length(fd));
-	}
 	skb->data = vaddr;
 	skb->len = 0;
 	skb_reset_tail_pointer(skb);
@@ -498,7 +504,8 @@ static int process_vap_rx_fwd_pkt(struct qman_portal *portal, struct qman_fq *fq
 	}
 	/* The buffer is from an Ethernet pool: refill that pool for the
 	   frame the Wi-Fi driver takes, as its buffers are skb buffers that
-	   will be freed to the kernel */
+	   will be freed to the kernel (a small frame's goes back at once,
+	   counted back in) */
 	count_ptr = raw_cpu_ptr(vwd.eth_priv->percpu_count);
 	if (unlikely(dpaa_eth_refill_bpools(dpa_bp, count_ptr,
 			CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD))) {
@@ -507,8 +514,13 @@ static int process_vap_rx_fwd_pkt(struct qman_portal *portal, struct qman_fq *fq
 	}
 	*count_ptr -= 1;
 
-	skb = contig_fd_to_vwd_skb(priv->eth_priv, &dq->fd);
+	skb = contig_fd_to_vwd_skb(priv->eth_priv, &dq->fd, count_ptr);
 
+	/* Never NULL here, so rel_fd never gives back a buffer the conversion
+	   already unmapped and took out of the count: the pool was looked up
+	   above, and every buffer of an Ethernet pool carries the back-pointer
+	   to the skb it was seeded with (_dpa_bp_add_8_bufs()), which a copy
+	   leaves in place. */
 	if (!skb) {
 		INCR_PER_CPU_STAT(priv->vwd_global_stats, pkts_slow_fail);
 		DPAWIFI_ERROR("%s::contig_fd_to_vwd_skb failed\n", __func__);

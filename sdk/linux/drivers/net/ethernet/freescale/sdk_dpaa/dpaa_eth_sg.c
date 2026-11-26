@@ -116,9 +116,14 @@ void dpa_unregister_ipsec_fq_handler(void)
 EXPORT_SYMBOL(dpa_unregister_ipsec_fq_handler);
 #endif
 
-/* DMA map and add a page frag back into the bpool.
- * @vaddr fragment must have been allocated with netdev_alloc_frag(),
- * specifically for fitting into @dpa_bp.
+/* Give a receive buffer of @dpa_bp's back to the pool, mapped for the device
+ * again, and count it on @count_ptr: a scatter/gather frame's table
+ * (sg_fd_to_skb()), or a small frame's buffer once its data is copied out
+ * (dpa_rx_copy()). The receive path unmapped it; @vaddr is the address its FD
+ * carried, so the skb the buffer was seeded with still sits right before it,
+ * untouched, and goes back with it. If the buffer cannot be mapped, that skb
+ * is freed and the buffer with it, and the count is left as the receive path
+ * set it, for the refill to replace the buffer.
  */
 static void dpa_bp_recycle_frag(struct dpa_bp *dpa_bp, unsigned long vaddr,
 				int *count_ptr)
@@ -643,43 +648,108 @@ bool dpa_buf_is_recyclable(struct sk_buff *skb,
 EXPORT_SYMBOL(dpa_buf_is_recyclable);
 #endif
 
-/* Build a linear skb around the received buffer.
- * We are guaranteed there is enough room at the end of the data buffer to
- * accommodate the shared info area of the skb.
+/* A received frame no longer than this is copied into an skb of its own, and
+ * its buffer goes straight back to the pool (dpa_rx_copy()). An skb built over
+ * a buffer pins the whole buffer and is charged for it, as every limit on
+ * received memory needs it to be; with the jumbo layout that is about 10.5
+ * KiB, so the default 212,992-byte socket receive buffer would hold about 20
+ * small datagrams, and a flood of small frames would pin a buffer each. A
+ * small frame's copy takes, and is charged, about 1 KiB. 256 bytes, most
+ * drivers' copybreak, covers TCP acknowledgements, DNS queries, ICMP,
+ * neighbour discovery, voice RTP and WireGuard's handshakes and keepalives,
+ * in four cache lines the stack reads anyway; a longer frame is built over its
+ * buffer, uncopied.
+ */
+#define DPA_RX_COPYBREAK	256
+
+/* A copy of a frame in @priv's pool no longer than DPA_RX_COPYBREAK, in an skb
+ * sized to it, or NULL for the caller to build the skb over the buffer: a
+ * longer frame, one in a buffer of another pool, or no memory for the copy.
+ * The copy gets the headroom an skb over the buffer has -- the cache line the
+ * back-pointer takes, then the frame's offset -- so a small frame forwarded
+ * with a tag, a tunnel or a Wi-Fi header added needs no more room than that
+ * skb would. The buffer is the CPU's (unmapped) and stays the caller's to
+ * give back (dpa_bp_recycle_frag()) once it has read what else it needs of
+ * the frame's private area. NAPI context.
+ */
+static struct sk_buff *dpa_rx_copy(const struct dpa_priv_s *priv,
+				   const struct qm_fd *fd, const void *vaddr)
+{
+	unsigned int off = dpa_fd_offset(fd), len = dpa_fd_length(fd);
+	unsigned int headroom = SMP_CACHE_BYTES + off;
+	unsigned int pad = NET_SKB_PAD + NET_IP_ALIGN;
+	struct sk_buff *skb;
+
+	if (len > DPA_RX_COPYBREAK || fd->bpid != priv->dpa_bp->bpid)
+		return NULL;
+	/* napi_alloc_skb() reserves pad; the rest of the headroom goes on top. */
+	pad = headroom > pad ? headroom - pad : 0;
+	skb = napi_alloc_skb(&raw_cpu_ptr(priv->percpu_priv)->np.napi,
+			     pad + len);
+	if (unlikely(!skb))
+		return NULL;
+	skb_reserve(skb, pad);
+	skb_put_data(skb, vaddr + off, len);
+	return skb;
+}
+
+/* dpa_rx_copy() for a receive path outside this file that unmaps a contiguous
+ * frame's buffer as _dpa_rx() does and reads nothing else of its private area
+ * (cdx/dpa_wifi.c): the copy, with the buffer already back in the pool and
+ * counted on @count_ptr, or NULL for the caller to build the skb over the
+ * buffer. Once it returns a copy, the caller must read nothing of the buffer:
+ * the next frame may already be in it.
+ */
+struct sk_buff *dpa_rx_copybreak(const struct dpa_priv_s *priv,
+				 const struct qm_fd *fd, int *count_ptr)
+{
+	void *vaddr = phys_to_virt(qm_fd_addr(fd));
+	struct sk_buff *skb = dpa_rx_copy(priv, fd, vaddr);
+
+	if (skb)
+		dpa_bp_recycle_frag(priv->dpa_bp, (unsigned long)vaddr,
+				    count_ptr);
+	return skb;
+}
+EXPORT_SYMBOL(dpa_rx_copybreak);
+
+/* An skb for a contiguous frame: its copy if it is small (dpa_rx_copy()), the
+ * buffer then back in the pool and counted on @count_ptr; otherwise the skb
+ * the buffer was seeded with, around the frame where it lies. That skb keeps
+ * the truesize build_skb() gave it, the whole buffer, which is what it pins
+ * until it is freed: socket buffers, reassembly and every other limit on
+ * received memory rely on that charge. The caller unmapped the buffer, and
+ * takes the frame's buffer out of @count_ptr either way. On return the buffer
+ * may be back in the pool, with the next frame already in it: the caller must
+ * read nothing of it -- frame, parse results or private area -- and take what
+ * it needs from the skb.
  */
 struct sk_buff *__hot contig_fd_to_skb(const struct dpa_priv_s *priv,
-					      const struct qm_fd *fd,
-					      bool *use_gro, bool dcl4c_valid)
+				       const struct qm_fd *fd, bool *use_gro,
+				       int *count_ptr, bool dcl4c_valid)
 {
 	dma_addr_t addr = qm_fd_addr(fd);
 	ssize_t fd_off = dpa_fd_offset(fd);
 	void *vaddr;
 	const fm_prs_result_t *parse_results;
-	struct sk_buff *skb = NULL, **skbh;
+	struct sk_buff *skb, **skbh;
+	bool copied;
 
 	vaddr = phys_to_virt(addr);
 	DPA_BUG_ON(!IS_ALIGNED((unsigned long)vaddr, SMP_CACHE_BYTES));
 
-	/* Retrieve the skb and adjust data and tail pointers, to make sure
-	 * forwarded skbs will have enough space on Tx if extra headers
-	 * are added.
-	 */
-	DPA_READ_SKB_PTR(skb, skbh, vaddr, -1);
-
-#ifdef CONFIG_FSL_DPAA_ETH_JUMBO_FRAME
-	/* With jumbo Rx buffers, frames risk being dropped as the socket
-	 * backlog reaches its maximum allowed size. Use the frame length for
-	 * the skb truesize instead of the buffer size, as this is the size of
-	 * the data that actually gets copied to userspace. The stack may grow
-	 * the payload; it then warns that the frame is larger than its
-	 * truesize, which this accepts.
-	 */
-	skb->truesize = SKB_TRUESIZE(dpa_fd_length(fd));
-#endif
-
-	DPA_BUG_ON(fd_off != priv->rx_headroom);
-	skb_reserve(skb, fd_off);
-	skb_put(skb, dpa_fd_length(fd));
+	skb = dpa_rx_copy(priv, fd, vaddr);
+	copied = skb != NULL;
+	if (!copied) {
+		/* Retrieve the skb and adjust data and tail pointers, to make
+		 * sure forwarded skbs will have enough space on Tx if extra
+		 * headers are added.
+		 */
+		DPA_READ_SKB_PTR(skb, skbh, vaddr, -1);
+		DPA_BUG_ON(fd_off != priv->rx_headroom);
+		skb_reserve(skb, fd_off);
+		skb_put(skb, dpa_fd_length(fd));
+	}
 
 	/* Peek at the parse results for csum validation */
 	parse_results = (const fm_prs_result_t *)(vaddr +
@@ -695,6 +765,10 @@ struct sk_buff *__hot contig_fd_to_skb(const struct dpa_priv_s *priv,
 		dpa_get_ts(priv, RX, skb_hwtstamps(skb), vaddr);
 #endif /* CONFIG_FSL_DPAA_TS */
 
+	/* Nothing more of the buffer is read: a copy's goes back. */
+	if (copied)
+		dpa_bp_recycle_frag(priv->dpa_bp, (unsigned long)vaddr,
+				    count_ptr);
 	return skb;
 }
 EXPORT_SYMBOL(contig_fd_to_skb);
@@ -854,14 +928,16 @@ void __hot _dpa_rx(struct net_device *net_dev,
 	DPA_BUG_ON((fd->format != qm_fd_contig) && (fd->format != qm_fd_sg));
 
 	if (likely(fd->format == qm_fd_contig)) {
-		skb = contig_fd_to_skb(priv, fd, &use_gro, dcl4c_valid);
+		skb = contig_fd_to_skb(priv, fd, &use_gro, count_ptr,
+				       dcl4c_valid);
 	} else {
 		skb = sg_fd_to_skb(priv, fd, &use_gro, count_ptr, dcl4c_valid);
 		percpu_priv->rx_sg++;
 	}
 
 	/* Account for either the contig buffer or the SGT buffer (depending on
-	 * which case we were in) having been removed from the pool.
+	 * which case we were in) having been removed from the pool; one given
+	 * back since (a copied frame's buffer, the SGT) was counted back in.
 	 */
 	(*count_ptr)--;
 	skb->protocol = eth_type_trans(skb, net_dev);

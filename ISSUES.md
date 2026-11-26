@@ -199,6 +199,9 @@ result independently of those temporary files.
 - [x] **A310 — cdx's clsact police/DSCP block callbacks could outlive the module, on a failed init or an unload.** tc
   is served only once init can no longer fail, and each bound callback pins the module (_:/^cdx: let no tc filter/_).
 
+- [x] **A471 — a received frame was charged its length, not the 10.5 KiB buffer it pinned.** Incomplete fragments held
+  10-14 times the reassembly limits; the buffer is charged, a frame up to 256 bytes copied (_:/^sdk_dpaa: charge a received frame/_).
+
 - [x] **A469 — a route, policy, SA or device event walked every offloaded flow under ft_watch_lock, bottom halves off.**
   Device and SA records now link their flows; route and policy changes are noted and matched by the retire worker (_:/^cdx: reach the flows a dependency change_/).
 
