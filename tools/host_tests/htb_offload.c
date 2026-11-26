@@ -178,6 +178,10 @@ struct tQM_context_ctl {
 	u32 chnl_map;
 };
 struct dpa_priv_s { void *qm_ctx; };
+/* A network namespace: init_net, or one a port was moved into. */
+struct net { int unused; };
+static struct net init_net;
+static inline bool net_eq(const struct net *a, const struct net *b) { return a == b; }
 struct net_device {
 	struct dpa_priv_s priv;
 	char name[16];
@@ -185,7 +189,9 @@ struct net_device {
 	unsigned real_num_tx_queues;
 	unsigned int mtu;
 	int refs;
+	struct net *net;
 };
+static inline struct net *dev_net(const struct net_device *dev) { return dev->net; }
 #define IFNAMSIZ	16
 static long strscpy(char *dst, const char *src, size_t size)
 {
@@ -885,7 +891,13 @@ enum flow_block_binder_type {
 	FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS,
 	FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS,
 };
-struct flow_block_offload { enum flow_block_binder_type binder_type; };
+enum flow_block_command { FLOW_BLOCK_BIND, FLOW_BLOCK_UNBIND };
+struct flow_block_offload {
+	enum flow_block_command command;
+	enum flow_block_binder_type binder_type;
+	struct net *net;
+	struct netlink_ext_ack *extack;
+};
 static unsigned police_blocks, dscp_blocks;
 static int cdx_police_setup_block(struct net_device *dev, struct flow_block_offload *f)
 {
@@ -1367,6 +1379,7 @@ static void reset_world(void)
 		devices[ii].real_num_tx_queues = DPAA_ETH_TX_QUEUES;
 		devices[ii].mtu = ETH_DATA_LEN;
 		devices[ii].refs = 0;
+		devices[ii].net = &init_net;
 	}
 	memset(class_fqs, 0, sizeof(class_fqs));
 	memset(wred, 0, sizeof(wred));
@@ -1838,6 +1851,8 @@ static int ft_stub(struct net_device *dev, enum tc_setup_type type, void *data)
 static void test_dispatch(void)
 {
 	struct tc_htb_qopt_offload opt = { .command = TC_HTB_CREATE, .parent_classid = 1 };
+	struct flow_block_offload ingress = {
+		.binder_type = FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS, .net = &init_net };
 	int block = 0;
 
 	reset_world();
@@ -1857,7 +1872,7 @@ static void test_dispatch(void)
 	 * has to route it there. It used to fall through to the default arm
 	 * and be refused before anything could offload a police action. */
 	police_blocks = 0;
-	assert(cdx_setup_tc(&devices[0], TC_SETUP_BLOCK, &block) == -EOPNOTSUPP);
+	assert(cdx_setup_tc(&devices[0], TC_SETUP_BLOCK, &ingress) == -EOPNOTSUPP);
 	assert(police_blocks == 1);
 	/* The root-qdisc graft is a notification. Refusing it makes every
 	 * successful `tc qdisc add ... htb offload` report a failed graft. */
@@ -5950,6 +5965,99 @@ static void test_qos_report(void)
 	assert(allocations == 0);
 }
 
+/* A port an administrator moved into another namespace is configured by that
+ * namespace's root -- tc asks for CAP_NET_ADMIN in the device's namespace,
+ * which a user namespace grants -- and what its commands would claim is the
+ * FMan's, every port's: the CEETM channels, the policer profiles, the DSCP
+ * classifier. Each claim is refused as an offload not supported, before
+ * anything is claimed or the filter layers are reached, so the qdisc or block
+ * stays in software there. Teardown is served, and finds nothing. The same
+ * port back in init_net is served again. */
+static void test_foreign_namespace(void)
+{
+	struct net foreign = { 0 };
+	struct net_device *dev = &devices[0];
+	struct tc_htb_qopt_offload create_opt = { .command = TC_HTB_CREATE, .parent_classid = 1 };
+	struct tc_htb_qopt_offload destroy_opt = { .command = TC_HTB_DESTROY };
+	struct tc_red_qopt_offload red_opt = {
+		.command = TC_RED_REPLACE, .handle = red_qdisc, .parent = TC_H_MAKE(1 << 16, 1),
+		.set = { .min = RED_MIN, .max = RED_MAX, .probability = 1u << 26,
+			 .limit = RED_LIMIT },
+	};
+	struct flow_block_offload ingress = { .command = FLOW_BLOCK_BIND,
+		.binder_type = FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS, .net = &foreign };
+	struct flow_block_offload egress = { .command = FLOW_BLOCK_BIND,
+		.binder_type = FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS, .net = &foreign };
+	struct cdx_htb_port *port;
+	unsigned ii, sets;
+
+	reset_world();
+	port = cdx_htb_port_of(dev);
+	dev->net = &foreign;
+	police_blocks = dscp_blocks = 0;
+	last_extack = NULL;
+	assert(cdx_setup_tc(dev, TC_SETUP_QDISC_HTB, &create_opt) == -EOPNOTSUPP);
+	assert(last_extack);
+	assert(!port->live && !port->channels && !port->qm_ctx->chnl_map);
+	for (ii = 0; ii < CDX_CEETM_MAX_CHANNELS; ii++)
+		assert(!chan_owner_set[ii]);
+	sets = wred_sets;
+	warnings = 0;
+	assert(cdx_setup_tc(dev, TC_SETUP_QDISC_RED, &red_opt) == -EOPNOTSUPP);
+	assert(wred_sets == sets && !warnings);
+	assert(cdx_setup_tc(dev, TC_SETUP_BLOCK, &ingress) == -EOPNOTSUPP);
+	assert(cdx_setup_tc(dev, TC_SETUP_BLOCK, &egress) == -EOPNOTSUPP);
+	assert(!police_blocks && !dscp_blocks);
+	/* Teardown reaches the layers, which hold nothing for the port. */
+	assert(cdx_setup_tc(dev, TC_SETUP_QDISC_HTB, &destroy_opt) == -ENOENT && !port->live);
+	red_opt.command = TC_RED_DESTROY;
+	assert(cdx_setup_tc(dev, TC_SETUP_QDISC_RED, &red_opt) == -EOPNOTSUPP && !warnings);
+	ingress.command = FLOW_BLOCK_UNBIND;
+	assert(cdx_setup_tc(dev, TC_SETUP_BLOCK, &ingress) == -EOPNOTSUPP && police_blocks == 1);
+	/* The graft notification asks for nothing. */
+	assert(!cdx_setup_tc(dev, TC_SETUP_ROOT_QDISC, NULL));
+
+	dev->net = &init_net;
+	ingress.net = egress.net = &init_net;
+	ingress.command = FLOW_BLOCK_BIND;
+	assert(!cdx_setup_tc(dev, TC_SETUP_QDISC_HTB, &create_opt) && port->live);
+	assert(cdx_setup_tc(dev, TC_SETUP_BLOCK, &ingress) == -EOPNOTSUPP && police_blocks == 2);
+	assert(cdx_setup_tc(dev, TC_SETUP_BLOCK, &egress) == -EOPNOTSUPP && dscp_blocks == 1);
+	assert(!cdx_setup_tc(dev, TC_SETUP_QDISC_HTB, &destroy_opt));
+	assert_balanced(dev);
+}
+
+/* A qdisc made in init_net can be destroyed after its device has left: a
+ * filter operation holding a reference taken without RTNL puts it last, after
+ * dev_shutdown() and the move. Its teardown -- the block's unbind, the tree's
+ * leaves and the tree -- is served all the same, and gives back everything
+ * the tree claimed. */
+static void test_namespace_left(void)
+{
+	struct net foreign = { 0 };
+	struct net_device *dev = &devices[0];
+	struct tc_htb_qopt_offload opt = { .command = TC_HTB_LEAF_DEL_LAST_FORCE, .classid = 1 };
+	struct flow_block_offload ingress = { .command = FLOW_BLOCK_BIND,
+		.binder_type = FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS, .net = &init_net };
+	u16 qid;
+
+	reset_world();
+	police_blocks = 0;
+	assert(!create(dev, 1, 0));
+	assert(!add_leaf(dev, 1, 0, 0, 0, 1000, 1000, &qid));
+	assert(cdx_htb_port_of(dev)->channels);
+	assert(cdx_setup_tc(dev, TC_SETUP_BLOCK, &ingress) == -EOPNOTSUPP && police_blocks == 1);
+
+	dev->net = &foreign;
+	ingress.net = &foreign;
+	ingress.command = FLOW_BLOCK_UNBIND;
+	assert(cdx_setup_tc(dev, TC_SETUP_BLOCK, &ingress) == -EOPNOTSUPP && police_blocks == 2);
+	assert(!cdx_setup_tc(dev, TC_SETUP_QDISC_HTB, &opt));
+	opt = (struct tc_htb_qopt_offload){ .command = TC_HTB_DESTROY };
+	assert(!cdx_setup_tc(dev, TC_SETUP_QDISC_HTB, &opt));
+	assert_balanced(dev);
+}
+
 int main(void)
 {
 	static void (*const tests[])(void) = {
@@ -5962,7 +6070,8 @@ int main(void)
 		test_faults, test_dispatch, test_refusals, test_wide_tree,
 		test_channel_count, test_leaf_ceiling, test_cap_full_load,
 		test_cap_newcomer, test_cap_headroom, test_cap_curve_lost,
-		test_cap_curve_lost_growing, test_qos_report,
+		test_cap_curve_lost_growing, test_qos_report, test_foreign_namespace,
+		test_namespace_left,
 	};
 	unsigned ii;
 

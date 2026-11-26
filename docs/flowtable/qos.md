@@ -543,6 +543,17 @@ adapter registers at init and the window is a boot-time one, but a kernel
 carrying this patch without the adapter loaded is a configuration that now
 declines `flags offload` flowtables on these ports.
 
+The ndo claims hardware for the initial network namespace only
+(`cdx_tc_net_served()`): a block bind, HTB create or RED replace for a port,
+or a block, in any other is refused with `-EOPNOTSUPP`, so the qdisc or
+filter runs in software there. tc authorises a command by `CAP_NET_ADMIN` in
+the device's namespace, which a user namespace grants over a port an
+administrator moved into it, and what the commands claim -- CEETM channels,
+policer profiles, the DSCP classifier -- is the FMan's, shared by every port.
+Teardown is served in any namespace: a qdisc made in init_net can be
+destroyed after its port has moved, when a filter operation holding a
+reference taken without RTNL puts it last.
+
 *Proved on hardware, 2026-09-17.* `ethtool -k eth3` reports `hw-tc-offload:
 on`, and with the ndo present a policy still binds — `bindings: 2`, so
 Netfilter took the direct route and the adapter served it — and `ask-flowtable

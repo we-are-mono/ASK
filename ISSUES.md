@@ -152,6 +152,9 @@ result independently of those temporary files.
 
 ## Open
 
+- [x] **A464 — tc offload served a DPAA port in any network namespace.** A user-namespace root holding a moved port
+  could exhaust FMan-wide policer, DSCP and CEETM pools; hardware tc is now init_net-only (_:/^cdx: serve hardware tc/_).
+
 - [x] **A463 — an XFRM-interface policy retired every hardware flow, and a marked one blocked all admission.** No
   admission lookup selects an `if_id` policy, so neither happens now (_:/^flowtable: ignore xfrm interface/_).
 

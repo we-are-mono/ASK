@@ -4220,6 +4220,28 @@ void cdx_unregister_ft_setup_tc(void)
 }
 EXPORT_SYMBOL_NS_GPL(cdx_unregister_ft_setup_tc, "ASK_CDX_FLOWTABLE");
 
+/* Whether a tc command for a device, or a block, in `net' is this module's to
+ * serve. What the commands claim is the FMan's, shared by every port: CEETM
+ * channels, policer profiles, the DSCP classifier. tc authorises a command by
+ * CAP_NET_ADMIN in the device's namespace (netlink_net_capable()), which a
+ * user namespace grants its root over a port an administrator moved into it,
+ * so serving one there would let that root exhaust what every port depends
+ * on. Only init_net's flows are offloaded anyway (ft_block_setup()).
+ *
+ * The answer for a refused namespace is -EOPNOTSUPP, an offload not
+ * supported: the qdisc or block works in software. Only a command that
+ * claims is asked -- a block's bind, an HTB create, a RED replace. Teardown
+ * is served in any namespace, because a qdisc made in init_net can be
+ * destroyed after its device has left it: a filter operation holding a
+ * reference taken without RTNL puts it last, after dev_shutdown() and the
+ * move. Refused there, an unbind would leave its callback bound and the
+ * device's every later bind busy, and a destroy would leave the channels
+ * claimed. A teardown finds nothing a refused claim did not take. */
+static bool cdx_tc_net_served(const struct net *net)
+{
+	return net_eq(net, &init_net);
+}
+
 static int cdx_setup_tc(struct net_device *dev, enum tc_setup_type type,
 			void *type_data)
 {
@@ -4230,10 +4252,23 @@ static int cdx_setup_tc(struct net_device *dev, enum tc_setup_type type,
 	int idx, rc;
 
 	switch (type) {
-	case TC_SETUP_QDISC_HTB:
-		return cdx_htb_setup_tc(dev, type_data);
-	case TC_SETUP_QDISC_RED:
-		return cdx_htb_setup_red(dev, type_data);
+	case TC_SETUP_QDISC_HTB: {
+		struct tc_htb_qopt_offload *opt = type_data;
+
+		if (opt->command == TC_HTB_CREATE && !cdx_tc_net_served(dev_net(dev))) {
+			NL_SET_ERR_MSG_MOD(opt->extack,
+					   "hardware qdiscs are offloaded in the initial network namespace only");
+			return -EOPNOTSUPP;
+		}
+		return cdx_htb_setup_tc(dev, opt);
+	}
+	case TC_SETUP_QDISC_RED: {
+		struct tc_red_qopt_offload *opt = type_data;
+
+		if (opt->command == TC_RED_REPLACE && !cdx_tc_net_served(dev_net(dev)))
+			return -EOPNOTSUPP;
+		return cdx_htb_setup_red(dev, opt);
+	}
 	case TC_SETUP_ROOT_QDISC:
 		/* A notification that the netdev's root qdisc changed, not a
 		 * request. This driver's scheduler state comes from the HTB
@@ -4252,6 +4287,13 @@ static int cdx_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		 * is how a clsact gets served at all. */
 		struct flow_block_offload *bo = type_data;
 
+		/* The block's namespace, which tc and nf_tables both give as
+		 * the device's. */
+		if (bo->command == FLOW_BLOCK_BIND && !cdx_tc_net_served(bo->net)) {
+			NL_SET_ERR_MSG_MOD(bo->extack,
+					   "filters are offloaded in the initial network namespace only");
+			return -EOPNOTSUPP;
+		}
 		if (bo->binder_type == FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS)
 			return cdx_dscp_setup_block(dev, type_data);
 		return cdx_police_setup_block(dev, type_data);
