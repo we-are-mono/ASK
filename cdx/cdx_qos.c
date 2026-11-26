@@ -613,8 +613,12 @@ static int port_plcr_write(struct port_ff_rate_lim_info *info, unsigned int port
  * A request this port can run becomes its record, whether or not the write
  * lands (cdx_plcr_commit()); one it cannot -- no such port, or no profile --
  * is refused with FAILURE and changes nothing.
+ *
+ * The port is the one `dev' is, by identity, never by name: a device can be
+ * renamed while up, and a name taken when cdx started can come to mean
+ * another port's limiter (dpa_get_eth_iface_by_netdev()).
  */
-static int port_plcr_set(char *ifname, uint32_t rate_mode,
+static int port_plcr_set(const struct net_device *dev, uint32_t rate_mode,
 			 uint32_t cir, uint32_t pir, uint32_t cbs, uint32_t pbs,
 			 bool tc_meter)
 {
@@ -623,18 +627,9 @@ static int port_plcr_set(char *ifname, uint32_t rate_mode,
 	struct dpa_iface_info *iface_info;
 
 	lockdep_assert_held(&cdx_plcr_mutex);
-	iface_info = dpa_get_iface_by_name(ifname);
+	iface_info = dpa_get_eth_iface_by_netdev(dev);
 	if (!iface_info)
-	{
-		printk("%s()::%d Invalid interface name <%s>\n",
-				__func__, __LINE__, ifname);
 		return FAILURE;
-	}
-	if (!(iface_info->if_flags & IF_TYPE_ETHERNET)) {
-		printk("%s()::%d Interface <%s> is not ethernet(0x%x).\n",
-				__func__, __LINE__, ifname, iface_info->if_flags);
-		return FAILURE;
-	}
 	hardwarePortId = iface_info->eth_info.hardwarePortId;
 	if (hardwarePortId < 0 || hardwarePortId >= MAX_PHYS_PORTS)
 		return FAILURE;
@@ -648,7 +643,7 @@ static int port_plcr_set(char *ifname, uint32_t rate_mode,
 
 #ifdef QOS_DEBUG
 	printk("%s::modifying profile for %s::%d cir %d, pir %d\n", __func__,
-			ifname, hardwarePortId, cir, pir);
+			dev->name, hardwarePortId, cir, pir);
 #endif
 	info->rate_mode = rate_mode;
 	info->cir_value = cir;
@@ -668,25 +663,25 @@ static int port_plcr_set(char *ifname, uint32_t rate_mode,
  * converted the action's rates into this profile's unit; byte mode is Kbit/s,
  * packet mode is packets per second. SUCCESS, CDX_PLCR_DEFERRED or a refusal,
  * as port_plcr_set() says. */
-int cdx_port_police_set(char *ifname, bool byte_mode,
+int cdx_port_police_set(const struct net_device *dev, bool byte_mode,
 			uint32_t cir, uint32_t pir, uint32_t cbs, uint32_t pbs)
 {
-	return port_plcr_set(ifname,
+	return port_plcr_set(dev,
 			     byte_mode ? e_FM_PCD_PLCR_BYTE_MODE : e_FM_PCD_PLCR_PACKET_MODE,
 			     cir, pir, cbs, pbs, true);
 }
 
 /* Removing the filter returns the port to the rate it booted with, rather than
  * leaving the last policed value in place with nothing describing it. */
-int cdx_port_police_clear(char *ifname)
+int cdx_port_police_clear(const struct net_device *dev)
 {
-	struct dpa_iface_info *iface_info = dpa_get_iface_by_name(ifname);
+	struct dpa_iface_info *iface_info = dpa_get_eth_iface_by_netdev(dev);
 	struct port_ff_rate_lim_info boot;
 
-	if (!iface_info || !(iface_info->if_flags & IF_TYPE_ETHERNET))
+	if (!iface_info)
 		return FAILURE;
 	port_plcr_boot(&boot, iface_info);
-	return port_plcr_set(ifname, boot.rate_mode, boot.cir_value, boot.pir_value,
+	return port_plcr_set(dev, boot.rate_mode, boot.cir_value, boot.pir_value,
 			     boot.cbs, boot.pbs, false);
 }
 
@@ -713,12 +708,16 @@ int cdx_plcr_colours(void *handle, struct cdx_police_counters *out)
 	return SUCCESS;
 }
 
-int cdx_port_police_counters(char *ifname, struct cdx_police_counters *out)
+int cdx_port_police_counters(const struct net_device *dev, struct cdx_police_counters *out)
 {
-	int hardwarePortId = dpa_get_iface_hwid_by_name_and_type(ifname, IF_TYPE_ETHERNET);
+	struct dpa_iface_info *iface_info = dpa_get_eth_iface_by_netdev(dev);
 	struct port_ff_rate_lim_info *info;
+	int hardwarePortId;
 
 	lockdep_assert_held(&cdx_plcr_mutex);
+	if (!iface_info)
+		return FAILURE;
+	hardwarePortId = iface_info->eth_info.hardwarePortId;
 	if (hardwarePortId < 0 || hardwarePortId >= MAX_PHYS_PORTS)
 		return FAILURE;
 	info = &port_rate_lim_mode[hardwarePortId];

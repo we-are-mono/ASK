@@ -152,6 +152,9 @@ result independently of those temporary files.
 
 ## Open
 
+- [x] **A465 — a matchall police and the IPsec local-address check found a port by its boot-time name.** After a
+  rename they reached another port's limiter or addresses; both now resolve the port by device (_:/^cdx: find a port by/_).
+
 - [x] **A464 — tc offload served a DPAA port in any network namespace.** A user-namespace root holding a moved port
   could exhaust FMan-wide policer, DSCP and CEETM pools; hardware tc is now init_net-only (_:/^cdx: serve hardware tc/_).
 

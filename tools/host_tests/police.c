@@ -1179,10 +1179,46 @@ static void pool(void)
     assert(POOL == 63);
 }
 
+/* A port renamed while up keeps its own limiter. A record is made under the
+ * name its port had when cdx started, and a rename -- eth3 and eth4 swapped,
+ * or a port moved into another namespace and given another's name -- changes
+ * the device's name and not the record: a filter on a device programs, reads
+ * and resets that device's port, whichever record's name it now carries, and
+ * the port of that record is left as it was. */
+static void renamed(void)
+{
+    struct profile *p4 = port_of(&eth4), *p3 = port_of(&eth3);
+    struct flow_stats s;
+
+    strcpy(dev.name, "eth3");
+    strcpy(other.name, "eth4");
+    assert(offer(base()) == 0 && !ack.msg);
+    assert_port_meter(p4, 500000, CDX_POLICE_UNBOUNDED_KBITS, 64000, 2040 + 4);
+    assert_port_boot(&eth3);
+    /* Its own port's counters, not the other's. */
+    p4->green = 7; p3->green = 1000; p3->red = 50;
+    assert(mall_cmd(&dev, MALL_COOKIE, TC_CLSMATCHALL_STATS, &s) == 0);
+    assert(s.pkts == 7 && s.drops == 0);
+    /* Two devices, two limiters: a filter on the other device takes its own
+     * port, and neither filter is taken for the other's. */
+    assert(offer_on(&other, MALL_COOKIE + 1, base()) == 0 && !ack.msg);
+    assert_port_meter(p3, 500000, CDX_POLICE_UNBOUNDED_KBITS, 64000, 2040 + 4);
+    assert_port_meter(p4, 500000, CDX_POLICE_UNBOUNDED_KBITS, 64000, 2040 + 4);
+    /* A delete resets the port its filter held, and that one only. */
+    assert(mall_cmd(&dev, MALL_COOKIE, TC_CLSMATCHALL_DESTROY, NULL) == 0);
+    assert_port_boot(&eth4);
+    assert_port_meter(p3, 500000, CDX_POLICE_UNBOUNDED_KBITS, 64000, 2040 + 4);
+    assert(mall_cmd(&other, MALL_COOKIE + 1, TC_CLSMATCHALL_DESTROY, NULL) == 0);
+    assert_port_boot(&eth3);
+    strcpy(dev.name, "eth4");
+    strcpy(other.name, "eth3");
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } cases[] = {
         { "verbs", verbs },
+        { "renamed", renamed },
         { "matchall_deferred", matchall_deferred },
         { "matchall_destroy_deferred", matchall_destroy_deferred },
         { "matchall_refused_destroy", matchall_refused_destroy },

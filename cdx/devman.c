@@ -22,6 +22,7 @@
 #include <linux/fsl_bman.h>
 #include <linux/netdevice.h>
 #include <linux/inetdevice.h>
+#include <net/addrconf.h>
 #include <net/if_inet6.h>
 #include <uapi/linux/in6.h> 
 #include <linux/spinlock.h>
@@ -774,6 +775,27 @@ struct dpa_iface_info *dpa_get_ifinfo_by_netdev(const struct net_device *dev)
 	return NULL;
 }
 
+/* The Ethernet port record `dev' is, found by identity rather than by the
+ * name the record was made with: a device can be renamed while it is up, so a
+ * name can come to mean another port, or a device that is none. Under the
+ * device-list lock rather than the control mutex, for the tc filter verbs,
+ * which hold the policer lock, taken inside the control mutex at startup. An
+ * Ethernet record is unlinked only when the configuration is torn down
+ * (dpa_rollback_resources()), by a failed startup or the module's unload; the
+ * record returned outlives the lock for as long as no teardown runs. */
+struct dpa_iface_info *dpa_get_eth_iface_by_netdev(const struct net_device *dev)
+{
+	struct dpa_iface_info *iface;
+
+	spin_lock(&dpa_devlist_lock);
+	for (iface = dpa_interface_info; iface; iface = iface->next)
+		if ((iface->if_flags & IF_TYPE_ETHERNET) &&
+		    iface->eth_info.net_dev == dev)
+			break;
+	spin_unlock(&dpa_devlist_lock);
+	return iface;
+}
+
 /* Notifier-safe identity check: never retain storage after dropping the lock
  * or take the control mutex while the caller owns RTNL. */
 bool dpa_netdev_is_physical(const struct net_device *dev)
@@ -940,101 +962,83 @@ int dpa_check_for_logical_iface_types(struct _itf *input_itf,
 	return FAILURE;
 }
 
+/* The device a port record stands for, while it is in init_net. Found by what
+ * the record holds of it rather than by the name the record was made with,
+ * which a rename of the device while it is up leaves naming another device or
+ * none. An Ethernet record holds its device for the record's life. A VAP's
+ * borrows it and is never to dereference it, so it is taken only as the
+ * device init_net still lists under the index it had when the VAP was bound,
+ * which the caller's RCU section keeps alive. Caller holds dpa_devlist_lock
+ * and rcu_read_lock(). */
+static struct net_device *dpa_iface_dev_rcu(struct dpa_iface_info *iface_info)
+{
+	struct net_device *dev = NULL;
+
+	if (iface_info->if_flags & IF_TYPE_ETHERNET) {
+		dev = iface_info->eth_info.net_dev;
+	} else if (iface_info->if_flags & IF_TYPE_WLAN) {
+		dev = dev_get_by_index_rcu(&init_net, iface_info->osid);
+		if (dev != iface_info->wlan_info.net_dev)
+			dev = NULL;
+	}
+	/* A port moved into another namespace took its addresses with it. */
+	return dev && net_eq(dev_net(dev), &init_net) ? dev : NULL;
+}
+
+/* Whether `dev' holds the local address `addr', of PROTO_IPV4 or PROTO_IPV6.
+ * Both address lists are RCU lists, so the walk takes neither family's lock,
+ * which a softirq takes too and so has no place inside the device-list lock.
+ * Caller holds rcu_read_lock(). */
+static bool dpa_netdev_has_address(struct net_device *dev, int family,
+				   const uint32_t *addr)
+{
+	if (family == PROTO_IPV4) {
+		struct in_device *in_dev = __in_dev_get_rcu(dev);
+		const struct in_ifaddr *ifa;
+
+		if (!in_dev)
+			return false;
+		in_dev_for_each_ifa_rcu(ifa, in_dev)
+			if (ifa->ifa_local == *addr)
+				return true;
+	} else {
+		struct inet6_dev *idev = __in6_dev_get(dev);
+		const struct inet6_ifaddr *ifp;
+
+		if (!idev)
+			return false;
+		list_for_each_entry_rcu(ifp, &idev->addr_list, if_list)
+			if (!memcmp(&ifp->addr, addr, sizeof(ifp->addr)))
+				return true;
+	}
+	return false;
+}
+
 int dpa_get_iface_info_by_ipaddress(int sa_family, uint32_t  *daddr, uint32_t * tx_fqid,
 		uint32_t * itf_id, uint32_t * portid, uint32_t hash)
 {
 	struct dpa_iface_info *iface_info;
-	struct net_device* device = NULL;
+	struct net_device *device;
 	int ret = FAILURE;
 
 	spin_lock(&dpa_devlist_lock);
-	iface_info = dpa_interface_info;
-	while(iface_info) {
-		if (iface_info->if_flags & (IF_TYPE_ETHERNET | IF_TYPE_WLAN)){
-
-			device = dev_get_by_name(&init_net, iface_info->name);
-			if (!device)
-			{
-				printk("%s:: Could not find device : %s\n",__func__, iface_info->name);
-				goto next_iface;
-			}
-
-			if(sa_family == PROTO_IPV4 )
-			{
-				struct in_device  *in_dev;
-				struct in_ifaddr *if_info;
-
-				rcu_read_lock();
-				in_dev = (struct in_device *)(device->ip_ptr);
-				if(in_dev)
-				{
-					if_info = in_dev->ifa_list;
-					for (;if_info;if_info= (struct in_ifaddr*)(if_info->ifa_next))
-					{
-						if (if_info->ifa_local == *daddr)
-						{
-							ret = dpa_get_tx_fqid_devinfo_by_iface(iface_info,
-									tx_fqid, NULL, portid, hash);
-							if (ret < 0)
-							{
-								printk("%s:: Could not get portid and tx_fqid for : %s \n",__func__, iface_info->name);
-								dev_put(device);
-								rcu_read_unlock();
-								goto end;
-							}
-							if (itf_id)
-								*itf_id = iface_info->itf_id;
-
-							ret = SUCCESS;
-							dev_put(device);
-							rcu_read_unlock();
-							goto end;
-						}
-					}
-				}
-				rcu_read_unlock();
-			} else {
-				struct inet6_dev * inet6_device;
-				struct inet6_ifaddr *ifp;
-				rcu_read_lock();
-				inet6_device = (struct inet6_dev *) device->ip6_ptr;
-				if(inet6_device)
-				{
-					read_lock_bh(&inet6_device->lock);
-					list_for_each_entry(ifp, &inet6_device->addr_list, if_list) {
-						if (!(memcmp(&ifp->addr, daddr, 16 )))
-						{
-							ret = dpa_get_tx_fqid_devinfo_by_iface(iface_info,
-									tx_fqid, NULL, portid, hash);
-							if (ret < 0)
-							{
-								printk("%s:: Could not get portid and tx_fqid for : %s \n",__func__, iface_info->name);
-								dev_put(device);
-								read_unlock_bh(&inet6_device->lock);
-								rcu_read_unlock();
-								goto end;
-							}
-							if (itf_id)
-								*itf_id = iface_info->itf_id;
-
-							ret = SUCCESS;
-							dev_put(device);
-							read_unlock_bh(&inet6_device->lock);
-							rcu_read_unlock();
-							goto end;
-						}
-					}
-					read_unlock_bh(&inet6_device->lock);
-
-				}
-				rcu_read_unlock();
-			}
-			dev_put(device);
+	rcu_read_lock();
+	for (iface_info = dpa_interface_info; iface_info; iface_info = iface_info->next) {
+		device = dpa_iface_dev_rcu(iface_info);
+		if (!device || !dpa_netdev_has_address(device, sa_family, daddr))
+			continue;
+		ret = dpa_get_tx_fqid_devinfo_by_iface(iface_info, tx_fqid, NULL, portid, hash);
+		if (ret < 0) {
+			printk("%s:: Could not get portid and tx_fqid for : %s \n",
+			       __func__, iface_info->name);
+			break;
 		}
-next_iface:
-		iface_info = iface_info->next;
+		if (itf_id)
+			*itf_id = iface_info->itf_id;
+		ret = SUCCESS;
+		break;
 	}
-end:
+	rcu_read_unlock();
 	spin_unlock(&dpa_devlist_lock);
 	return ret;
 }
@@ -1370,36 +1374,6 @@ int dpa_get_sec_tx_fqid(PRouteEntry rt_entry, void *qosinfo, uint32_t hash,
 	return retval;
 }
 
-
-/* return interface information by name and type */
-struct dpa_iface_info *dpa_get_iface_by_name(char *name)
-{
-	struct dpa_iface_info *iface_info;
-
-	spin_lock(&dpa_devlist_lock);
-	iface_info = dpa_interface_info;
-	while (1) {
-		if (!iface_info)
-			break;
-		if (strcmp(name, iface_info->name) == 0) {
-			break;
-		}
-		iface_info = iface_info->next;
-	}
-	spin_unlock(&dpa_devlist_lock);
-	return iface_info;
-}
-
-int dpa_get_iface_hwid_by_name_and_type(char *name, uint32_t type)
-{
-	struct dpa_iface_info *iface_info;
-
-	iface_info = dpa_get_iface_by_name(name);
-	if (iface_info) 
-		return (iface_info->eth_info.hardwarePortId);
-	else
-		return -1;
-}
 
 struct dpa_iface_info *dpa_get_phys_iface(struct dpa_iface_info *iface_info)
 {
@@ -1861,8 +1835,10 @@ static int get_wlan_iface_info(struct dpa_iface_info *iface_info)
 	}
 	/* Borrowed, exactly as the ethernet arm borrows its own: compared to
 	 * resolve a netdev back to this iface, never dereferenced, and gone
-	 * when the VAP is retired. */
+	 * when the VAP is retired. The index is what finds it again, listed
+	 * and alive, whatever it is called by then (dpa_iface_dev_get()). */
 	iface_info->wlan_info.net_dev = device;
+	iface_info->osid = device->ifindex;
 	dev_put(device);
 
 	dpaa_get_wifi_ohport_handle(&ohport_handle);

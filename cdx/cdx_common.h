@@ -506,9 +506,12 @@ int cdx_expt_rate_config(uint32_t fm_index, uint32_t type, uint32_t *limit,
 struct cdx_police_counters;
 int cdx_expt_rate_counters(uint32_t fm_index, uint32_t type,
 			   struct cdx_police_counters *out);
-int cdx_port_police_set(char *ifname, bool byte_mode,
+struct net_device;
+/* A port's rate limiter, named by the device it is: never by name, which a
+ * rename while up can move onto another port. */
+int cdx_port_police_set(const struct net_device *dev, bool byte_mode,
 			uint32_t cir, uint32_t pir, uint32_t cbs, uint32_t pbs);
-int cdx_port_police_clear(char *ifname);
+int cdx_port_police_clear(const struct net_device *dev);
 
 /* What an RFC-2698 profile counts: frames per output colour, and nothing
  * else. There is no byte counter in the hardware. Green and yellow are
@@ -545,7 +548,7 @@ void cdx_plcr_unlock(void);
  * The work takes the policer lock, so the caller must not hold it. */
 void cdx_plcr_reconcile_stop(void);
 int cdx_plcr_colours(void *handle, struct cdx_police_counters *out);
-int cdx_port_police_counters(char *ifname, struct cdx_police_counters *out);
+int cdx_port_police_counters(const struct net_device *dev, struct cdx_police_counters *out);
 int cdx_ingress_policer_counters(uint32_t fm_index, uint32_t queue_no,
 				 struct cdx_police_counters *out);
 int cdx_ingress_policer_peak(uint32_t fm_index, uint32_t queue_no,

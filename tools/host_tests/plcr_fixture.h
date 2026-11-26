@@ -323,21 +323,17 @@ struct dpa_iface_info {
     struct dpa_iface_info *next;
 };
 static struct dpa_iface_info *dpa_interface_info;
-static inline struct dpa_iface_info *dpa_get_iface_by_name(char *name)
+/* As devman.c finds a port's record: the Ethernet record holding the device,
+ * whatever either is called (tools/host_tests/devman_identity.c compiles the
+ * real one). */
+static inline struct dpa_iface_info *dpa_get_eth_iface_by_netdev(const struct net_device *dev)
 {
     struct dpa_iface_info *i;
 
     for (i = dpa_interface_info; i; i = i->next)
-        if (!strcmp(i->name, name))
+        if ((i->if_flags & IF_TYPE_ETHERNET) && i->eth_info.net_dev == dev)
             return i;
     return NULL;
-}
-static inline int dpa_get_iface_hwid_by_name_and_type(char *name, uint32_t type)
-{
-    struct dpa_iface_info *i = dpa_get_iface_by_name(name);
-
-    (void)type;
-    return i ? (int)i->eth_info.hardwarePortId : -1;
 }
 static int plcr_pcd;
 static inline void *dpa_get_pcdhandle(uint32_t fm) { return fm == FMAN_INDEX ? &plcr_pcd : NULL; }

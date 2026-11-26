@@ -328,10 +328,10 @@ static int cdx_police_replace(struct net_device *dev,
 		 * leaves no baseline, and the filter's first good report starts
 		 * it -- never one crediting the filter with every frame the
 		 * port ever metered. */
-		port->base.known = cdx_port_police_counters(dev->name, &port->base.at) == SUCCESS;
+		port->base.known = cdx_port_police_counters(dev, &port->base.at) == SUCCESS;
 	}
 
-	rc = cdx_port_police_set(dev->name, byte_mode, cir, pir, cbs, pbs);
+	rc = cdx_port_police_set(dev, byte_mode, cir, pir, cbs, pbs);
 	if (rc != SUCCESS && rc != CDX_PLCR_DEFERRED) {
 		if (!existing)
 			kfree(port);
@@ -371,7 +371,7 @@ static int cdx_police_port_destroy(struct net_device *dev,
 	 * answered here, so a reset that does not land is retried like any
 	 * other write rather than leaving the port at a rate nothing shows. */
 	if (port)
-		cdx_port_police_clear(dev->name);
+		cdx_port_police_clear(dev);
 	cdx_plcr_unlock();
 	kfree(port);
 	return 0;
@@ -393,7 +393,7 @@ static int cdx_police_port_stats(struct net_device *dev,
 	spin_unlock_irqrestore(&cdx_police_lock, flags);
 	if (port) {
 		rc = -EINVAL;
-		if (cdx_port_police_counters(dev->name, &now) == SUCCESS) {
+		if (cdx_port_police_counters(dev, &now) == SUCCESS) {
 			cdx_police_report(&f->stats, &port->base, &now);
 			rc = 0;
 		}

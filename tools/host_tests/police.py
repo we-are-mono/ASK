@@ -16,7 +16,7 @@ from _host_policer import ROOT, after_includes, policer_layer
 # The walk through the verbs, then the cases that stand apart from it: each a
 # failure of the hardware, run in a process of its own so that one assertion
 # failing does not hide the next case.
-CASES = ["verbs", "matchall_deferred", "matchall_destroy_deferred",
+CASES = ["verbs", "renamed", "matchall_deferred", "matchall_destroy_deferred",
          "matchall_refused_destroy", "flower_destroy_deferred", "pool",
          "counters_unread", "channel_shut", "locking"]
 
