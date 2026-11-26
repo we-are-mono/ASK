@@ -835,6 +835,11 @@ static int ft_stats_show(struct seq_file *seq, void *v)
 	 * software on a device the direction crosses (ask_flowtable_tc.c). */
 	ft_kv(seq, "tc_refused", READ_ONCE(ft_tc_refused));
 	ft_kv(seq, "tc_invalidations", atomic64_read(&ft_tc_invalidations));
+	/* Offers refused, and installed directions retired, because a rule at
+	 * output or postrouting could act on the outer packets their tunnel
+	 * inserts (ask_flowtable_outer.c). */
+	ft_kv(seq, "outer_refused", READ_ONCE(ft_outer_refused));
+	ft_kv(seq, "outer_invalidations", atomic64_read(&ft_outer_invalidations));
 	/* Frames the software path forwarded unchanged because their header
 	 * could not be made writable for the remark their class asks for, and
 	 * control frames sent as unclassified traffic because their port's
@@ -900,6 +905,12 @@ static int ft_stats_show(struct seq_file *seq, void *v)
 	ft_xlat_stats(seq);
 	ft_kv(seq, "wifi_refused", atomic64_read(&ft_wifi_refusals));
 	ft_kv(seq, "wg_refused", atomic64_read(&ft_wg_refusals));
+	/* The answers given cdx about WireGuard's outer headers, those of them
+	 * that kept a header's frames off the seal, and the headers freed
+	 * (ask_flowtable_outer.c). */
+	ft_kv(seq, "wg_outer_judged", READ_ONCE(ft_wg_outer_judged));
+	ft_kv(seq, "wg_outer_held", READ_ONCE(ft_wg_outer_held));
+	ft_kv(seq, "wg_outer_freed", READ_ONCE(ft_wg_outer_freed));
 	return 0;
 }
 
@@ -1149,6 +1160,10 @@ static int __init ask_flowtable_init(void)
 	rc = ft_init_fault(2) ? -ENOMEM : register_netdevice_notifier(&ft_netdev_nb);
 	if (rc)
 		goto egress;
+	/* WireGuard devices register from here on, and their seals ask for the
+	 * outer headers' worker; every failure below unwinds through
+	 * ft_outer_exit(). */
+	ft_outer_init();
 	rc = ft_init_fault(3) ? -ENOMEM : register_netevent_notifier(&ft_neigh_nb);
 	if (rc)
 		goto netdev;
@@ -1265,8 +1280,10 @@ netdev:
 	 * failure after those points has memberships, flows, hardware entries
 	 * and pinned devices to give back, and a worker holding a pointer into
 	 * text about to go. The tc sample's worker first: it wakes the learners
-	 * and marks bridged pairs. */
+	 * and marks bridged pairs. The outer-header worker after it, which
+	 * leaves cdx's seal declining every header. */
 	ft_tc_exit();
+	ft_outer_exit();
 	ft_mc_exit();
 	ft_mr_exit();
 	ft_l2_exit();
@@ -1352,6 +1369,9 @@ static void __exit ask_flowtable_exit(void)
 	 * bindings drain find nothing known and are refused, as ft_stopping,
 	 * set above, refuses them anyway. */
 	ft_tc_exit();
+	/* The outer headers' worker, for the same reason as the sample's: cdx's
+	 * seal outlives this module, and declines every header from here on. */
+	ft_outer_exit();
 	/* After the switchdev chain is gone, so nothing can add a membership
 	 * while the groups drain, and before the module's text does -- the
 	 * worker holds a pointer into it. */

@@ -260,6 +260,8 @@ union nf_inet_addr {
 	struct in6_addr in6;
 };
 
+struct nft_probe_conntrack;
+
 struct nft_port_probe {
 	u8 family;
 	union nf_inet_addr saddr;
@@ -269,6 +271,12 @@ struct nft_port_probe {
 	const struct net_device * const *out;
 	unsigned int nout;
 	bool bridged;
+	bool local;
+	u8 l4proto;
+	u16 sport;
+	u16 dport;
+	u32 mark;
+	const struct nft_probe_conntrack *ct;
 };
 
 struct nf_xt_probe_hook {
@@ -1410,6 +1418,162 @@ static void prerouting_input(int family)
 	end();
 }
 
+/* ---- local streams ---------------------------------------------------------
+ *
+ * The host's own packets, as an offload that builds them in its place asks:
+ * the outer packets of a WireGuard tunnel (UDP) or of an IP-in-IP one, sent
+ * from the tunnel's device out of the port. They cross output and
+ * postrouting, with no input device at output and the tunnel's device at
+ * postrouting when it is known, and are later packets of their connection:
+ * the NAT tables, which only a first packet meets, are not asked. */
+static struct net_device wg0 = { "wg0" };
+static const char *local4 = "192.0.2.1", *peer4 = "198.51.100.9";
+static const char *local6 = "2001:db8::1", *peer6 = "2001:db8:1::9";
+
+static int ask_local(struct net *net, int family, const struct net_device *in,
+		     const struct net_device *out, u8 proto)
+{
+	const struct net_device *outs[] = { out };
+	struct nft_port_probe probe = {
+		.family = family == 4 ? NFPROTO_IPV4 : NFPROTO_IPV6,
+		.in = in,
+		.out = out ? outs : NULL,
+		.nout = out ? 1 : 0,
+		.local = true,
+		.l4proto = proto,
+		/* What a forwarded stream's probe reads; a local one never. */
+		.pre_in = &br0,
+		.bridged = true,
+	};
+	int af = family == 4 ? AF_INET : AF_INET6;
+	int rc;
+
+	assert(inet_pton(af, family == 4 ? local4 : local6, &probe.saddr) == 1);
+	assert(inet_pton(af, family == 4 ? peer4 : peer6, &probe.daddr) == 1);
+	rcu_depth++;
+	rc = nf_xt_port_dependent(net, &probe);
+	rcu_depth--;
+	assert(!bh_depth && !recseq_depth);
+	return rc;
+}
+
+/* One table with one rule at `hook`, policy ACCEPT, asked of a local stream. */
+static int local_rule(int family, int hook, struct rule r,
+		      const struct net_device *in, u8 proto)
+{
+	int rc;
+
+	begin(family);
+	add(base_chain(&spec, hook, A_ACCEPT), r);
+	filter(&net, &spec);
+	rc = ask_local(&net, family, in, &eth4, proto);
+	end();
+	return rc;
+}
+
+static void local_streams(int family)
+{
+	const u8 tunnel = family == 4 ? 41 : 4;	/* IPPROTO_IPV6, IPPROTO_IPIP */
+	struct nf_nat_lookup_hook_priv *pre, *post;
+	struct spec nat = { .family = family };
+
+	/* No table, or only empty ones, at every hook: through untouched. */
+	begin(family);
+	assert(ask_local(&net, family, &wg0, &eth4, 17) == 0);
+	base_chain(&spec, NF_INET_LOCAL_OUT, A_ACCEPT);
+	base_chain(&spec, NF_INET_POST_ROUTING, A_ACCEPT);
+	filter(&net, &spec);
+	assert(ask_local(&net, family, &wg0, &eth4, 17) == 0);
+	/* Its output needed, its input not. */
+	assert(ask_local(&net, family, &wg0, NULL, 17) == -EINVAL);
+	assert(ask_local(&net, family, NULL, &eth4, 17) == 0);
+	end();
+
+	/* A drop at output or postrouting for the port it leaves by holds it
+	 * back; one for another port, or at forward, does not, nor does an
+	 * output policy that drops what no rule took first. */
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .out = "eth4", .act = A_DROP }, &wg0, 17) == 1);
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .out = "eth4", .act = A_DROP }, &wg0, 17) == 1);
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .out = "eth3", .act = A_DROP }, &wg0, 17) == 0);
+	assert(local_rule(family, NF_INET_FORWARD,
+			  (struct rule){ .act = A_DROP }, &wg0, 17) == 0);
+	begin(family);
+	add(base_chain(&spec, NF_INET_LOCAL_OUT, A_DROP),
+	    (struct rule){ .out = "eth4", .act = A_ACCEPT });
+	filter(&net, &spec);
+	assert(ask_local(&net, family, &wg0, &eth4, 17) == 0);
+	end();
+	begin(family);
+	add(base_chain(&spec, NF_INET_LOCAL_OUT, A_DROP),
+	    (struct rule){ .out = "eth3", .act = A_ACCEPT });
+	filter(&net, &spec);
+	assert(ask_local(&net, family, &wg0, &eth4, 17) == 1);
+	end();
+
+	/* A rule matching on the ports or anything else may take some of its
+	 * packets: a drop there holds it back, a log does not. So does any
+	 * target that changes it, a mark or a conntrack template. */
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .proto = 17, .match = { "udp" }, .act = A_DROP },
+			  &wg0, 17) == 1);
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .match = { "udp" }, .act = A_TARGET, .to = "LOG" },
+			  &wg0, 17) == 0);
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .act = A_TARGET, .to = "MARK" }, &wg0, 17) == 1);
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .act = A_TARGET, .to = "CT" }, &wg0, 17) == 1);
+
+	/* The protocol is the stream's own: UDP for WireGuard, the carried
+	 * family for a tunnel. A rule for another one never takes it. */
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .proto = 17, .act = A_DROP }, &wg0, tunnel) == 0);
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .proto = tunnel, .act = A_DROP }, &wg0, tunnel) == 1);
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .proto = tunnel, .act = A_DROP }, &wg0, 17) == 0);
+
+	/* Output has no input device: a rule naming one never takes the
+	 * packets there. Postrouting has the tunnel's, when it is known; one
+	 * not known may be the one a rule names. */
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .in = "wg0", .act = A_DROP }, &wg0, 17) == 0);
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .in = "wg0", .act = A_DROP }, &wg0, 17) == 1);
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .in = "wg1", .act = A_DROP }, &wg0, 17) == 0);
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .in = "wg1", .act = A_DROP }, NULL, 17) == 1);
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .in = "wg1", .inv = IPT_INV_VIA_IN, .act = A_DROP },
+			  NULL, 17) == 1);
+	/* A rule naming no device matches every one, and its inversion none,
+	 * whatever the walk knows. */
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .act = A_DROP }, NULL, 17) == 1);
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .inv = IPT_INV_VIA_IN, .act = A_DROP }, NULL, 17) == 0);
+
+	/* The NAT tables translate a connection's first packet; a local
+	 * stream's are later ones, whose translation, if any, the caller
+	 * rules out from the conntrack entry itself. */
+	begin(family);
+	pre = nat_core(&net, family, NF_INET_PRE_ROUTING);
+	post = nat_core(&net, family, NF_INET_POST_ROUTING);
+	base_chain(&nat, NF_INET_PRE_ROUTING, A_ACCEPT);
+	add(base_chain(&nat, NF_INET_POST_ROUTING, A_ACCEPT),
+	    (struct rule){ .out = "eth4", .act = A_TARGET, .to = "MASQUERADE" });
+	nat_table(pre, post, &nat);
+	assert(ask_local(&net, family, &wg0, &eth4, 17) == 0);
+	/* Whereas a forwarded stream out of the port is masqueraded. */
+	assert(ask1(&net, family, &eth3, &eth4) == 1);
+	spec_free(&nat);
+	end();
+}
+
 static void bounds(int family)
 {
 	const char *far = family == 4 ? "10.0.0.1" : "fd00::1";
@@ -1473,6 +1637,7 @@ int main(void)
 		chains(family);
 		hooks_and_tables(family);
 		prerouting_input(family);
+		local_streams(family);
 		bounds(family);
 	}
 	meta_ask_ruleset();

@@ -42,12 +42,16 @@ Offload entry points (include/net/wg_fastpath.h):
   A boot self-test against the library guards it.
 - The seal's header template holds its device with no NETDEV_UNREGISTER
   release, so the caller's can_tx admits only devices never unregistered.
+- wg_fastpath_seal() asks its caller of every packet, with the outer
+  header the template writes -- devices, pair, mark -- whether it may
+  send it (may_send): the ordinary send's output and postrouting hooks
+  are not on the caller's path. A cookie per template is the caller's.
 ---
  drivers/net/wireguard/Makefile        |   1 +
  drivers/net/wireguard/allowedips.c    |  35 ++
  drivers/net/wireguard/allowedips.h    |   5 +
  drivers/net/wireguard/device.c        |   8 +
- drivers/net/wireguard/fastpath.c      | 628 ++++++++++++++++++++++++++
+ drivers/net/wireguard/fastpath.c      | 647 ++++++++++++++++++++++++++
  drivers/net/wireguard/main.c          |   1 +
  drivers/net/wireguard/netlink.c       |   6 +-
  drivers/net/wireguard/peer.c          |  18 +-
@@ -60,12 +64,12 @@ Offload entry points (include/net/wg_fastpath.h):
  drivers/net/wireguard/socket.c        |   4 +-
  include/crypto/poly1305.h             |   7 +
  include/net/netfilter/nf_flow_table.h |  22 +
- include/net/wg_fastpath.h             |  60 +++
+ include/net/wg_fastpath.h             |  81 ++++
  lib/crypto/arm64/chacha.h             |   3 +
  lib/crypto/arm64/poly1305.h           |  15 +
  net/netfilter/nf_flow_table_inet.c    |  54 +++
  net/netfilter/nf_flow_table_ip.c      |  99 ++++
- 22 files changed, 1145 insertions(+), 23 deletions(-)
+ 22 files changed, 1185 insertions(+), 23 deletions(-)
  create mode 100644 drivers/net/wireguard/fastpath.c
  create mode 100644 include/net/wg_fastpath.h
 
@@ -169,10 +173,10 @@ index 67b07ee2d6600..b84ca47783ebe 100644
  	.ndo_stop		= wg_stop,
 diff --git a/drivers/net/wireguard/fastpath.c b/drivers/net/wireguard/fastpath.c
 new file mode 100644
-index 0000000000000..7e3f5eab4cc28
+index 0000000000000..e7e655e5c31fd
 --- /dev/null
 +++ b/drivers/net/wireguard/fastpath.c
-@@ -0,0 +1,628 @@
+@@ -0,0 +1,647 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Seal a forwarded IPv4 packet for its peer in place, in the buffer a NIC
@@ -416,6 +420,10 @@ index 0000000000000..7e3f5eab4cc28
 +	struct net_device *dev;
 +	unsigned long expires;
 +	atomic_t id;
++	/* The packet hdr is the outer header of, as the caller judges it, and
++	 * the caller's own word for it. */
++	struct wg_fastpath_outer outer;
++	unsigned long cookie;
 +	u8 hdr[WG_FP_HLEN];
 +};
 +
@@ -503,6 +511,15 @@ index 0000000000000..7e3f5eab4cc28
 +	udp = (struct udphdr *)(ip + 1);
 +	udp->source = fl.fl4_sport;
 +	udp->dest = fl.fl4_dport;
++	t->outer = (struct wg_fastpath_outer){
++		.wg_dev = wg->dev,
++		.dev = dev,
++		.saddr = fl.saddr,
++		.daddr = fl.daddr,
++		.sport = fl.fl4_sport,
++		.dport = fl.fl4_dport,
++		.mark = fl.flowi4_mark,
++	};
 +	dev_hold(dev);
 +	t->dev = dev;
 +out:
@@ -538,19 +555,24 @@ index 0000000000000..7e3f5eab4cc28
 + * route and neighbour in it are followed once a second, but whether the
 + * caller can transmit on its device is asked of every packet: a hardware
 + * qdisc can take the port at any moment, and the queues the caller sends
-+ * on are not served from then on. */
++ * on are not served from then on. So is whether it may send the packet
++ * the header makes: a rule at output or postrouting, which the ordinary
++ * send would cross, can come at any moment too. */
 +static struct wg_fastpath_tmpl *wg_fp_tmpl(struct wg_peer *peer,
-+					   wg_fastpath_can_tx_t can_tx)
++					   wg_fastpath_can_tx_t can_tx,
++					   wg_fastpath_may_send_t may_send)
 +{
 +	struct wg_fastpath_tmpl *t = wg_fp_tmpl_fresh(peer, can_tx);
 +
-+	return t && t->dev && can_tx(t->dev) ? t : NULL;
++	return t && t->dev && can_tx(t->dev) && may_send(&t->outer, &t->cookie) ?
++	       t : NULL;
 +}
 +
 +/**
 + * wg_fastpath_seal - encrypt a forwarded packet for its peer in place
 + * @wg_dev: the WireGuard device the packet was routed to
 + * @can_tx: whether the caller can transmit on a device
++ * @may_send: whether the caller may send the outer packet a header makes
 + * @buf: the buffer
 + * @off: offset of the received Ethernet frame in @buf
 + * @len: length of that frame
@@ -564,7 +586,8 @@ index 0000000000000..7e3f5eab4cc28
 + * the frame on another one.
 + */
 +int wg_fastpath_seal(struct net_device *wg_dev, wg_fastpath_can_tx_t can_tx,
-+		     u8 *buf, unsigned int off, unsigned int len, unsigned int size,
++		     wg_fastpath_may_send_t may_send, u8 *buf, unsigned int off,
++		     unsigned int len, unsigned int size,
 +		     struct wg_fastpath_tx *tx)
 +{
 +	const unsigned int hlen = WG_FP_HLEN + sizeof(struct message_data);
@@ -617,7 +640,7 @@ index 0000000000000..7e3f5eab4cc28
 +	if (unlikely(!kp || !READ_ONCE(kp->sending.is_valid) ||
 +		     wg_birthdate_has_expired(kp->sending.birthdate, REJECT_AFTER_TIME)))
 +		goto out;
-+	t = wg_fp_tmpl(peer, can_tx);
++	t = wg_fp_tmpl(peer, can_tx, may_send);
 +	if (unlikely(!t))
 +		goto out;
 +	ctr = atomic64_inc_return(&kp->sending_counter) - 1;
@@ -1316,10 +1339,10 @@ index 44df191892097..0b89fcb84b8d7 100644
  extern int nf_flow_register_bpf(void);
 diff --git a/include/net/wg_fastpath.h b/include/net/wg_fastpath.h
 new file mode 100644
-index 0000000000000..41b0157cf26a4
+index 0000000000000..76ef935bc57cb
 --- /dev/null
 +++ b/include/net/wg_fastpath.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,81 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _NET_WG_FASTPATH_H
 +#define _NET_WG_FASTPATH_H
@@ -1345,8 +1368,29 @@ index 0000000000000..41b0157cf26a4
 + * unregistered: the seal holds it without a NETDEV_UNREGISTER release. */
 +typedef bool (*wg_fastpath_can_tx_t)(const struct net_device *dev);
 +
++/* The outer packet a seal would send, as the ordinary send would hand it to
++ * ip_local_out(): from @wg_dev, out of @dev, the IPv4/UDP pair and the mark
++ * send4() gives it. */
++struct wg_fastpath_outer {
++	struct net_device *wg_dev;
++	struct net_device *dev;
++	__be32 saddr, daddr;
++	__be16 sport, dport;
++	u32 mark;
++};
++
++/* Whether the caller may send a frame sealed with @outer's header now: what
++ * the ordinary send's output and postrouting hooks would make of the packet,
++ * which the caller's frame does not cross, is the caller's to judge. Called
++ * in softirq for every packet before it is sealed, once @can_tx has accepted
++ * @outer->dev. *@cookie is the caller's own, one per header: zero when the
++ * header is built, and kept until the next, about a second later. */
++typedef bool (*wg_fastpath_may_send_t)(const struct wg_fastpath_outer *outer,
++				       unsigned long *cookie);
++
 +int wg_fastpath_seal(struct net_device *wg_dev, wg_fastpath_can_tx_t can_tx,
-+		     u8 *buf, unsigned int off, unsigned int len, unsigned int size,
++		     wg_fastpath_may_send_t may_send, u8 *buf, unsigned int off,
++		     unsigned int len, unsigned int size,
 +		     struct wg_fastpath_tx *tx);
 +
 +/* Hand @wg_dev an outer IPv4/UDP datagram addressed to its listen port, as

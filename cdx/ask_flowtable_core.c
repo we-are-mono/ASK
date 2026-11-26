@@ -2649,6 +2649,16 @@ static int ft_parse(struct cdx_ft_binding *binding,
 			netdev_name(out->in_logical), netdev_name(out->out_logical));
 		return ask_refuse(-EOPNOTSUPP);
 	}
+	/* A tunnel's outer packets are the router's own in software, and cross
+	 * its output and postrouting hooks, which the hardware's insert sends
+	 * them past (ask_flowtable_outer.c). The recheck of the installed
+	 * direction asks again (ft_entry_bounded()). */
+	if (!ft_tunnel_outer_clear(&out->out_tunnel, false)) {
+		ft_outer_refused++;
+		ask_dbg(ASK_DBG_DEVICE, "output or postrouting could act on %s's outer packets\n",
+			netdev_name(out->out_logical));
+		return ask_refuse(-EOPNOTSUPP);
+	}
 	/* The route's MTU, and no more than the port carries (ft_port_mtu()):
 	 * what the bridge would drop above it, the hardware punts or is never
 	 * given, as for any path smaller than what may arrive. */
@@ -3053,6 +3063,13 @@ static bool ft_entry_bounded(struct cdx_ft_entry *entry)
 		ft_owner_invalidate(entry->owner, &ft_tc_invalidations);
 		return false;
 	}
+	/* A rule at output or postrouting that came to act on the outer
+	 * packets its tunnel inserts, which the hardware sends past both; a
+	 * commit under every walk of the question keeps it for this pass. */
+	if (!ft_tunnel_outer_clear(&entry->rule.out_tunnel, true)) {
+		ft_owner_invalidate(entry->owner, &ft_outer_invalidations);
+		return false;
+	}
 	return true;
 }
 
@@ -3122,6 +3139,10 @@ static int ft_stats(struct cdx_ft_entry *entry, struct flow_cls_offload *cls)
 		return rc;
 	if (!ft_neigh_used(entry, delta.packets != 0))
 		return -EOPNOTSUPP;
+	if (delta.packets) {
+		ft_tunnel_outer_used(&entry->rule.out_tunnel);
+		ft_tunnel_outer_used(&entry->rule.in_tunnel);
+	}
 	ft_delta_report(cls, &delta);
 	ft_reported(entry, &now);
 	return 0;
@@ -3225,6 +3246,13 @@ static void ft_stats_report(struct cdx_ft_entry *entry)
 	cdx_ft_stats(entry->hw, &now);
 	if (ft_delta_read(entry, &now, &delta) || !ft_neigh_used(entry, delta.packets != 0))
 		return;
+	/* The tunnel's outer conntrack entry sees none of these packets, the
+	 * strip's or the insert's: a one-way download, its insert idle, has
+	 * to keep it as well, or the idle insert's recheck finds it gone. */
+	if (delta.packets) {
+		ft_tunnel_outer_used(&entry->rule.out_tunnel);
+		ft_tunnel_outer_used(&entry->rule.in_tunnel);
+	}
 	ft_owner_account(entry->owner, entry->dir, delta.packets, delta.bytes);
 	ft_owner_used(entry->owner, delta.lastused);
 	ft_reported(entry, &now);

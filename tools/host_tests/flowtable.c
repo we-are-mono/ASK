@@ -653,6 +653,13 @@ static unsigned wg_reconsiders, wg_devices_gone;
 static void ft_wg_reconsider(struct net_device *dev) { (void)dev; wg_reconsiders++; }
 static void ft_wg_device_gone(struct net_device *dev) { (void)dev; wg_devices_gone++; }
 static void ft_wg_exit(void) { }
+/* The outer headers' worker (ask_flowtable_outer.c): cdx's seal may ask for
+ * it once WireGuard devices can register, and it is stopped with the tc
+ * sample's, on either exit path, every failure past that point included. */
+static unsigned outer_exits;
+static bool netdev_registered, outer_judging;
+static void ft_outer_init(void) { assert(netdev_registered && !outer_judging); outer_judging = true; }
+static void ft_outer_exit(void) { assert(tc_exits > outer_exits); outer_exits++; outer_judging = false; }
 #define switchdev_notifier_info_to_dev(p) (((struct switchdev_notifier_info *)(p))->dev)
 struct dst_ops { unsigned family; };
 /* Only the field the adapter reads off a transform: what leaves the port is
@@ -1011,6 +1018,7 @@ static u64 ft_finals;
 static u64 ft_stats_passes, ft_stats_requests;
 static u64 ft_neigh_invalidations, ft_route_invalidations, ft_mtu_invalidations, ft_link_invalidations, ft_mac_invalidations, ft_fdb_invalidations, ft_stp_invalidations, ft_qos_invalidations, ft_admission_invalidations, ft_destroy_deferrals;
 static u64 ft_tc_refused, ft_tc_invalidations;
+static u64 ft_outer_refused, ft_outer_invalidations;
 static void atomic64_inc(u64 *v) { (*v)++; }
 static void atomic64_add(u64 n, u64 *v) { *v += n; }
 static u64 atomic64_inc_return(u64 *v) { return ++*v; }
@@ -1528,6 +1536,33 @@ static bool xfrm_flowtable_in_plain(struct net *net, const struct flowi *flow, u
     last_tunnel_policy = *flow;
     return tunnel_policy_allowed;
 }
+/* What the router's own output and postrouting hooks make of the outer
+ * packets a tunnel inserts (ask_flowtable_outer.c, judged in
+ * flowtable_outer_hooks.py): through untouched unless a case says a rule
+ * could act on them. Every direction asks, a tunnel or none. */
+static bool tunnel_outer_clear = true;
+static struct cdx_ft_tunnel last_tunnel_outer;
+static unsigned tunnel_outer_asks;
+static bool tunnel_outer_installed;
+static bool ft_tunnel_outer_clear(const struct cdx_ft_tunnel *tunnel, bool installed)
+{
+    tunnel_outer_asks++;
+    last_tunnel_outer = *tunnel;
+    tunnel_outer_installed = installed;
+    return !tunnel->present || tunnel_outer_clear;
+}
+/* A counter pass found packets of a direction: the tunnel's outer conntrack
+ * entry is pushed out (ask_flowtable_outer.c), which for a direction with no
+ * tunnel there does nothing. Counted for the tunnels present. */
+static struct cdx_ft_tunnel last_tunnel_used;
+static unsigned tunnel_outer_uses;
+static void ft_tunnel_outer_used(const struct cdx_ft_tunnel *tunnel)
+{
+    if (!tunnel->present)
+        return;
+    tunnel_outer_uses++;
+    last_tunnel_used = *tunnel;
+}
 static bool xfrm_policies;
 static bool xfrm_flowtable_enabled(struct net *net)
 {
@@ -1955,7 +1990,7 @@ static struct proc_dir_entry *ft_proc;
 static struct notifier_block ft_netdev_nb, ft_neigh_nb, ft_fib_nb, ft_nexthop_nb;
 static struct notifier_block ft_fdb_nb, ft_swdev_nb;
 static unsigned registration_step, registration_failure, canceled;
-static bool backend_claimed, netdev_registered, neigh_registered, fib_registered, nexthop_registered, indirect_registered;
+static bool backend_claimed, neigh_registered, fib_registered, nexthop_registered, indirect_registered;
 static bool fdb_registered, swdev_obj_registered;
 static bool registration_fails(void) { return ++registration_step == registration_failure; }
 /* /proc/ask_flowtable: the directory, then its files in it, in this order and
@@ -2127,7 +2162,7 @@ static void unregister_indirect(void (*release)(void *))
     if (!netdev_registered) {
         assert(canceled == 8 && xlat_work_cancels);
         assert(!neigh_registered && !fib_registered && !nexthop_registered);
-        assert(!fdb_registered && !swdev_obj_registered);
+        assert(!fdb_registered && !swdev_obj_registered && !outer_judging);
     } else {
         assert(!canceled);
     }
@@ -7447,6 +7482,137 @@ static void test_tunnel_arrival_retry(void)
     }
 }
 
+/* A tunnel's outer packets are the router's own in software, and cross its
+ * output and postrouting hooks, which the insert sends them past (A472).
+ * Admission asks of the tunnel, refusing and counting what a rule there
+ * could act on; an installed direction is retired on the next offer or
+ * counter pass once one could. A direction that inserts no tunnel is never
+ * refused for it. */
+static void test_tunnel_outer_hooks(void)
+{
+    struct cdx_ft_rule decoded;
+    u64 refused, retired;
+
+    sit_out_fixture();
+    tunnel_outer_clear = false;
+    refused = ft_outer_refused;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    assert(ft_outer_refused == refused + 1 && !tunnel_outer_installed);
+    assert(last_tunnel_outer.present && last_tunnel_outer.ifindex == sit.ifindex &&
+           last_tunnel_outer.lower_ifindex == out.ifindex &&
+           last_tunnel_outer.family == AF_INET && last_tunnel_outer.proto == IPPROTO_IPV6);
+    ip6tnl_out_fixture();
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    assert(ft_outer_refused == refused + 2 && last_tunnel_outer.family == AF_INET6 &&
+           last_tunnel_outer.proto == IPPROTO_IPIP);
+    /* A strip, and a direction with no tunnel at all: nothing inserted. */
+    sit_in_fixture();
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && !last_tunnel_outer.present);
+    fixture();
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && !last_tunnel_outer.present);
+    assert(ft_outer_refused == refused + 2);
+    tunnel_outer_clear = true;
+    sit_out_fixture();
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+
+    /* Installed, and then a rule comes to act on the outer packets: the
+     * offer that finds it in hardware retires the generation, counted, and
+     * so does the counter pass. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        sit_out_fixture(); cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        retired = ft_outer_invalidations;
+        tunnel_outer_clear = false;
+        if (pass) {
+            cdx_ft_begin();
+            ft_stats_report(ft_find(&binding, cls.cookie));
+            cdx_ft_end();
+        } else {
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+        }
+        assert(handle.invalid && ft_outer_invalidations == retired + 1);
+        assert(tunnel_outer_installed);
+        tunnel_outer_clear = true;
+        ft_retire_workfn(NULL);
+        assert(!ft_count);
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    }
+
+    /* The outer entry is conntrack's, and the hardware's packets never reach
+     * it: a counter pass, or Netfilter's own request, that finds a
+     * direction's packets pushes it out, as they would have. One that finds
+     * none leaves it to run down; a direction with no tunnel has none. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        struct cdx_ft_entry *entry;
+
+        sit_out_fixture(); cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        entry = ft_find(&binding, cls.cookie);
+        for (unsigned packets = 0; packets < 2; packets++) {
+            unsigned uses = tunnel_outer_uses;
+
+            entry->hw->stats.packets += packets;
+            entry->hw->stats.bytes += packets * 100;
+            cdx_ft_begin();
+            if (pass) {
+                ft_stats_report(entry);
+            } else {
+                cls.command = FLOW_CLS_STATS;
+                assert(ft_stats(entry, &cls) == 0);
+                cls.command = FLOW_CLS_REPLACE;
+            }
+            cdx_ft_end();
+            assert(tunnel_outer_uses == uses + packets);
+        }
+        assert(last_tunnel_used.present && last_tunnel_used.ifindex == sit.ifindex &&
+               last_tunnel_used.lower_ifindex == out.ifindex &&
+               last_tunnel_used.proto == IPPROTO_IPV6);
+        cls.command = FLOW_CLS_DESTROY;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && !ft_count);
+        cls.command = FLOW_CLS_REPLACE;
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    }
+
+    /* The strip's packets are the same entry's, the other way: a one-way
+     * download over the tunnel, its insert direction idle, keeps the entry
+     * too, or the idle insert's recheck would find it gone ten minutes on
+     * and retire the flow, strip and all. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        struct cdx_ft_entry *entry;
+
+        sit_in_fixture(); cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        entry = ft_find(&binding, cls.cookie);
+        assert(entry->rule.in_tunnel.present && !entry->rule.out_tunnel.present);
+        for (unsigned packets = 0; packets < 2; packets++) {
+            unsigned uses = tunnel_outer_uses;
+
+            entry->hw->stats.packets += packets;
+            entry->hw->stats.bytes += packets * 100;
+            cdx_ft_begin();
+            if (pass) {
+                ft_stats_report(entry);
+            } else {
+                cls.command = FLOW_CLS_STATS;
+                assert(ft_stats(entry, &cls) == 0);
+                cls.command = FLOW_CLS_REPLACE;
+            }
+            cdx_ft_end();
+            assert(tunnel_outer_uses == uses + packets);
+        }
+        assert(last_tunnel_used.present && last_tunnel_used.ifindex == in_sit.ifindex &&
+               last_tunnel_used.lower_ifindex == in.ifindex &&
+               last_tunnel_used.proto == IPPROTO_IPV6);
+        cls.command = FLOW_CLS_DESTROY;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && !ft_count);
+        cls.command = FLOW_CLS_REPLACE;
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    }
+}
+
 /* Devices a direction crosses without the rule naming them: held while it is
  * installed, and retiring it on a change exactly as a named device does. */
 static void test_crossed_devices(void)
@@ -10803,7 +10969,7 @@ static void test_registration(void)
         assert(!ft_proc && !proc_dir_made && !ft_ready && !backend_claimed && !live_hw && !allocated);
         assert(!registered_egress_changed);
         assert(!netdev_registered && !neigh_registered && !fib_registered && !nexthop_registered && !indirect_registered);
-        assert(!fdb_registered && !swdev_obj_registered);
+        assert(!fdb_registered && !swdev_obj_registered && !outer_judging);
         assert(!ft_count && !ft_bound && !ft_neighbour_refs && !ft_handle_refs);
         assert(!in.refs && !out.refs && !cdx_info->ctrl.mutex);
     }
@@ -10817,7 +10983,7 @@ static void test_registration(void)
         assert(!ft_ready && !ft_proc && !backend_claimed && !cdx_info->ctrl.mutex);
         assert(!registered_egress_changed);
         assert(!netdev_registered && !neigh_registered && !fib_registered && !nexthop_registered && !indirect_registered);
-        assert(!fdb_registered && !swdev_obj_registered);
+        assert(!fdb_registered && !swdev_obj_registered && !outer_judging);
         unwound();
     }
     /* The three registrations CDX holds fail with -EBUSY rather than -ENOMEM,
@@ -12200,6 +12366,7 @@ int main(void)
     test_installed_reoffer();
     test_tunnel_arrival_retry();
     test_crossed_devices();
+    test_tunnel_outer_hooks();
     test_software_tc();
     test_software_tc_arrival();
     test_mtu_before_admission();

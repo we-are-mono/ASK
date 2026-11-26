@@ -83,25 +83,36 @@ bridge as its input and forward with the VIF, so a probe takes an
 optional prerouting input device, used by the nftables walk and both
 x_tables walks at prerouting alone.
 
+The same walks answer for the host's own packets, a local stream: the
+outer packets of a tunnel an offload builds and sends in the host's
+place -- WireGuard's, an IP-in-IP insert's -- which in software cross
+output and postrouting. Its ports are known, and its packets are later
+ones of a conntrack entry the caller found and vouches translates
+nothing, whose state, status and mark the nftables walk reads, so no
+NAT chain or table is asked. Both walks visit output (filter, route and
+NAT chains, the NAT ones skipped) and postrouting, with no input device
+at output and the device the packets are sent from at postrouting, and
+answer 0 only when every path accepts with no effect at all.
+
 Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
  include/linux/netfilter.h              |    6 +
  include/linux/netfilter/x_tables.h     |    3 +
  include/net/netfilter/nf_nat.h         |   11 +
- include/net/netfilter/nf_port_probe.h  |  117 ++
+ include/net/netfilter/nf_port_probe.h  |  162 ++
  include/net/netfilter/nf_tables.h      |   21 +
  include/net/netfilter/nf_tables_core.h |   55 +
  include/net/netfilter/nft_nat.h        |   34 +
  include/net/netns/netfilter.h          |    5 +
- net/ipv4/netfilter/ip_tables.c         |  290 ++-
+ net/ipv4/netfilter/ip_tables.c         |  336 +++-
  net/ipv4/netfilter/iptable_nat.c       |    8 +-
- net/ipv6/netfilter/ip6_tables.c        |  331 +++-
+ net/ipv6/netfilter/ip6_tables.c        |  373 +++-
  net/ipv6/netfilter/ip6table_nat.c      |    8 +-
  net/netfilter/Makefile                 |    2 +-
- net/netfilter/core.c                   |   54 +
+ net/netfilter/core.c                   |   55 +
  net/netfilter/nf_nat_core.c            |    8 +-
  net/netfilter/nf_tables_api.c          |    1 +
- net/netfilter/nf_tables_port_probe.c   | 2370 ++++++++++++++++++++++++
+ net/netfilter/nf_tables_port_probe.c   | 2488 ++++++++++++++++++++++++
  net/netfilter/nfnetlink_hook.c         |    2 +
  net/netfilter/nft_bitwise.c            |   10 -
  net/netfilter/nft_byteorder.c          |    7 -
@@ -115,7 +126,7 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  net/netfilter/nft_range.c              |    8 -
  net/netfilter/nft_redir.c              |    7 +-
  net/netfilter/x_tables.c               |   65 +-
- 30 files changed, 3389 insertions(+), 81 deletions(-)
+ 30 files changed, 3641 insertions(+), 81 deletions(-)
  create mode 100644 include/net/netfilter/nf_port_probe.h
  create mode 100644 include/net/netfilter/nft_nat.h
  create mode 100644 net/netfilter/nf_tables_port_probe.c
@@ -175,10 +186,10 @@ index 9877f064548a2..71112fad66ce3 100644
  	       const struct nf_hook_state *state);
 diff --git a/include/net/netfilter/nf_port_probe.h b/include/net/netfilter/nf_port_probe.h
 new file mode 100644
-index 0000000000000..bd0516c48fe2f
+index 0000000000000..0d02462d585dc
 --- /dev/null
 +++ b/include/net/netfilter/nf_port_probe.h
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,162 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _NF_PORT_PROBE_H
 +#define _NF_PORT_PROBE_H
@@ -190,19 +201,45 @@ index 0000000000000..bd0516c48fe2f
 +struct net_device;
 +
 +/**
++ * struct nft_probe_conntrack - the entry a local stream's packets belong to
++ * @state: NF_CT_STATE_BIT() of the conntrack info its packets carry
++ * @status: the entry's status bits, with none of IPS_NAT_MASK
++ * @mark: the entry's mark
++ * @dir: the direction its packets take, IP_CT_DIR_ORIGINAL or IP_CT_DIR_REPLY
++ */
++struct nft_probe_conntrack {
++	u32	state;
++	u32	status;
++	u32	mark;
++	u8	dir;
++};
++
++/**
 + * struct nft_port_probe - a forwarded UDP stream, as far as it is known
 + * @family: NFPROTO_IPV4 or NFPROTO_IPV6
 + * @saddr: the stream's source address
 + * @daddr: the stream's destination address
-+ * @in: the device the stream arrives on
++ * @in: the device the stream arrives on; for a @local one, the device it is
++ *	sent from, which postrouting sees as its input, or NULL if that is not
++ *	known
 + * @pre_in: the device prerouting sees it arrive on, when not @in; NULL for
 + *	@in. br_netfilter runs prerouting for what a bridge forwards or hands
 + *	up with the bridge, or the bridge's VLAN device for the frame's tag, as
 + *	the input, and the receive path then skips prerouting on the device
 + *	above the bridge that takes a copy up. Not read for a @bridged stream
++ *	or a @local one
 + * @out: the devices copies of it leave through
 + * @nout: how many entries @out has
 + * @bridged: a bridge forwards it, not the IP stack
++ * @local: the host sends it itself; see below. @bridged is not read
++ * @l4proto: a @local stream's transport protocol: IPPROTO_UDP, with @sport
++ *	and @dport, or one without ports, such as the IPv6 or IPv4 packet an
++ *	IP-in-IP header carries, of which nothing is known
++ * @sport: a @local UDP stream's source port
++ * @dport: a @local UDP stream's destination port
++ * @mark: the mark a @local stream's packets carry from the start
++ * @ct: the conntrack entry a @local stream's packets are all later ones of,
++ *	as the caller found it: NULL when the family is not conntracked at all
 + *
 + * Everything about the stream but its transport ports: an offload that keys
 + * on the addresses alone asks whether the ruleset could tell two of its
@@ -217,8 +254,9 @@ index 0000000000000..bd0516c48fe2f
 + * hooks are the caller's to rule out, as tc is: only some of them see a
 + * forwarded frame, and nft_port_dependent() leaves bridge family chains to it.
 + *
-+ * What the caller vouches for, and both take as given: the stream is UDP; its
-+ * destination is a group address, so on an Ethernet input its packets are
++ * What the caller of a forwarded stream vouches for, and both take as given:
++ * the stream is UDP; its destination is a group address, so on an Ethernet
++ * input its packets are
 + * PACKET_MULTICAST; they reach netfilter with no mark, as nothing outside it
 + * marks, filters or mangles them -- tc is the caller's to rule out; and every
 + * device in @in and @out is one the packet is received or sent on, not a
@@ -232,6 +270,18 @@ index 0000000000000..bd0516c48fe2f
 + * the underlay those carry it over has no link to them, so its hooks, and the
 + * outer packet's output and postrouting chains, are not walked. x_tables has
 + * no device hooks, and its tables see @in and @out by name alone.
++ *
++ * A local stream is the host's own, known but for what each packet carries:
++ * the outer packets of a tunnel it encapsulates, which an offload builds and
++ * sends on in its place, past the output and postrouting hooks the host's own
++ * would cross. Both walks then ask whether every rule there lets every packet
++ * of it through untouched, on every output: accepted, with nothing changed --
++ * no mark, no conntrack write, no translation -- whatever its length, payload
++ * or ECN bits. Every packet is a later one of @ct, whose translation its first
++ * set up, so no NAT chain or table is asked; the caller vouches that the entry
++ * translates nothing and has no helper. Netdev egress and bridge family chains
++ * on and below the outputs, netfilter BPF programs and tc are the caller's to
++ * rule out.
 + */
 +struct nft_port_probe {
 +	u8				family;
@@ -242,6 +292,12 @@ index 0000000000000..bd0516c48fe2f
 +	const struct net_device * const	*out;
 +	unsigned int			nout;
 +	bool				bridged;
++	bool				local;
++	u8				l4proto;
++	__be16				sport;
++	__be16				dport;
++	u32				mark;
++	const struct nft_probe_conntrack *ct;
 +};
 +
 +/**
@@ -483,7 +539,7 @@ index a6a0bf4a247e5..aa8d6d05927e3 100644
  };
  #endif
 diff --git a/net/ipv4/netfilter/ip_tables.c b/net/ipv4/netfilter/ip_tables.c
-index 2411ef91d2962..21bef5f6c0b0d 100644
+index 2411ef91d2962..9415d3199d2e8 100644
 --- a/net/ipv4/netfilter/ip_tables.c
 +++ b/net/ipv4/netfilter/ip_tables.c
 @@ -25,6 +25,8 @@
@@ -513,7 +569,7 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
  	const struct iphdr *ip;
  	/* Initializing verdict to NF_DROP keeps gcc happy. */
  	unsigned int verdict = NF_DROP;
-@@ -361,6 +365,283 @@ ipt_do_table(void *priv,
+@@ -361,6 +365,329 @@ ipt_do_table(void *priv,
  	else return verdict;
  }
  
@@ -535,6 +591,12 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
 + * drop, a queue, a mark, a translation, a conntrack template, makes it
 + * dependent, even one every packet meets: an offload that keys the stream on
 + * its addresses applies none of them.
++ *
++ * A local stream, the host's own, crosses output and postrouting instead,
++ * with no input device at output and the device it is sent from, when the
++ * caller knows it, at postrouting; its protocol is the caller's. Its packets
++ * are later ones of their connection, so the NAT tables are not asked. The
++ * same answer says every rule there lets them through untouched.
 + */
 +
 +/* Rules looked at for one table, hook and output; for one probe; and chains
@@ -555,7 +617,9 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
 +	IPT_PROBE_OPAQUE,	/* a match does more than decide */
 +};
 +
-+/* One walk: a table at a hook, for one output. */
++/* One walk: a table at a hook, for one output. A NULL indev is one the walk
++ * does not know.
++ */
 +struct ipt_probe {
 +	const void *base;
 +	unsigned int hook;
@@ -576,18 +640,45 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
 +	bool returns;
 +};
 +
++/* Whether a rule names an input device: an empty mask matches every one. */
++static bool ipt_probe_names_in(const struct ipt_ip *ip)
++{
++	unsigned int i;
++
++	for (i = 0; i < IFNAMSIZ; i++)
++		if (ip->iniface_mask[i])
++			return true;
++	return false;
++}
++
 +static enum ipt_probe_match ipt_probe_rule(const struct ipt_probe *p,
 +					   const struct ipt_entry *e)
 +{
 +	const struct xt_entry_match *ematch;
++	const struct ipt_ip *ip = &e->ip;
++	const char *indev = p->indev;
 +	enum ipt_probe_match m;
++	struct ipt_ip any_in;
 +	bool whole, later;
 +
-+	whole = ip_packet_match(&p->iph, p->indev, p->outdev, &e->ip, 0);
-+	later = ip_packet_match(&p->iph, p->indev, p->outdev, &e->ip, 1);
++	/* An input device the walk does not know is one a rule naming a device
++	 * takes for some packets and not for others, as far as the rest of its
++	 * header lets it.
++	 */
++	if (!indev) {
++		indev = nulldevname;
++		if (ipt_probe_names_in(ip)) {
++			any_in = *ip;
++			memset(any_in.iniface_mask, 0, sizeof(any_in.iniface_mask));
++			any_in.invflags &= ~IPT_INV_VIA_IN;
++			ip = &any_in;
++		}
++	}
++	whole = ip_packet_match(&p->iph, indev, p->outdev, ip, 0);
++	later = ip_packet_match(&p->iph, indev, p->outdev, ip, 1);
 +	if (!whole && !later)
 +		return IPT_PROBE_NONE;
-+	m = whole && later ? IPT_PROBE_ALL : IPT_PROBE_SOME;
++	m = whole && later && ip == &e->ip ? IPT_PROBE_ALL : IPT_PROBE_SOME;
 +	xt_ematch_foreach(ematch, e) {
 +		if (!xt_probe_pure_match(ematch->u.kernel.match))
 +			return IPT_PROBE_OPAQUE;
@@ -696,7 +787,9 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
 +}
 +
 +/* Walk a table at the hook, once at prerouting and once for each output at
-+ * forward and postrouting, with the devices each hook names. Each walk reads
++ * forward and postrouting, with the devices each hook names: for a local
++ * stream, once for each output at output and postrouting, which ip_output()
++ * hands the device the packet was sent from as its input. Each walk reads
 + * the table as the packet path does: xt_replace_table() waits for the
 + * section before it frees the table it replaced.
 + */
@@ -709,9 +802,13 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
 +	unsigned int addend;
 +	int ret = 0;
 +
-+	p->indev = p->hook == NF_INET_POST_ROUTING ? nulldevname :
-+		   p->hook == NF_INET_PRE_ROUTING && probe->pre_in ? probe->pre_in->name :
-+		   probe->in->name;
++	if (probe->local)
++		p->indev = p->hook == NF_INET_LOCAL_OUT ? nulldevname :
++			   probe->in ? probe->in->name : NULL;
++	else
++		p->indev = p->hook == NF_INET_POST_ROUTING ? nulldevname :
++			   p->hook == NF_INET_PRE_ROUTING && probe->pre_in ?
++			   probe->pre_in->name : probe->in->name;
 +	for (i = 0; i < outputs && !ret; i++) {
 +		p->outdev = p->hook == NF_INET_PRE_ROUTING ?
 +			    nulldevname : probe->out[i]->name;
@@ -752,16 +849,19 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
 +static int ipt_port_dependent(struct net *net,
 +			      const struct nft_port_probe *probe)
 +{
-+	static const u8 hooks[] = {
++	static const u8 forwarded[] = {
 +		NF_INET_PRE_ROUTING, NF_INET_FORWARD, NF_INET_POST_ROUTING,
 +	};
++	static const u8 local[] = { NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING };
++	const u8 *hooks = probe->local ? local : forwarded;
++	unsigned int nhooks = probe->local ? ARRAY_SIZE(local) : ARRAY_SIZE(forwarded);
 +	unsigned int left = IPT_PROBE_PROBE_VISITS, i, j;
 +	struct ipt_probe p = { .left = &left };
 +	const struct nf_hook_entries *e;
 +	struct nf_hook_ops **ops;
 +	int ret;
 +
-+	if (!probe->in || !probe->nout || !probe->out)
++	if ((!probe->in && !probe->local) || !probe->nout || !probe->out)
 +		return -EINVAL;
 +	for (i = 0; i < probe->nout; i++)
 +		if (!probe->out[i])
@@ -769,8 +869,8 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
 +
 +	p.iph.saddr = probe->saddr.ip;
 +	p.iph.daddr = probe->daddr.ip;
-+	p.iph.protocol = IPPROTO_UDP;
-+	for (i = 0; i < ARRAY_SIZE(hooks); i++) {
++	p.iph.protocol = probe->local ? probe->l4proto : IPPROTO_UDP;
++	for (i = 0; i < nhooks; i++) {
 +		e = rcu_dereference(net->nf.hooks_ipv4[hooks[i]]);
 +		if (!e)
 +			continue;
@@ -779,7 +879,9 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
 +		for (j = 0; j < e->num_hook_entries; j++) {
 +			if (ops[j]->hook_ops_type == NF_HOOK_OP_XTABLES)
 +				ret = ipt_probe_table(&p, probe, e->hooks[j].priv);
-+			else if (ops[j]->hook_ops_type == NF_HOOK_OP_NAT)
++			/* A local stream's packets are later ones of theirs. */
++			else if (ops[j]->hook_ops_type == NF_HOOK_OP_NAT &&
++				 !probe->local)
 +				ret = ipt_probe_nat(&p, probe, e->hooks[j].priv);
 +			else
 +				continue;
@@ -797,7 +899,7 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
  /* Figures out from what hook each rule can be called: returns 0 if
     there are loops.  Puts hook bitmask in comefrom. */
  static int
-@@ -1062,6 +1343,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
+@@ -1062,6 +1389,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
  	oldinfo = xt_replace_table(t, num_counters, newinfo, &ret);
  	if (!oldinfo)
  		goto put_module;
@@ -806,7 +908,7 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
  
  	/* Update module usage count based on number of rules */
  	if ((oldinfo->number > oldinfo->initial_entries) ||
-@@ -1715,6 +1998,7 @@ static void __ipt_unregister_table(struct net *net, struct xt_table *table)
+@@ -1715,6 +2044,7 @@ static void __ipt_unregister_table(struct net *net, struct xt_table *table)
  	if (private->number > private->initial_entries)
  		module_put(table_owner);
  	xt_free_table_info(private);
@@ -814,7 +916,7 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
  }
  
  int ipt_register_table(struct net *net, const struct xt_table *table,
-@@ -1750,6 +2034,7 @@ int ipt_register_table(struct net *net, const struct xt_table *table,
+@@ -1750,6 +2080,7 @@ int ipt_register_table(struct net *net, const struct xt_table *table,
  		return PTR_ERR(new_table);
  	}
  
@@ -822,7 +924,7 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
  	return ret;
  }
  
-@@ -1832,6 +2117,7 @@ static int __init ip_tables_init(void)
+@@ -1832,6 +2163,7 @@ static int __init ip_tables_init(void)
  	if (ret < 0)
  		goto err4;
  
@@ -830,7 +932,7 @@ index 2411ef91d2962..21bef5f6c0b0d 100644
  	return 0;
  
  err4:
-@@ -1844,6 +2130,8 @@ static int __init ip_tables_init(void)
+@@ -1844,6 +2176,8 @@ static int __init ip_tables_init(void)
  
  static void __exit ip_tables_fini(void)
  {
@@ -860,7 +962,7 @@ index 625a1ca13b1ba..245b7cd1ae1c0 100644
  	kfree(repl);
  	return ret;
 diff --git a/net/ipv6/netfilter/ip6_tables.c b/net/ipv6/netfilter/ip6_tables.c
-index 551d3ca1036d7..18b3d8b38d5f5 100644
+index 551d3ca1036d7..43402af930ccb 100644
 --- a/net/ipv6/netfilter/ip6_tables.c
 +++ b/net/ipv6/netfilter/ip6_tables.c
 @@ -29,6 +29,8 @@
@@ -890,7 +992,7 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
  	/* Initializing verdict to NF_DROP keeps gcc happy. */
  	unsigned int verdict = NF_DROP;
  	const char *indev, *outdev;
-@@ -379,6 +383,324 @@ ip6t_do_table(void *priv, struct sk_buff *skb,
+@@ -379,6 +383,366 @@ ip6t_do_table(void *priv, struct sk_buff *skb,
  	else return verdict;
  }
  
@@ -912,6 +1014,13 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 + * the way but LOG, NFLOG and TRACE. Any other verdict or target on a path
 + * makes it dependent, even one every packet meets: an offload that keys the
 + * stream on its addresses applies none of them.
++ *
++ * A local stream, the host's own, crosses output and postrouting instead,
++ * with no input device at output and the device it is sent from, when the
++ * caller knows it, at postrouting; its protocol, the one the protocol test
++ * finds past any extension header, is the caller's. Its packets are later
++ * ones of their connection, so the NAT tables are not asked. The same answer
++ * says every rule there lets them through untouched.
 + */
 +
 +/* Rules looked at for one table, hook and output; for one probe; and chains
@@ -932,12 +1041,15 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 +	IP6T_PROBE_OPAQUE,	/* a match does more than decide */
 +};
 +
-+/* One walk: a table at a hook, for one output. */
++/* One walk: a table at a hook, for one output. A NULL indev is one the walk
++ * does not know.
++ */
 +struct ip6t_probe {
 +	const void *base;
 +	unsigned int hook;
 +	struct in6_addr saddr;
 +	struct in6_addr daddr;
++	u8 proto;
 +	const char *indev;
 +	const char *outdev;
 +	unsigned int visits;
@@ -954,14 +1066,27 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 +	bool returns;
 +};
 +
++/* Whether a rule names an input device: an empty mask matches every one. */
++static bool ip6t_probe_names_in(const struct ip6t_ip6 *ip6info)
++{
++	unsigned int i;
++
++	for (i = 0; i < IFNAMSIZ; i++)
++		if (ip6info->iniface_mask[i])
++			return true;
++	return false;
++}
++
 +/* ip6_packet_match() for the packets of the stream, which have no skb: the
-+ * addresses and devices as the walk knows them, and for the protocol UDP --
-+ * or, in a later fragment with an extension header after its fragment
-+ * header, nothing, which no rule naming a protocol takes.
++ * addresses and devices as the walk knows them, and for the protocol the
++ * stream's -- or, in a later fragment with an extension header after its
++ * fragment header, nothing, which no rule naming a protocol takes. A rule
++ * naming an input device the walk does not know takes some packets at most.
 + */
 +static enum ip6t_probe_match ip6_probe_match(const struct ip6t_probe *p,
 +					     const struct ip6t_ip6 *ip6info)
 +{
++	bool some = false;
 +	unsigned long ret;
 +
 +	if (NF_INVF(ip6info, IP6T_INV_SRCIP,
@@ -972,10 +1097,17 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 +					 &ip6info->dst)))
 +		return IP6T_PROBE_NONE;
 +
-+	ret = ifname_compare_aligned(p->indev, ip6info->iniface,
-+				     ip6info->iniface_mask);
-+	if (NF_INVF(ip6info, IP6T_INV_VIA_IN, ret != 0))
++	if (p->indev) {
++		ret = ifname_compare_aligned(p->indev, ip6info->iniface,
++					     ip6info->iniface_mask);
++		if (NF_INVF(ip6info, IP6T_INV_VIA_IN, ret != 0))
++			return IP6T_PROBE_NONE;
++	} else if (ip6t_probe_names_in(ip6info)) {
++		some = true;
++	} else if (ip6info->invflags & IP6T_INV_VIA_IN) {
++		/* An empty mask inverted matches no device. */
 +		return IP6T_PROBE_NONE;
++	}
 +
 +	ret = ifname_compare_aligned(p->outdev, ip6info->outiface,
 +				     ip6info->outiface_mask);
@@ -983,8 +1115,8 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 +		return IP6T_PROBE_NONE;
 +
 +	if (!(ip6info->flags & IP6T_F_PROTO))
-+		return IP6T_PROBE_ALL;
-+	if (ip6info->proto == IPPROTO_UDP) {
++		return some ? IP6T_PROBE_SOME : IP6T_PROBE_ALL;
++	if (ip6info->proto == p->proto) {
 +		if (ip6info->invflags & IP6T_INV_PROTO)
 +			return IP6T_PROBE_NONE;
 +	} else if (ip6info->proto != 0 &&
@@ -1115,7 +1247,9 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 + * forward and postrouting, with the devices each hook names. ip6mr hands a
 + * copy to forward with the device it arrived on as its input, and has made
 + * the output its device by then, which ip6_output() hands postrouting as the
-+ * input. Each walk reads the table as the packet path does:
++ * input. A local stream is walked once for each output at output and
++ * postrouting, which ip6_output() hands the device the packet was sent from
++ * as its input. Each walk reads the table as the packet path does:
 + * xt_replace_table() waits for the section before it frees the table it
 + * replaced.
 + */
@@ -1131,9 +1265,13 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 +	for (i = 0; i < outputs && !ret; i++) {
 +		p->outdev = p->hook == NF_INET_PRE_ROUTING ?
 +			    nulldevname : probe->out[i]->name;
-+		p->indev = p->hook == NF_INET_POST_ROUTING ? p->outdev :
-+			   p->hook == NF_INET_PRE_ROUTING && probe->pre_in ?
-+			   probe->pre_in->name : probe->in->name;
++		if (probe->local)
++			p->indev = p->hook == NF_INET_LOCAL_OUT ? nulldevname :
++				   probe->in ? probe->in->name : NULL;
++		else
++			p->indev = p->hook == NF_INET_POST_ROUTING ? p->outdev :
++				   p->hook == NF_INET_PRE_ROUTING && probe->pre_in ?
++				   probe->pre_in->name : probe->in->name;
 +		p->visits = IP6T_PROBE_VISITS;
 +		local_bh_disable();
 +		addend = xt_write_recseq_begin();
@@ -1171,16 +1309,19 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 +static int ip6t_port_dependent(struct net *net,
 +			       const struct nft_port_probe *probe)
 +{
-+	static const u8 hooks[] = {
++	static const u8 forwarded[] = {
 +		NF_INET_PRE_ROUTING, NF_INET_FORWARD, NF_INET_POST_ROUTING,
 +	};
++	static const u8 local[] = { NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING };
++	const u8 *hooks = probe->local ? local : forwarded;
++	unsigned int nhooks = probe->local ? ARRAY_SIZE(local) : ARRAY_SIZE(forwarded);
 +	unsigned int left = IP6T_PROBE_PROBE_VISITS, i, j;
 +	struct ip6t_probe p = { .left = &left };
 +	const struct nf_hook_entries *e;
 +	struct nf_hook_ops **ops;
 +	int ret;
 +
-+	if (!probe->in || !probe->nout || !probe->out)
++	if ((!probe->in && !probe->local) || !probe->nout || !probe->out)
 +		return -EINVAL;
 +	for (i = 0; i < probe->nout; i++)
 +		if (!probe->out[i])
@@ -1188,7 +1329,8 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 +
 +	p.saddr = probe->saddr.in6;
 +	p.daddr = probe->daddr.in6;
-+	for (i = 0; i < ARRAY_SIZE(hooks); i++) {
++	p.proto = probe->local ? probe->l4proto : IPPROTO_UDP;
++	for (i = 0; i < nhooks; i++) {
 +		e = rcu_dereference(net->nf.hooks_ipv6[hooks[i]]);
 +		if (!e)
 +			continue;
@@ -1197,7 +1339,9 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
 +		for (j = 0; j < e->num_hook_entries; j++) {
 +			if (ops[j]->hook_ops_type == NF_HOOK_OP_XTABLES)
 +				ret = ip6t_probe_table(&p, probe, e->hooks[j].priv);
-+			else if (ops[j]->hook_ops_type == NF_HOOK_OP_NAT)
++			/* A local stream's packets are later ones of theirs. */
++			else if (ops[j]->hook_ops_type == NF_HOOK_OP_NAT &&
++				 !probe->local)
 +				ret = ip6t_probe_nat(&p, probe, e->hooks[j].priv);
 +			else
 +				continue;
@@ -1215,7 +1359,7 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
  /* Figures out from what hook each rule can be called: returns 0 if
     there are loops.  Puts hook bitmask in comefrom. */
  static int
-@@ -1084,6 +1406,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
+@@ -1084,6 +1448,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
  	oldinfo = xt_replace_table(t, num_counters, newinfo, &ret);
  	if (!oldinfo)
  		goto put_module;
@@ -1224,7 +1368,7 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
  
  	/* Update module usage count based on number of rules */
  	if ((oldinfo->number > oldinfo->initial_entries) ||
-@@ -1729,6 +2053,7 @@ static void __ip6t_unregister_table(struct net *net, struct xt_table *table)
+@@ -1729,6 +2095,7 @@ static void __ip6t_unregister_table(struct net *net, struct xt_table *table)
  	if (private->number > private->initial_entries)
  		module_put(table_owner);
  	xt_free_table_info(private);
@@ -1232,7 +1376,7 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
  }
  
  int ip6t_register_table(struct net *net, const struct xt_table *table,
-@@ -1764,6 +2089,7 @@ int ip6t_register_table(struct net *net, const struct xt_table *table,
+@@ -1764,6 +2131,7 @@ int ip6t_register_table(struct net *net, const struct xt_table *table,
  		return PTR_ERR(new_table);
  	}
  
@@ -1240,7 +1384,7 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
  	return ret;
  }
  
-@@ -1847,6 +2173,7 @@ static int __init ip6_tables_init(void)
+@@ -1847,6 +2215,7 @@ static int __init ip6_tables_init(void)
  	if (ret < 0)
  		goto err4;
  
@@ -1248,7 +1392,7 @@ index 551d3ca1036d7..18b3d8b38d5f5 100644
  	return 0;
  
  err4:
-@@ -1859,6 +2186,8 @@ static int __init ip6_tables_init(void)
+@@ -1859,6 +2228,8 @@ static int __init ip6_tables_init(void)
  
  static void __exit ip6_tables_fini(void)
  {
@@ -1291,7 +1435,7 @@ index f0aa4d7ef4998..0ebadc0269480 100644
  ifdef CONFIG_X86_64
  ifndef CONFIG_UML
 diff --git a/net/netfilter/core.c b/net/netfilter/core.c
-index b9f551f02c813..d3cbdf19ac3c5 100644
+index b9f551f02c813..48728619e060c 100644
 --- a/net/netfilter/core.c
 +++ b/net/netfilter/core.c
 @@ -23,6 +23,7 @@
@@ -1302,7 +1446,7 @@ index b9f551f02c813..d3cbdf19ac3c5 100644
  #include <net/netfilter/nf_queue.h>
  #include <net/sock.h>
  
-@@ -684,6 +685,59 @@ EXPORT_SYMBOL_GPL(nf_defrag_v4_hook);
+@@ -684,6 +685,60 @@ EXPORT_SYMBOL_GPL(nf_defrag_v4_hook);
  const struct nf_defrag_hook __rcu *nf_defrag_v6_hook __read_mostly;
  EXPORT_SYMBOL_GPL(nf_defrag_v6_hook);
  
@@ -1320,18 +1464,19 @@ index b9f551f02c813..d3cbdf19ac3c5 100644
 + * Walks the ip_tables or ip6_tables tables, as @probe->family says, that a
 + * forwarded copy of the stream crosses at prerouting (with @probe->pre_in as
 + * the input when set), forward and postrouting, with the NAT tables the NAT
-+ * core runs for a connection's first packet among them; see struct
-+ * nft_port_probe for what the caller vouches for. A family whose module is not
-+ * loaded has no table.
++ * core runs for a connection's first packet among them; for a local stream,
++ * those at output and postrouting, its packets later ones of their connection,
++ * so no NAT table. See struct nft_port_probe for what the caller vouches for.
++ * A family whose module is not loaded has no table.
 + *
 + * Return: 0 when every packet of the stream is accepted by every table
 + * unchanged, whatever its ports; 1 when two streams differing in ports may
 + * fare differently, when some path drops, or when a rule the walk does not
 + * model is reached; -E2BIG when the tables are larger than the walk's bounds,
-+ * and -EINVAL for a probe missing its input or an output. Callers treat
-+ * negative as 1. Never -EAGAIN: a walk reads each table as the packet path
-+ * does, and a replacement during it is seen by the caller's next read of
-+ * nf_xt_seq().
++ * and -EINVAL for a probe missing an output, or the input of a forwarded
++ * stream. Callers treat negative as 1. Never -EAGAIN: a walk reads each table
++ * as the packet path does, and a replacement during it is seen by the
++ * caller's next read of nf_xt_seq().
 + *
 + * Context: under rcu_read_lock(); it does not sleep.
 + */
@@ -1343,7 +1488,7 @@ index b9f551f02c813..d3cbdf19ac3c5 100644
 +			 "x_tables probed outside rcu_read_lock()");
 +
 +	/* No x_tables hook sees what a bridge forwards. */
-+	if (probe->bridged)
++	if (probe->bridged && !probe->local)
 +		return 0;
 +	switch (probe->family) {
 +	case NFPROTO_IPV4:
@@ -1402,10 +1547,10 @@ index b4eb8eaefcc16..c3013e062f32a 100644
  					list_del(&h->list);
 diff --git a/net/netfilter/nf_tables_port_probe.c b/net/netfilter/nf_tables_port_probe.c
 new file mode 100644
-index 0000000000000..c314ee8dc9e4a
+index 0000000000000..eaf2d36552e4e
 --- /dev/null
 +++ b/net/netfilter/nf_tables_port_probe.c
-@@ -0,0 +1,2370 @@
+@@ -0,0 +1,2488 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Whether nf_tables could tell two UDP streams apart by their ports.
@@ -1451,6 +1596,13 @@ index 0000000000000..c314ee8dc9e4a
 + * judge, and tc is the caller's to rule out. And only Ethernet device stacks
 + * are followed: a stream carried over PPP, a tunnel or WireGuard crosses hooks
 + * on an underlay the walk cannot see.
++ *
++ * The same walk answers for the host's own packets, a local stream: the outer
++ * packets of a tunnel an offload builds in the host's place, which in software
++ * cross output and postrouting. Its ports are known too, and the answer is 0
++ * only when every path at those two hooks accepts with no effect at all, its
++ * packets left exactly as they were sent. Each is a later packet of the
++ * conntrack entry the caller found, whose state, status and mark are known.
 + */
 +
 +#include <linux/kernel.h>
@@ -1466,6 +1618,7 @@ index 0000000000000..c314ee8dc9e4a
 +#include <linux/siphash.h>
 +#include <linux/slab.h>
 +#include <linux/string.h>
++#include <linux/udp.h>
 +#include <linux/netfilter.h>
 +#include <linux/netfilter_ipv4.h>
 +#include <linux/netfilter_ipv6.h>
@@ -1525,6 +1678,7 @@ index 0000000000000..c314ee8dc9e4a
 +	NFT_PROBE_FORWARD,
 +	NFT_PROBE_POST,
 +	NFT_PROBE_EGRESS,
++	NFT_PROBE_OUTPUT,	/* a local stream's */
 +};
 +
 +/* Effects a path takes that it carries no value of, folded into its
@@ -2139,6 +2293,40 @@ index 0000000000000..c314ee8dc9e4a
 +
 +/* Loads. */
 +
++/* The stream's transport protocol: a forwarded one is UDP. */
++static u8 nft_probe_l4proto(const struct nft_port_probe *p)
++{
++	return p->local ? p->l4proto : IPPROTO_UDP;
++}
++
++/* The transport header bytes a local UDP stream fixes, its ports, bit by bit.
++ * Returns whether a load of them can fail on a packet of it: past the UDP
++ * header it reads what a packet may not have. A local packet is whole at
++ * output and postrouting, which run before it is fragmented.
++ */
++static bool nft_probe_th(const struct nft_probe_ctx *ctx, unsigned int off,
++			 unsigned int len, u8 *val, u8 *known)
++{
++	const struct nft_port_probe *p = ctx->probe;
++	const u8 *sport = (const u8 *)&p->sport;
++	const u8 *dport = (const u8 *)&p->dport;
++	unsigned int pos, i;
++
++	memset(val, 0, len);
++	memset(known, 0, len);
++	for (i = 0; i < len; i++) {
++		pos = off + i;
++		if (pos < sizeof(p->sport)) {
++			val[i] = sport[pos];
++			known[i] = 0xff;
++		} else if (pos < sizeof(p->sport) + sizeof(p->dport)) {
++			val[i] = dport[pos - sizeof(p->sport)];
++			known[i] = 0xff;
++		}
++	}
++	return off + len > sizeof(struct udphdr);
++}
++
 +/* The network header bytes the stream fixes, bit by bit. Returns whether a
 + * load of them can fail on a packet of the stream: past the fixed header it
 + * reads what a packet may not have.
@@ -2175,7 +2363,7 @@ index 0000000000000..c314ee8dc9e4a
 +			known[i] = 0xf0;
 +		} else if (p->family == NFPROTO_IPV4 &&
 +			   pos == offsetof(struct iphdr, protocol)) {
-+			val[i] = IPPROTO_UDP;
++			val[i] = nft_probe_l4proto(p);
 +			known[i] = 0xff;
 +		} else if (pos >= soff && pos < soff + alen &&
 +			   ctx->saddr_known) {
@@ -2201,6 +2389,16 @@ index 0000000000000..c314ee8dc9e4a
 +		return nft_probe_opaque(ctx);
 +	if (!nft_probe_span(priv->dreg, priv->len))
 +		return nft_probe_stop(ctx, -EINVAL);
++
++	/* A local UDP stream's ports are known. */
++	if (priv->base == NFT_PAYLOAD_TRANSPORT_HEADER && !ctx->opaque &&
++	    ctx->probe->local && ctx->probe->l4proto == IPPROTO_UDP) {
++		may_fail = nft_probe_th(ctx, priv->offset, priv->len,
++					ctx->nh_val, ctx->nh_known);
++		nft_probe_put(ctx, priv->dreg, priv->len, ctx->nh_val,
++			      ctx->nh_known);
++		return may_fail ? NFT_PROBE_EITHER : NFT_PROBE_MATCH;
++	}
 +
 +	if (priv->base != NFT_PAYLOAD_NETWORK_HEADER || ctx->opaque) {
 +		/* The transport header holds the ports; link layer and inner
@@ -2231,6 +2429,9 @@ index 0000000000000..c314ee8dc9e4a
 +		 * one: known only where the two agree.
 +		 */
 +		return ctx->in->type == ctx->out->type ? ctx->in : NULL;
++	case NFT_PROBE_OUTPUT:
++		/* Whatever the sender left there. */
++		return NULL;
 +	default:
 +		return ctx->out;
 +	}
@@ -2305,14 +2506,16 @@ index 0000000000000..c314ee8dc9e4a
 +	case NFT_META_L4PROTO:
 +		if (ctx->opaque)
 +			break;
-+		nft_probe_put8(ctx, reg, IPPROTO_UDP);
++		nft_probe_put8(ctx, reg, nft_probe_l4proto(p));
 +		return NFT_PROBE_MATCH;
 +	case NFT_META_MARK:
 +		nft_probe_put32(ctx, reg, st->mark);
 +		return NFT_PROBE_MATCH;
 +	case NFT_META_PKTTYPE:
-+		/* What eth_type_trans() makes of a group address. */
-+		if (ctx->opaque || p->in->type != ARPHRD_ETHER ||
++		/* What eth_type_trans() makes of a group address. A local
++		 * packet's is not said here.
++		 */
++		if (ctx->opaque || p->local || p->in->type != ARPHRD_ETHER ||
 +		    !nft_probe_multicast(p))
 +			break;
 +		nft_probe_put8(ctx, reg, PACKET_MULTICAST);
@@ -2400,18 +2603,21 @@ index 0000000000000..c314ee8dc9e4a
 +	struct nft_probe_regs *regs = &ctx->regs;
 +	unsigned int reg = priv->dreg, alen;
 +	const union nf_inet_addr *addr;
++	bool src;
 +
 +	if (priv->key == NFT_CT_STATE) {
 +		/* Before conntrack runs the packet may carry a template -- a
 +		 * zone was set -- that reads as new; otherwise it reads as
 +		 * invalid. After it, a stream no reply comes back for stays
-+		 * new.
++		 * new, and a local one's packets carry what the entry the
++		 * caller found gives them.
 +		 */
 +		if (ctx->ct != NFT_PROBE_CT_PRESENT) {
 +			nft_probe_put_unknown(ctx, reg, sizeof(u32));
 +			return NFT_PROBE_MATCH;
 +		}
-+		nft_probe_put32(ctx, reg, NF_CT_STATE_BIT(IP_CT_NEW));
++		nft_probe_put32(ctx, reg, p->local ? p->ct->state :
++					  NF_CT_STATE_BIT(IP_CT_NEW));
 +		return NFT_PROBE_MATCH;
 +	}
 +
@@ -2428,9 +2634,14 @@ index 0000000000000..c314ee8dc9e4a
 +
 +	switch (priv->key) {
 +	case NFT_CT_DIRECTION:
-+		nft_probe_put8(ctx, reg, IP_CT_DIR_ORIGINAL);
++		nft_probe_put8(ctx, reg, p->local ? p->ct->dir : IP_CT_DIR_ORIGINAL);
 +		return NFT_PROBE_MATCH;
 +	case NFT_CT_STATUS:
++		/* A local stream's entry is the caller's, every bit of it. */
++		if (p->local) {
++			nft_probe_put32(ctx, reg, p->ct->status);
++			return NFT_PROBE_MATCH;
++		}
 +		nft_probe_put32(ctx, reg, 0);
 +		if (!ctx->stop)
 +			regs->known[reg] = nft_probe_ct_status_known(ctx);
@@ -2443,7 +2654,7 @@ index 0000000000000..c314ee8dc9e4a
 +		nft_probe_put8(ctx, reg, p->family);
 +		return NFT_PROBE_MATCH;
 +	case NFT_CT_PROTOCOL:
-+		nft_probe_put8(ctx, reg, IPPROTO_UDP);
++		nft_probe_put8(ctx, reg, nft_probe_l4proto(p));
 +		return NFT_PROBE_MATCH;
 +	case NFT_CT_SRC:
 +	case NFT_CT_DST:
@@ -2470,22 +2681,19 @@ index 0000000000000..c314ee8dc9e4a
 +	    !nft_probe_span(reg, round_up(priv->len, NFT_REG32_SIZE)))
 +		return nft_probe_stop(ctx, -EINVAL);
 +	/* The original tuple is the stream as it arrived and never changes;
-+	 * the reply one depends on what NAT made of it.
++	 * the reply one depends on what NAT made of it. A local stream's entry
++	 * translates nothing, so the tuple its packets' direction names is
++	 * their own pair, and the other one that pair reversed.
 +	 */
-+	if (priv->dir != IP_CT_DIR_ORIGINAL) {
++	if (priv->dir != IP_CT_DIR_ORIGINAL && !p->local) {
 +		nft_probe_put_unknown(ctx, reg, priv->len);
 +		return NFT_PROBE_MATCH;
 +	}
-+	switch (priv->key) {
-+	case NFT_CT_SRC:
-+	case NFT_CT_SRC_IP:
-+	case NFT_CT_SRC_IP6:
-+		addr = &p->saddr;
-+		break;
-+	default:
-+		addr = &p->daddr;
-+		break;
-+	}
++	src = priv->key == NFT_CT_SRC || priv->key == NFT_CT_SRC_IP ||
++	      priv->key == NFT_CT_SRC_IP6;
++	if (p->local && priv->dir != p->ct->dir)
++		src = !src;
++	addr = src ? &p->saddr : &p->daddr;
 +	/* A tuple is zero past its address. */
 +	alen = p->family == NFPROTO_IPV4 ? sizeof(struct in_addr) :
 +					   sizeof(struct in6_addr);
@@ -3219,6 +3427,9 @@ index 0000000000000..c314ee8dc9e4a
 +	case NFT_PROBE_POST:
 +		return family != NFPROTO_NETDEV &&
 +		       hooknum == NF_INET_POST_ROUTING;
++	case NFT_PROBE_OUTPUT:
++		/* Filter, route and NAT chains alike. */
++		return family != NFPROTO_NETDEV && hooknum == NF_INET_LOCAL_OUT;
 +	}
 +	return false;
 +}
@@ -3296,7 +3507,8 @@ index 0000000000000..c314ee8dc9e4a
 +			b->sub = basechain->ops.priority;
 +			b->prio = b->sub;
 +			if (b->nat)
-+				b->prio = ctx->hook == NFT_PROBE_PRE ?
++				b->prio = ctx->hook == NFT_PROBE_PRE ||
++					  ctx->hook == NFT_PROBE_OUTPUT ?
 +					  NF_IP_PRI_NAT_DST : NF_IP_PRI_NAT_SRC;
 +		}
 +	}
@@ -3321,10 +3533,14 @@ index 0000000000000..c314ee8dc9e4a
 +	BUILD_BUG_ON((int)NF_IP_PRI_NAT_DST != (int)NF_IP6_PRI_NAT_DST ||
 +		     (int)NF_IP_PRI_NAT_SRC != (int)NF_IP6_PRI_NAT_SRC);
 +
++	/* A local stream of a family nothing conntracks has no entry. */
++	if (ctx->probe->local && !ctx->probe->ct)
++		return NFT_PROBE_CT_ABSENT;
 +	switch (ctx->hook) {
 +	case NFT_PROBE_INGRESS:
 +		return NFT_PROBE_CT_ABSENT;
 +	case NFT_PROBE_PRE:
++	case NFT_PROBE_OUTPUT:
 +		/* Conntrack attaches the entry at its own priority. */
 +		if (b->prio < NF_IP_PRI_CONNTRACK)
 +			return NFT_PROBE_CT_ABSENT;
@@ -3358,8 +3574,12 @@ index 0000000000000..c314ee8dc9e4a
 +	ctx->hook = hook;
 +	ctx->in = in;
 +	ctx->out = out;
-+	/* The input device at POST_ROUTING differs by family and path. */
-+	ctx->in_unknown = hook == NFT_PROBE_POST;
++	/* The input device at POST_ROUTING differs by family and path; a
++	 * local stream's is the device it is sent from, where the caller
++	 * knows it.
++	 */
++	ctx->in_unknown = hook == NFT_PROBE_POST &&
++			  !(ctx->probe->local && in);
 +
 +	err = nft_probe_collect(ctx);
 +	if (err) {
@@ -3678,6 +3898,38 @@ index 0000000000000..c314ee8dc9e4a
 +	nft_probe_stop(ctx, -E2BIG);
 +}
 +
++/* A local stream: output, then postrouting, for each output. Every packet is
++ * a later one of the caller's entry, so no NAT chain is asked, and each has to
++ * leave every chain as it was sent: accepted with no mark, no conntrack write
++ * and nothing else that would make it differ from what the offload sends.
++ */
++static void nft_probe_local(struct nft_probe_ctx *ctx)
++{
++	const struct nft_port_probe *p = ctx->probe;
++	const struct nft_probe_state sent = {
++		.mark = p->mark,
++		.ctmark = p->ct ? p->ct->mark : 0,
++	};
++	unsigned int i;
++
++	ctx->steady = true;
++	for (i = 0; i < p->nout; i++) {
++		ctx->st = sent;
++		ctx->saddr_known = true;
++		ctx->daddr_known = true;
++		nft_probe_hook(ctx, NFT_PROBE_OUTPUT, NULL, p->out[i], i);
++		if (ctx->stop)
++			return;
++		nft_probe_hook(ctx, NFT_PROBE_POST, p->in, p->out[i], i);
++		if (ctx->stop)
++			return;
++		if (!nft_probe_state_eq(&ctx->st, &sent)) {
++			nft_probe_stop(ctx, 1);
++			return;
++		}
++	}
++}
++
 +/**
 + * nft_port_dependent - whether a UDP stream's fate could depend on its ports
 + * @net: the network namespace the stream is forwarded in
@@ -3696,13 +3948,20 @@ index 0000000000000..c314ee8dc9e4a
 + * attached, and no output needed. The first packet of the stream is followed,
 + * then later ones as far as NAT chains and conntrack marks make them differ.
 + *
++ * For a local stream (@probe->local), the host's own, its ports are known as
++ * well, and its packets are sent from @probe->in, when that is set, out of
++ * each of @probe->out, with @probe->mark and as later packets of
++ * @probe->ct: the chains walked are output (filter, route and NAT chains
++ * alike, NAT ones skipped as for any later packet) and postrouting.
++ *
 + * Return: 0 when every path accepts the stream at every hook, for every
-+ * output, with the same effects and no translation; 1 when two streams
-+ * differing in ports may fare differently, when some path drops, when the
-+ * stream is translated, when a device in either stack is one the walk cannot
-+ * follow, or when something they cross is not modelled; negative when the
-+ * ruleset could not be judged -- more work than the bounds allow (-E2BIG), a
-+ * commit before or during the walk (-EAGAIN), no memory -- or the probe is
++ * output, with the same effects and no translation -- for a local stream,
++ * with no effect at all; 1 when two streams differing in ports may fare
++ * differently, when some path drops, when the stream is translated or a local
++ * one changed, when a device in either stack is one the walk cannot follow,
++ * or when something they cross is not modelled; negative when the ruleset
++ * could not be judged -- more work than the bounds allow (-E2BIG), a commit
++ * before or during the walk (-EAGAIN), no memory -- or the probe is
 + * malformed, a routed stream with no outputs included (-EINVAL). Callers
 + * treat negative as 1.
 + *
@@ -3720,12 +3979,13 @@ index 0000000000000..c314ee8dc9e4a
 +	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
 +			 "ruleset probed outside rcu_read_lock()");
 +
-+	/* A routed stream that leaves nowhere is not one to judge. A bridged
-+	 * one the bridge forwards nowhere still crosses the input's hooks.
++	/* A routed stream that leaves nowhere is not one to judge, nor is a
++	 * local one. A bridged one the bridge forwards nowhere still crosses
++	 * the input's hooks.
 +	 */
-+	if (!probe || !probe->in ||
++	if (!probe || (!probe->in && !probe->local) ||
 +	    (probe->family != NFPROTO_IPV4 && probe->family != NFPROTO_IPV6) ||
-+	    (!probe->nout && !probe->bridged) ||
++	    (!probe->nout && (probe->local || !probe->bridged)) ||
 +	    probe->nout > NFT_PROBE_MAX_OUT || (probe->nout && !probe->out))
 +		return -EINVAL;
 +	for (i = 0; i < probe->nout; i++)
@@ -3754,7 +4014,10 @@ index 0000000000000..c314ee8dc9e4a
 +	ctx->genbit = cursor;
 +	ctx->genmask = 1 << cursor;
 +
-+	nft_probe_stream(ctx);
++	if (probe->local)
++		nft_probe_local(ctx);
++	else
++		nft_probe_stream(ctx);
 +
 +	/* A translation, however unconditional, is one an offload that keys
 +	 * the stream on its addresses and sends it on as it arrived does not

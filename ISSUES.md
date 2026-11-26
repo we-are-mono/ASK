@@ -152,6 +152,29 @@ result independently of those temporary files.
 
 ## Open
 
+- [ ] **A498 — WireGuard's steered download and a tunnel's hardware strip skip the router's prerouting and input.**
+
+  **Where:** the receive side of A472. A steered WireGuard frame goes from its steer queue to
+  `wg_fastpath_receive()` (`cdx_wg_rxq_rx()`, `cdx/cdx_wg.c`), past the IP stack that would take the outer
+  IPv4/UDP packet through prerouting and input and the UDP socket; the install worker (`cdx_wg_steer_work_fn()`)
+  and the tick (`cdx_wg_steer_owned()`) ask only whether a live peer sends from the tuple. A 6o4/4o6 direction's
+  strip removes the outer header in the classifier; admission's `ft_tunnel_inbound_allowed()`
+  (`cdx/ask_flowtable_core.c`) asks only the xfrm input policy of the outer pair.
+
+  **Why it matters:** a rule at prerouting or input that drops, marks or counts-and-limits the peer's or the tunnel
+  remote's packets -- a firewall confining who may reach the router, a policy blocking one peer -- holds in software
+  and not for the offloaded download: the steer keeps delivering the peer's frames to WireGuard, and the strip keeps
+  forwarding the inner packets, until the device or the direction goes. The outer conntrack entry sees none of those
+  packets either. Upload is judged (A472); this is its mirror, found by A472's review.
+
+  **Next:** give patch 148's walks a local-input stream (prerouting and input, the outer packet's input device the
+  port, the reply direction of the outer conntrack entry), judge it from `ask_flowtable_outer.c` as A472 judges the
+  output side, and gate both receive paths on the answer: the steer's install and tick on a judged tuple, with a
+  per-frame ruleset compare in the steer queue's dequeue as the seal has (a declined frame goes to the port's own
+  receive, which crosses the hooks), and the strip in admission and `ft_entry_bounded()`, with the counter pass
+  pushing the outer entry out as the insert's does. Host tests on both, then a rig drop rule at input for the peer's
+  address and port, and for the tunnel remote.
+
 - [ ] **A497 — a runtime stop or restart of ask-recovery.service under systemd can reboot the board.**
 
   **Where:** `integration/systemd/ask-recovery.service`: `TimeoutStopSec=1s` with
@@ -219,6 +242,9 @@ result independently of those temporary files.
 
 - [x] **A310 — cdx's clsact police/DSCP block callbacks could outlive the module, on a failed init or an unload.** tc
   is served only once init can no longer fail, and each bound callback pins the module (_:/^cdx: let no tc filter/_).
+
+- [x] **A472 — WireGuard's sealed upload and a tunnel's hardware insert skipped the router's output and postrouting.** Both
+  now ask patch 148's walks of the outer packets, conntrack-aware, fail-closed (_:/^cdx, wireguard: keep outer packets_).
 
 - [x] **A471 — a received frame was charged its length, not the 10.5 KiB buffer it pinned.** Incomplete fragments held
   10-14 times the reassembly limits; the buffer is charged, a frame up to 256 bytes copied (_:/^sdk_dpaa: charge a received frame/_).

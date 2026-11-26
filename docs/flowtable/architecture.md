@@ -508,6 +508,70 @@ With SQM on the WAN this keeps every upload frame of a tunnel on the seal's
 copying slow path: admission judges a direction up to the WireGuard device and
 cannot name the port WireGuard will seal it out of (`cdx_wg_seal_slow()`).
 
+Two offloads build a packet the router itself sends in software: the WireGuard
+seal's outer IPv4/UDP packet and the outer header a 6o4 or 4o6 direction's
+insert writes. In software each crosses the router's output and postrouting
+hooks (`ip_local_out()`), where a rule can drop, mark, translate or reroute
+it; offloaded, neither does. So both are allowed only while every rule there
+would let every such packet through untouched, judged from the rulesets by
+patch 148's walks asked about a local stream -- addresses, protocol, ports,
+devices and mark known, length, payload and ECN bits not -- as later packets
+of the outer conntrack entry, which is looked up: none, one its first packet
+translated (a masquerade that chose another address or port), one with a
+helper, or a netfilter BPF program at either hook keep the offload off
+(`ask_flowtable_outer.c`, A472). Counters and log rules are not effects, as
+for the multicast walk. Only what is typed at those hooks is read --
+nf_tables', x_tables' and BPF programs, with conntrack's own and NAT's, which
+a later packet of an entry meets to no effect. Anything else registered there
+is neither walked nor refused: IPVS (`ip_vs_local_request4()` and its kin,
+which could send the outer packets to a virtual service's real server) and a
+security module's netfilter hooks (SELinux's or Smack's, which could drop
+them under labelled networking). The offload takes it that the router runs
+neither; one that does keeps WireGuard and the tunnels off its fast paths.
+A walk under which nftables commits or x_tables replaces a table is no answer,
+and is tried again, up to four times, since such a commit -- an fw4 reload, a
+set element a resolver adds -- need not touch the outer packets at all.
+
+For WireGuard the seal asks of every packet, with the header it would write
+(`cdx_wg_may_send()`, patch 180); each header is noted in one of 64 slots, a
+worker judges every noted one every 250 ms while a WireGuard device is
+registered -- again once its ruleset moved or its answer is a second old,
+pushing the outer entry's timeout out as the offloaded packets would -- and
+hands cdx the answer with the ruleset it holds under: nftables' commit
+counter, x_tables' change count and the two hook lists, which the seal
+compares with the live ones per frame. A declined frame takes the device's own
+transmit (`cdx_wg_seal_slow()`). A frame declined for want of an answer under
+the ruleset in force -- a header just noted, a commit -- has cdx ask the
+worker for a pass at once (`cdx_wg_outer_judge_on()`), at most fifty a
+second, so a commit costs the seal a walk's worth of frames, not a quarter
+second of them, and a rule that comes to act on the outer packets holds them
+from the first frame after its commit.
+
+For a tunnel, admission asks (`outer_refused`) and the recheck of an installed
+direction asks on every offer and counter pass (`outer_invalidations`), the
+answer kept per tunnel while its ruleset stands and for a second at most. The
+insert has no per-frame check: after a commit that adds a rule acting on the
+outer packets the hardware keeps sending past it until the next counter pass
+retires the direction -- `stats_ms` later at most, a second by default and up
+to half the flowtable timeout (fifteen seconds at the default thirty) if
+raised; with `stats_ms` at 0, until Netfilter's own counter request for the
+flow, every three or four seconds at the default timeout. Nothing tells the
+adapter of a commit, so no pass can be asked for on one. A commit under every
+walk of a recheck keeps the direction for that pass while the tunnel's last
+answer, one that cleared it, is under five seconds old. So in a stream of
+commits that never lets a walk finish, a drop rule committed among them is
+sent past for up to those five seconds and one recheck interval more: under
+six seconds at the default `stats_ms`, under some nine with `stats_ms` at 0,
+under some twenty at fifteen seconds. The outer conntrack entry is generic to
+conntrack, ten minutes, and the hardware's packets never reach it: each pass
+that finds a direction's packets, inserted or stripped, pushes it out, as
+they would have (`ft_tunnel_outer_used()`), so a long-lived tunnel is not
+retired, and its directions refused for a second, each time the entry runs
+down -- a one-way download included, whose idle insert's recheck would
+otherwise find the entry gone and retire the flow, strip and all. Its download
+is the mirror of this and is not judged yet: a strip skips prerouting and
+input (A498).
+
 What remains:
 
 - a police filter is sampled at admission, as the conntrack mark is: one added

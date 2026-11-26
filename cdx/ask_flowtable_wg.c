@@ -146,13 +146,15 @@ static bool ft_wg_drained(const struct net_device *dev)
  * Counted again, the registration wants the tc sample again: if the claim
  * took the count through zero, the sample's worker may have gone idle and had
  * cdx forget the answer, which keeps the fast path off every port until a
- * pass is published. */
+ * pass is published. So does the outer headers' worker, whose answers cdx
+ * forgot the same way. */
 static void ft_wg_unclaim(struct ft_wg_watch *w, struct cdx_wg_dev *wdev)
 {
 	w->wdev = wdev;
 	ft_wg_registered++;
 	list_move_tail(&w->list, &ft_wg_watches);
 	ft_tc_kick();
+	ft_wg_outer_kick();
 }
 
 /* Whether a watch other than the device's own still holds a registration for
@@ -271,11 +273,15 @@ static void ft_wg_work_fn(struct work_struct *work)
 			mutex_unlock(&ft_wg_lock);
 
 			/* cdx keeps the fast path off every port until it is
-			 * told what tc runs on them: a sample now, rather than
-			 * at the next interval, and the passes from there on
-			 * while the device stays registered. */
-			if (registered)
+			 * told what tc runs on them, and off every outer
+			 * header until it is told what the router's own hooks
+			 * make of it: a pass of each now, rather than at the
+			 * next interval, and the passes from there on while the
+			 * device stays registered. */
+			if (registered) {
 				ft_tc_kick();
+				ft_wg_outer_kick();
+			}
 			/* The watch went away while the transaction was open:
 			 * do not leak the registration it no longer owns. */
 			if (made)

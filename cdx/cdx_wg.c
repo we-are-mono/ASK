@@ -13,8 +13,9 @@
  * (cdx_ft_wg_mac()) and enqueues the frame to one of the device's seal queues,
  * one per CPU (cdx_wg_get_seal_fq()). Its dequeue seals the packet where it
  * lies (wg_fastpath_seal()) and sends it out of the DPAA port the outer route
- * names, from the same buffer; anything the seal declines is handed to the
- * device as an skb.
+ * names, from the same buffer, while the router's own output and postrouting
+ * hooks would let the outer packet through untouched (the outer hooks
+ * section); anything the seal declines is handed to the device as an skb.
  *
  * Download: the outer tuple a seal wrote is steered back, exactly, to a queue
  * of this file's (the steer section below), and each datagram is opened where
@@ -33,6 +34,8 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/rcupdate.h>
+#include <linux/seqlock.h>
+#include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/if_ether.h>
@@ -462,6 +465,342 @@ void cdx_wg_tc_forget(void)
 	WRITE_ONCE(cdx_wg_tc_now, 0);
 }
 EXPORT_SYMBOL_NS_GPL(cdx_wg_tc_forget, "ASK_CDX_FLOWTABLE");
+
+/* Outer hooks.
+ *
+ * WireGuard sends its outer packets itself: send4() hands each to
+ * ip_local_out(), so the router's output and postrouting hooks see it, and a
+ * rule there can drop it, count it, mark it, translate it or reroute it -- a
+ * firewall confining where the router may send, a policy blocking a peer. A
+ * sealed frame goes from its seal queue straight onto the port and crosses
+ * neither. So the seal asks of every packet, with the outer header it would
+ * write (cdx_wg_may_send()), whether those hooks let such a packet through
+ * untouched, and a frame nothing says that of goes to the device's own
+ * transmit, which crosses them (cdx_wg_seal_slow()).
+ *
+ * The rules are nf_tables' and x_tables', which only the flowtable adapter
+ * walks (ask_flowtable_outer.c), and cdx may not call it. So each header the
+ * seal asks about takes a slot here, claimed from the datapath without a
+ * lock, as a steer is: EMPTY -> CLAIMING by cmpxchg, then the fields and
+ * NOTED inside the slot's sequence count. The adapter judges every noted
+ * header about once a second and gives its answer with the ruleset it judged
+ * it under (cdx_wg_outer_set()), and the seal compares that ruleset with the
+ * one in force on every frame (cdx_wg_ruleset_read()): a commit, a table
+ * replaced, a chain or program hooked or unhooked declines the next frame,
+ * and the adapter judges again under what replaced it. Declined too: a header
+ * not judged yet, one past the last slot, an answer older than
+ * CDX_WG_OUTER_TTL -- what is not in the ruleset, the outer conntrack entry
+ * above all, is judged afresh each time -- and every header once the adapter
+ * forgets them (cdx_wg_outer_forget()): no WireGuard device left, or unload.
+ * A frame declined for want of an answer under the ruleset in force asks the
+ * adapter to judge now (cdx_wg_outer_ask()), so that a commit that leaves the
+ * outer packets alone -- an fw4 reload, a set element added -- costs the
+ * seal a walk's worth of frames rather than the adapter's next pass.
+ *
+ * Writers of a slot never meet: the claimer owns a CLAIMING slot, and the
+ * adapter's worker, under cdx_wg_outer_lock with bottom halves off, writes
+ * only NOTED ones, as the registration's release does. Readers take a
+ * consistent copy through the sequence count; the template hands each its
+ * slot back (the cookie, slot + 1), checked against the header every time.
+ * `used` is a seal's last ask, in jiffies, written at most once a tick. */
+enum {
+	CDX_WG_OUTER_EMPTY,
+	CDX_WG_OUTER_CLAIMING,
+	CDX_WG_OUTER_NOTED,
+};
+
+static struct cdx_wg_outer_slot {
+	unsigned int state;
+	seqcount_t seq;
+	struct cdx_wg_outer outer;
+	struct cdx_wg_ruleset rs;
+	unsigned long judged;
+	bool answered;
+	bool clear;
+	unsigned long used;
+} cdx_wg_outers[CDX_WG_OUTERS];
+static DEFINE_MUTEX(cdx_wg_outer_lock);
+
+static bool cdx_wg_outer_same(const struct cdx_wg_outer *a,
+			      const struct wg_fastpath_outer *b)
+{
+	return a->wg == b->wg_dev && a->port == b->dev &&
+	       a->saddr == b->saddr && a->daddr == b->daddr &&
+	       a->sport == b->sport && a->dport == b->dport &&
+	       a->mark == b->mark;
+}
+
+/* A slot's answer for a header (cdx_wg_outer_answer()): it holds another
+ * header or none; it keeps the header's frames off the seal, under the
+ * ruleset in force; it clears them; or it holds no answer under the ruleset
+ * in force -- none yet, one judged under another, one older than
+ * CDX_WG_OUTER_TTL -- which keeps them off too, until the adapter judges. */
+enum {
+	CDX_WG_OUTER_OTHER = -1,
+	CDX_WG_OUTER_HELD,
+	CDX_WG_OUTER_CLEAR,
+	CDX_WG_OUTER_UNJUDGED,
+};
+
+/* The adapter's: a pass of its worker, now (ft_wg_outer_kick()), while it is
+ * loaded (cdx_wg_outer_judge_on()). Asked at most once a
+ * CDX_WG_OUTER_ASK_GAP: frames declined by a commit wait one walk, and a
+ * stream of commits costs at most fifty passes a second. */
+static void (__rcu *cdx_wg_outer_judge)(void);
+static unsigned long cdx_wg_outer_asked;
+#define CDX_WG_OUTER_ASK_GAP	max(HZ / 50, 1)
+
+/* What slot `s` says of header `o` under ruleset `now`, as above. Under RCU,
+ * in softirq. */
+static int cdx_wg_outer_answer(struct cdx_wg_outer_slot *s,
+			       const struct wg_fastpath_outer *o,
+			       const struct cdx_wg_ruleset *now)
+{
+	struct cdx_wg_ruleset rs;
+	unsigned long judged;
+	unsigned int seq;
+	bool same, answered, clear;
+
+	do {
+		seq = read_seqcount_begin(&s->seq);
+		same = READ_ONCE(s->state) == CDX_WG_OUTER_NOTED &&
+		       cdx_wg_outer_same(&s->outer, o);
+		rs = s->rs;
+		judged = s->judged;
+		answered = s->answered;
+		clear = s->clear;
+	} while (read_seqcount_retry(&s->seq, seq));
+	if (!same)
+		return CDX_WG_OUTER_OTHER;
+	if (READ_ONCE(s->used) != jiffies)
+		WRITE_ONCE(s->used, jiffies);
+	if (!answered || !cdx_wg_ruleset_eq(&rs, now) ||
+	    !time_before(jiffies, judged + CDX_WG_OUTER_TTL))
+		return CDX_WG_OUTER_UNJUDGED;
+	return clear ? CDX_WG_OUTER_CLEAR : CDX_WG_OUTER_HELD;
+}
+
+/* The slot holding `o`, or one claimed for it, with its answer in *answer: a
+ * claimed one has none yet. -1 with every slot taken, or past exit. */
+static int cdx_wg_outer_find(const struct wg_fastpath_outer *o,
+			     const struct cdx_wg_ruleset *now, int *answer)
+{
+	struct cdx_wg_outer_slot *s;
+	int i, slot = -1, r;
+
+	*answer = CDX_WG_OUTER_UNJUDGED;
+	for (i = 0; i < CDX_WG_OUTERS; i++) {
+		s = &cdx_wg_outers[i];
+		switch (smp_load_acquire(&s->state)) {
+		case CDX_WG_OUTER_EMPTY:
+			if (slot < 0)
+				slot = i;
+			break;
+		case CDX_WG_OUTER_NOTED:
+			r = cdx_wg_outer_answer(s, o, now);
+			if (r != CDX_WG_OUTER_OTHER) {
+				*answer = r;
+				return i;
+			}
+			break;
+		}
+	}
+	if (slot < 0 || READ_ONCE(cdx_wg_stopping))
+		return -1;
+	s = &cdx_wg_outers[slot];
+	/* Lost to another CPU: the next frame looks again. */
+	if (cmpxchg(&s->state, CDX_WG_OUTER_EMPTY, CDX_WG_OUTER_CLAIMING) !=
+	    CDX_WG_OUTER_EMPTY)
+		return -1;
+	write_seqcount_begin(&s->seq);
+	s->outer = (struct cdx_wg_outer){
+		.wg = o->wg_dev, .port = o->dev,
+		.saddr = o->saddr, .daddr = o->daddr,
+		.sport = o->sport, .dport = o->dport, .mark = o->mark,
+	};
+	memset(&s->rs, 0, sizeof(s->rs));
+	s->judged = 0;
+	s->answered = false;
+	s->clear = false;
+	WRITE_ONCE(s->used, jiffies);
+	smp_store_release(&s->state, CDX_WG_OUTER_NOTED);
+	write_seqcount_end(&s->seq);
+	return slot;
+}
+
+/* A frame was declined for want of an answer: the adapter's worker now, unless
+ * it was asked within CDX_WG_OUTER_ASK_GAP. Softirq. */
+static void cdx_wg_outer_ask(void)
+{
+	unsigned long last = READ_ONCE(cdx_wg_outer_asked);
+	void (*judge)(void);
+
+	if (time_before(jiffies, last + CDX_WG_OUTER_ASK_GAP) ||
+	    cmpxchg(&cdx_wg_outer_asked, last, jiffies) != last)
+		return;
+	rcu_read_lock();
+	judge = rcu_dereference(cdx_wg_outer_judge);
+	if (judge)
+		judge();
+	rcu_read_unlock();
+}
+
+void cdx_wg_outer_judge_on(void (*judge)(void))
+{
+	rcu_assign_pointer(cdx_wg_outer_judge, judge);
+	if (!judge)
+		synchronize_rcu();
+}
+EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_judge_on, "ASK_CDX_FLOWTABLE");
+
+/* Whether the seal may send a frame with outer header `o` now (struct
+ * wg_fastpath_outer): only while the adapter's answer for it clears it under
+ * the ruleset in force. Asked of every packet, in softirq under RCU; the
+ * template's cookie keeps the slot found for its header. */
+static bool cdx_wg_may_send(const struct wg_fastpath_outer *o,
+			    unsigned long *cookie)
+{
+	unsigned long c = READ_ONCE(*cookie);
+	struct cdx_wg_ruleset now;
+	int i, r = CDX_WG_OUTER_OTHER;
+
+	cdx_wg_ruleset_read(&now);
+	if (c && c <= CDX_WG_OUTERS)
+		r = cdx_wg_outer_answer(&cdx_wg_outers[c - 1], o, &now);
+	if (r == CDX_WG_OUTER_OTHER) {
+		/* Every slot taken waits for the adapter to free one: an idle
+		 * header, FT_WG_OUTER_IDLE on. */
+		i = cdx_wg_outer_find(o, &now, &r);
+		if (i < 0)
+			return false;
+		WRITE_ONCE(*cookie, i + 1);
+	}
+	if (r == CDX_WG_OUTER_UNJUDGED)
+		cdx_wg_outer_ask();
+	return r == CDX_WG_OUTER_CLEAR;
+}
+
+/* Whether registration `dev` is open, which under RCU keeps the device until
+ * the read section ends (cdx_wg_netdev_event()). */
+static bool cdx_wg_dev_open_rcu(const struct net_device *dev)
+{
+	unsigned int i;
+
+	for (i = 0; i < CDX_WG_DEVS; i++)
+		if (smp_load_acquire(&cdx_wg_devs[i].state) == CDX_WG_OPEN &&
+		    READ_ONCE(cdx_wg_devs[i].dev) == dev)
+			return true;
+	return false;
+}
+
+int cdx_wg_outer_get(unsigned int i, struct cdx_wg_outer *outer,
+		     unsigned long *used)
+{
+	struct cdx_wg_outer_slot *s;
+	unsigned int seq;
+	bool noted;
+
+	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "WireGuard outer slot read outside RCU");
+	if (i >= CDX_WG_OUTERS)
+		return 0;
+	s = &cdx_wg_outers[i];
+	do {
+		seq = read_seqcount_begin(&s->seq);
+		noted = READ_ONCE(s->state) == CDX_WG_OUTER_NOTED;
+		*outer = s->outer;
+	} while (read_seqcount_retry(&s->seq, seq));
+	if (!noted)
+		return 0;
+	*used = READ_ONCE(s->used);
+	return cdx_wg_dev_open_rcu(outer->wg) ? 1 : -ENODEV;
+}
+EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_get, "ASK_CDX_FLOWTABLE");
+
+/* Whether slot `s` still holds header `o`. cdx_wg_outer_lock held, which
+ * keeps a noted slot's fields still: only a claimer writes any other. */
+static bool cdx_wg_outer_holds(struct cdx_wg_outer_slot *s,
+			       const struct cdx_wg_outer *o)
+{
+	const struct cdx_wg_outer *h = &s->outer;
+
+	lockdep_assert_held(&cdx_wg_outer_lock);
+	return smp_load_acquire(&s->state) == CDX_WG_OUTER_NOTED &&
+	       h->wg == o->wg && h->port == o->port && h->saddr == o->saddr &&
+	       h->daddr == o->daddr && h->sport == o->sport &&
+	       h->dport == o->dport && h->mark == o->mark;
+}
+
+/* Slot `s` free, every field cleared. cdx_wg_outer_lock held. */
+static void cdx_wg_outer_release(struct cdx_wg_outer_slot *s)
+{
+	lockdep_assert_held(&cdx_wg_outer_lock);
+	local_bh_disable();
+	write_seqcount_begin(&s->seq);
+	memset(&s->outer, 0, sizeof(s->outer));
+	memset(&s->rs, 0, sizeof(s->rs));
+	s->judged = 0;
+	s->answered = false;
+	s->clear = false;
+	smp_store_release(&s->state, CDX_WG_OUTER_EMPTY);
+	write_seqcount_end(&s->seq);
+	local_bh_enable();
+}
+
+void cdx_wg_outer_set(unsigned int i, const struct cdx_wg_outer *outer,
+		      const struct cdx_wg_ruleset *rs, bool clear)
+{
+	struct cdx_wg_outer_slot *s;
+
+	if (i >= CDX_WG_OUTERS)
+		return;
+	s = &cdx_wg_outers[i];
+	mutex_lock(&cdx_wg_outer_lock);
+	if (cdx_wg_outer_holds(s, outer)) {
+		local_bh_disable();
+		write_seqcount_begin(&s->seq);
+		s->rs = *rs;
+		s->judged = jiffies;
+		s->answered = true;
+		s->clear = clear;
+		write_seqcount_end(&s->seq);
+		local_bh_enable();
+	}
+	mutex_unlock(&cdx_wg_outer_lock);
+}
+EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_set, "ASK_CDX_FLOWTABLE");
+
+void cdx_wg_outer_free(unsigned int i, const struct cdx_wg_outer *outer)
+{
+	if (i >= CDX_WG_OUTERS)
+		return;
+	mutex_lock(&cdx_wg_outer_lock);
+	if (cdx_wg_outer_holds(&cdx_wg_outers[i], outer))
+		cdx_wg_outer_release(&cdx_wg_outers[i]);
+	mutex_unlock(&cdx_wg_outer_lock);
+}
+EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_free, "ASK_CDX_FLOWTABLE");
+
+/* Every noted slot of WireGuard device `wg`, or every one when NULL. */
+static void cdx_wg_outers_drop(const struct net_device *wg)
+{
+	unsigned int i;
+
+	mutex_lock(&cdx_wg_outer_lock);
+	for (i = 0; i < CDX_WG_OUTERS; i++) {
+		struct cdx_wg_outer_slot *s = &cdx_wg_outers[i];
+
+		if (smp_load_acquire(&s->state) == CDX_WG_OUTER_NOTED &&
+		    (!wg || s->outer.wg == wg))
+			cdx_wg_outer_release(s);
+	}
+	mutex_unlock(&cdx_wg_outer_lock);
+}
+
+void cdx_wg_outer_forget(void)
+{
+	cdx_wg_outers_drop(NULL);
+}
+EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_forget, "ASK_CDX_FLOWTABLE");
 
 /* Receive steers for WireGuard peers.
  *
@@ -1492,7 +1831,7 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 
 	if (unlikely(!o))
 		return false;
-	err = o->seal(dev, cdx_wg_can_tx, phys_to_virt(qm_fd_addr(in)),
+	err = o->seal(dev, cdx_wg_can_tx, cdx_wg_may_send, phys_to_virt(qm_fd_addr(in)),
 		      dpa_fd_offset(in), dpa_fd_length(in), dpa_bp->size, &tx);
 	if (err == -EXDEV && w->nq > 1) {
 		/* This CPU receives the tunnel: hand the frame, untouched, to
@@ -1532,8 +1871,10 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 }
 
 /* A frame the seal declined -- no current keypair yet, a handshake to make, a
- * port it may not send on -- handed to the device's own transmit, the
- * Ethernet header the classifier wrote dropped. Copied out: a copy leaves the
+ * port it may not send on, an outer packet the router's output or postrouting
+ * hooks may not let through untouched (cdx_wg_may_send()) -- handed to the
+ * device's own transmit, which crosses them, the Ethernet header the
+ * classifier wrote dropped. Copied out: a copy leaves the
  * buffer's pool accounting alone whichever pool it came from, an Ethernet
  * port's, or the fragment pool's for a fragment the receive entry made. No
  * offline port's entry, so no frame of SEC's, reaches a seal queue
@@ -1543,12 +1884,14 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
  * long as tc or a netdev chain runs on it (cdx_wg_can_tx()): with SQM on the
  * WAN, every frame of every flow installed into the device comes here, one
  * copy and one skb each, before the encryption WireGuard then does in
- * software, as it would for a frame Linux forwarded itself. Admission cannot
- * keep those flows in software instead: it judges the direction's own
- * devices, up to the WireGuard device, and the port a frame is sealed out of
- * is its peer's, which WireGuard picks per packet from the inner
- * destination's AllowedIPs and the peer's endpoint route. cdx learns it only
- * from a seal that went out, which a refused port never gives. */
+ * software, as it would for a frame Linux forwarded itself. So does every
+ * frame of a peer whose outer packets a rule at output or postrouting could
+ * act on, for as long as it stands. Admission cannot keep those flows in
+ * software instead: it judges the direction's own devices, up to the
+ * WireGuard device, and the port a frame is sealed out of, and its outer
+ * header, are its peer's, which WireGuard picks per packet from the inner
+ * destination's AllowedIPs and the peer's endpoint route. cdx learns them only
+ * from the seal, packet by packet. */
 static void cdx_wg_seal_slow(struct cdx_wg_dev *w, struct net_device *dev,
 			     const struct qm_fd *fd)
 {
@@ -1758,8 +2101,11 @@ void cdx_wg_dev_del(struct cdx_wg_dev **wdev)
 	if (!w)
 		return;
 	*wdev = NULL;
-	/* Its receive steers first: they name the device, compared only. */
+	/* Its receive steers and outer headers first: they name the device,
+	 * compared only. A header a frame in flight notes after this the
+	 * adapter frees: its device is not registered (cdx_wg_outer_get()). */
 	cdx_wg_steers_drop(w->dev);
+	cdx_wg_outers_drop(w->dev);
 	/* Then nothing resolves to it any more and nothing dequeued uses it;
 	 * its queues drain to their pools before the slot can be taken again
 	 * (cdx_destroy_fq() waits out the callbacks). */
@@ -1902,6 +2248,8 @@ static void cdx_wg_exit(void)
 	}
 	cdx_ft_end();
 	rtnl_unlock();
+	/* Nothing seals any more: every seal queue went with its device. */
+	cdx_wg_outers_drop(NULL);
 	remove_proc_entry("cdx_wireguard", NULL);
 	unregister_netdevice_notifier(&cdx_wg_netdev_nb);
 	cdx_wg_cgr_exit();
@@ -1912,8 +2260,14 @@ static void cdx_wg_exit(void)
 int cdx_wg_init(void)
 {
 	struct qm_mcc_initcgr opts;
+	unsigned int i;
 	int rc;
 
+	/* The first decline may ask at once: jiffies starts five minutes short
+	 * of wrapping, so a zero would hold every ask off until it does. */
+	cdx_wg_outer_asked = jiffies - CDX_WG_OUTER_ASK_GAP;
+	for (i = 0; i < CDX_WG_OUTERS; i++)
+		seqcount_init(&cdx_wg_outers[i].seq);
 	if (qman_alloc_cgrid(&cdx_wg_cgr.cgrid) < 0)
 		return -ENOSPC;
 	memset(&opts, 0, sizeof(opts));
