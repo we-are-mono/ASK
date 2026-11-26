@@ -2177,6 +2177,28 @@ static void test_state_add(void)
 	x->xso.dir = XFRM_DEV_OFFLOAD_OUT;
 	ft_xdo_state_delete(x);
 	bench_clear_sas();
+
+	/* An inbound SA behind an XFRM interface is refused with nothing
+	 * built: Linux hands what it decrypts to that interface and judges it
+	 * by the interface's policies, which no entry the hardware forwards
+	 * stands in for. 6.18's core refuses it before asking; 6.12's asks,
+	 * and gets the same answer. Outbound, only a lookup carrying the
+	 * if_id finds the SA, so that is the core's to judge. */
+	bench_reset();
+	bench_clear_sas();
+	x->xso.dir = XFRM_DEV_OFFLOAD_IN;
+	x->if_id = 7;
+	x->handle = 0;
+	ack._msg = NULL;
+	assert(ft_xdo_state_add(x, &ack) == -EOPNOTSUPP);
+	assert(ack._msg && strstr(ack._msg, "if_id"));
+	assert(sa_installed == 0 && !x->handle && !x->xso.offload_handle);
+	assert(ft_ipsec_owned.next == &ft_ipsec_owned);
+	x->xso.dir = XFRM_DEV_OFFLOAD_OUT;
+	assert(ft_xdo_state_add(x, &ack) == 0 && sa_installed == 1);
+	ft_xdo_state_delete(x);
+	bench_clear_sas();
+	x->if_id = 0;
 }
 
 static void test_policy_add(void)
@@ -2521,6 +2543,15 @@ static void test_paired_inbound(void)
 	newer.mark.v = 2;
 	assert(paired(out, &recv, &ok) == 7 && ok);
 	newer.mark.m = newer.mark.v = 0;
+
+	/* Nor one behind an XFRM interface, however it came by its if_id: an
+	 * add with one is refused (test_state_add()), but an update copies an
+	 * if_id into an offloaded state without asking the driver. Linux
+	 * judges its frames by that interface's policies, never by this
+	 * forwarding policy, whose template takes a state of any if_id. */
+	newer.if_id = 5;
+	assert(paired(out, &recv, &ok) == 7 && ok);
+	newer.if_id = 0;
 
 	/* The receiving policy refusing every half leaves nothing named. */
 	pol.action = 1;

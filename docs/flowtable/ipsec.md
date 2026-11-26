@@ -306,16 +306,29 @@ NAT-T is carried through `x->encap->encap_sport/dport`, which the hardware SA
 keeps. An in-place `XFRM_MSG_UPDSA` reaches no driver, so 040 refuses one that
 would change a packet-offloaded state's ports or its output mark (`EINVAL`) —
 the mark chose the route that addressed the SA, and the adapter's watch routes
-the peer with it again when it moves. `if_id` is read by nothing the hardware
-or the adapter keeps, and the lifetimes are enforced by the kernel's own
-expiry, from the counters the adapter publishes into `curlft`, so both stay
-updatable. Deleting and adding the state is what programs new ports or a new
-mark. TFC padding is refused
+the peer with it again when it moves. The lifetimes are enforced by the
+kernel's own expiry, from the counters the adapter publishes into `curlft`, so
+they stay updatable. Deleting and adding the state is what programs new ports
+or a new mark. TFC padding is refused
 by `xfrm_dev_state_add()` before the driver sees it. ESN is admitted; the
 state is programmed with the ESN flag and SEC keeps the whole 64-bit sequence
 number in its PDB, advancing the high word itself. There is no
 `xdo_dev_state_advance_esn`: `xfrm_dev_state_add()` requires it only of crypto
 offload, where the stack builds the ESP header.
+
+An inbound SA with an `if_id` (one behind an XFRM interface) is refused with
+`EOPNOTSUPP`: Linux hands what it decrypts to that interface and judges it by
+the interface's policies, which no hardware-forwarded entry stands in for,
+while the forwarding policy a flow is paired under takes a state of any
+`if_id`. 6.18's `xfrm_dev_state_add()` refuses it before the driver is asked;
+on 6.12 the adapter does, so an inbound child SA behind an XFRM interface with
+`hw_offload = packet` fails to install on both lines. An update can still copy
+an `if_id` into an offloaded inbound state, and the hardware SA keeps
+decrypting; the adapter never newly pairs a direction with it, so its frames
+go to Linux as any unpaired SA's do. A direction paired before the update
+keeps the SA's handle until it is withdrawn: what retires a pairing is a policy
+event, and an update is none.
+An outbound SA's `if_id` is the core's: only a lookup carrying it finds the SA.
 
 **The device.** The state's `xso.dev` must be a registered physical CDX port.
 A state bound to any other device is refused rather than accepted and ignored,

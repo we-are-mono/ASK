@@ -2593,6 +2593,18 @@ static int ft_xdo_state_add(CDX_XDO_DEV(dev) struct xfrm_state *x,
 		NL_SET_ERR_MSG(extack, "cdx: only tunnel and transport mode can be offloaded");
 		return -EOPNOTSUPP;
 	}
+	/* An inbound SA behind an XFRM interface. Linux hands what it decrypts
+	 * to that interface and judges it by the interface's own policies,
+	 * which no entry the hardware forwards can stand in for, and the
+	 * forwarding policy a flow is paired under takes a state of any if_id
+	 * (xfrm_state_ok()). 6.18's core refuses this before asking
+	 * (xfrm_dev_state_add()); 6.12's asks, and the answer is the same. An
+	 * outbound SA with one is found only by a lookup carrying its if_id,
+	 * which a flow's never does. */
+	if (x->xso.dir == XFRM_DEV_OFFLOAD_IN && x->if_id) {
+		NL_SET_ERR_MSG(extack, "cdx: an inbound SA with an if_id cannot be offloaded");
+		return -EOPNOTSUPP;
+	}
 	/* From here on the spec holds the SA's keys, which go no further than
 	 * the backend's own copy: it is wiped on every way out. */
 	rc = ft_ipsec_spec(x, &spec, extack);
@@ -3080,7 +3092,13 @@ static bool ft_ipsec_names_owned(const struct net_device *dev,
  * source and whose source is its destination, with its protocol, family and
  * a mark its own would select, as xfrm_state_lookup_byaddr() matches them. At
  * most `max`; ft_ipsec_paired_inbound() judges which takes a tuple, outside
- * the lock, since that judgement takes xfrm's own policy locks. */
+ * the lock, since that judgement takes xfrm's own policy locks.
+ *
+ * None behind an XFRM interface. ft_xdo_state_add() refuses an inbound SA
+ * with an if_id, but xfrm_state_update() copies one into an installed state
+ * without asking the driver; the template match of that judgement takes any
+ * if_id, while Linux judges the SA's frames by the interface's policies. Read
+ * racily: the update writes it under xfrm's locks, not this one. */
 static unsigned int ft_ipsec_inbound_candidates(const struct xfrm_state *out,
 						const struct net_device *in,
 						struct xfrm_state **held,
@@ -3098,7 +3116,7 @@ static unsigned int ft_ipsec_inbound_candidates(const struct xfrm_state *out,
 		if (x->xso.type != XFRM_DEV_OFFLOAD_PACKET ||
 		    x->xso.dir != XFRM_DEV_OFFLOAD_IN || x->xso.dev != in ||
 		    x->props.family != out->props.family ||
-		    x->id.proto != IPPROTO_ESP ||
+		    x->id.proto != IPPROTO_ESP || READ_ONCE(x->if_id) ||
 		    (out->mark.v & x->mark.m) != x->mark.v ||
 		    !xfrm_addr_equal(&x->id.daddr, &out->props.saddr, x->props.family) ||
 		    !xfrm_addr_equal(&x->props.saddr, &out->id.daddr, x->props.family))
