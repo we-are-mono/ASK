@@ -784,7 +784,9 @@ the turn came after the probe's 5 s deadline while every holder let the
 transaction go (A411). So a read still waiting at the deadline fails the probe
 only if one holder has kept the transaction that long:
 `/sys/module/cdx/parameters/flowtable_hold_ms` says how long the current holder
-has held it, read without it.
+has held it, read without it. Every holder of the control mutex takes it
+through the transaction's entry points, CDX's timer tick included, so none
+reads as a free transaction however long it keeps it (A478).
 
 The probe's RTNL check, an RTM_GETLINK that takes RTNL, has no such number to
 read: the kernel exports no RTNL holder or hold time. Its rule is the

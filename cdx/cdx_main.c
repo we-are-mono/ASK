@@ -23,9 +23,12 @@
  *        cdx_flowtable_backend.c) and the timer wheels (see
  *        cdx_timer.c — the timer kthread and every wheel mutator
  *        take this same mutex; there is no separate wheel spinlock).
+ *        Every hold goes through cdx_ft_begin()/cdx_ft_trybegin() and
+ *        cdx_ft_end(), so flowtable_hold_ms times each holder alike.
  *   cdx_info->ctrl.timer_thread
- *      - kthread started under ctrl->mutex in cdx_ctrl_init;
- *        consumes the timer wheels under ctrl->mutex.
+ *      - kthread created in cdx_ctrl_init before the subsystems come
+ *        up under ctrl->mutex, and woken once they are, after the
+ *        hold; consumes the timer wheels under ctrl->mutex.
  *   deinit_fn[], init_level
  *      - Written only during module init (single-threaded) and
  *        read only at unload; no runtime concurrency.
@@ -222,9 +225,11 @@ static int __init cdx_ctrl_init(struct _cdx_info *cdx_info)
 	rc = cdx_ctrl_timer_init(ctrl);
 	if (rc)
 		goto error;
-	mutex_lock(&ctrl->mutex);
+	/* Through the transaction's entry, as every hold of the control mutex:
+	 * flowtable_hold_ms times them all. */
+	cdx_ft_begin();
 	rc = cdx_subsys_init();
-	mutex_unlock(&ctrl->mutex);
+	cdx_ft_end();
 	if (!rc)
 		wake_up_process(ctrl->timer_thread);
 	register_cdx_deinit_func(cdx_ctrl_deinit);

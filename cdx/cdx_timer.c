@@ -11,6 +11,7 @@
 /* CDX timer control code */
 
 #include "cdx.h"
+#include "cdx_flowtable_backend.h"
 
 /*
  * Concurrency:
@@ -18,12 +19,14 @@
  *   ctrl->timer_inner_wheel, ctrl->timer_outer_wheel
  *      - The inner/outer timer wheels and their position counters
  *        are serialized by cdx_info->ctrl.mutex, the same mutex the
- *        flowtable transaction holds. The tick loop below takes it
- *        for the whole tick, so a caller adding or deleting a timer
- *        can never race the wheel walk.
+ *        flowtable transaction holds. The tick loop below takes the
+ *        transaction (cdx_ft_begin()) for the whole tick, so a caller
+ *        adding or deleting a timer can never race the wheel walk, and
+ *        flowtable_hold_ms times the tick like any other holder.
  *   ctrl->timer_thread
- *      - Started in cdx_main.c under ctrl->mutex; runs until
- *        cdx_ctrl_timer_exit() stops it via kthread_stop.
+ *      - Created by cdx_ctrl_timer_init() and woken by cdx_ctrl_init()
+ *        once the subsystems are up, outside their hold of ctrl->mutex;
+ *        runs until cdx_ctrl_timer_exit() stops it via kthread_stop.
  *
  * cdx_timer_add() / cdx_timer_del() and the internal helpers they
  * call take no lock of their own: every caller already runs under
@@ -147,7 +150,14 @@ int cdx_ctrl_timer(void *data)
 		 */
 		schedule_timeout_idle(INNER_WHEEL_PERIOD);
 
-		mutex_lock(&ctrl->mutex);
+		/*
+		 * The transaction's own entry, not the bare mutex: the health
+		 * probe's backend read waits behind the tick as behind any
+		 * holder, and only a hold flowtable_hold_ms times can tell it
+		 * a tick that keeps the mutex from one changing hands (A478).
+		 * This thread is process context, free to sleep on it.
+		 */
+		cdx_ft_begin();
 
 		dpa_update_timestamp(JIFFIES32);
 
@@ -185,7 +195,7 @@ int cdx_ctrl_timer(void *data)
 			outer_wheel_counter = OUTER_WHEEL_COUNTER;
 		}
 
-		mutex_unlock(&ctrl->mutex);
+		cdx_ft_end();
 	}
 
 	printk(KERN_INFO "%s exiting\n", __func__);

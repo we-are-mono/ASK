@@ -66,6 +66,47 @@ def test_cdx_tc_after_init(tmp_path):
     assert "CDX init order" in result.stdout
 
 
+def test_cdx_timer_tick_is_a_timed_transaction(tmp_path):
+    """The control timer's tick holds the control mutex only through the
+    transaction's entry points, around its handlers and wheel moves alike,
+    so flowtable_hold_ms times a tick as it times every other holder: a tick
+    that keeps the mutex fails the health probe instead of reading as a free
+    transaction the probe waits behind for ever (A478)."""
+    timer = (ROOT / "cdx/cdx_timer.c").read_text()
+    (tmp_path / "cdx_timer_tick.inc").write_text(function(timer, "cdx_ctrl_timer"))
+    (tmp_path / "cdx_timer.h").write_text((ROOT / "cdx/cdx_timer.h").read_text())
+    binary = tmp_path / "cdx_timer_tick"
+    run_process([
+        os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
+        str(Path(__file__).with_name("cdx_timer_tick.c")), "-o", str(binary),
+    ], check=True)
+    result = run_process([str(binary)], text=True, capture_output=True, timeout=30,
+                         env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
+                              "UBSAN_OPTIONS": "halt_on_error=1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CDX timer ticks held through the transaction: 600" in result.stdout, result.stdout
+
+
+def bare_control_mutex(path, source):
+    """Where a source takes or lets go of the control mutex itself."""
+    bare = re.compile(r"\bmutex_(?:lock|unlock|trylock)\w*\s*\(\s*&[^;]*?ctrl(?:\.|->)mutex\s*\)")
+    return [f"{path}:{source.count(chr(10), 0, m.start()) + 1}" for m in bare.finditer(source)]
+
+
+def test_cdx_control_mutex_is_only_the_transaction():
+    """Every hold of CDX's control mutex is the transaction's, taken through
+    cdx_ft_begin() or cdx_ft_trybegin() and let go through cdx_ft_end(): one
+    taken past them reads as a free transaction in flowtable_hold_ms, on which
+    the health probe's backend relief rests (A411, A478)."""
+    found = [site for path in sorted((ROOT / "cdx").glob("*.[ch]"))
+             if path.name != "cdx_flowtable_backend.c"
+             for site in bare_control_mutex(path.name, path.read_text())]
+    assert not found, found
+    # The entry points themselves, so the pattern still finds what it looks for.
+    assert len(bare_control_mutex("backend", (ROOT / "cdx/cdx_flowtable_backend.c").read_text())) == 3
+
+
 @pytest.mark.parametrize("ipsec", [True, False])
 def test_cdx_subsystems(tmp_path, ipsec):
     """Each subsystem's exit runs once, only if its init succeeded, and in the

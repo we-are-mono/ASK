@@ -670,6 +670,12 @@ static int ft_status_show(struct seq_file *seq, void *v)
 	struct cdx_detour_counters detour;
 	u64 stats_deferred;
 
+	/* Uninterruptibly, as every holder: a reader the health probe kills at
+	 * its deadline stays queued for the transaction until its turn, as the
+	 * probe's killed RTNL requesters stayed queued for RTNL (A466): one
+	 * more each probe that waits behind a busy transaction. They leave as
+	 * it changes hands; one holder keeping it fails the probe instead
+	 * (flowtable_hold_ms). */
 	cdx_ft_begin();
 	list_for_each_entry(record, &ft_dev_stats, list) {
 		if (record->kind == CDX_FT_STATS_TIMESTAMPED) {

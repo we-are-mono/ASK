@@ -190,6 +190,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A478 — cdx's timer tick took the control mutex unseen by `flowtable_hold_ms`.** A tick that kept it read as a
+  free transaction, passing the probe for ever; it and module init now take the transaction (_:/^cdx: time the timer tick/_).
+
 - [x] **A477 — an nft `flags offload` netdev chain bound cdx's police block callback.** A later tc clsact on the
   port then failed busy; only binds naming a qdisc (tc's) are taken now (_:/^cdx: bind filter callbacks for tc/_).
 
