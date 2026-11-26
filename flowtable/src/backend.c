@@ -207,20 +207,73 @@ static void ft_json_add(struct ft_json *j, const char *format, ...)
 	j->len += (size_t)n;
 }
 
+/* How long the well-formed UTF-8 sequence at `s' is (RFC 3629: the shortest
+ * form, no surrogate, nothing past U+10FFFF), or 0 if one does not start
+ * there. Stops at the first byte that does not fit, so never past the NUL. */
+static size_t ft_utf8_length(const unsigned char *s)
+{
+	unsigned char lo = 0x80, hi = 0xbf;
+	size_t n, i;
+
+	if (s[0] < 0x80)
+		return 1;
+	if (s[0] >= 0xc2 && s[0] <= 0xdf) {
+		n = 2;
+	} else if (s[0] >= 0xe0 && s[0] <= 0xef) {
+		n = 3;
+		if (s[0] == 0xe0)
+			lo = 0xa0;	/* shorter than three bytes */
+		else if (s[0] == 0xed)
+			hi = 0x9f;	/* a surrogate */
+	} else if (s[0] >= 0xf0 && s[0] <= 0xf4) {
+		n = 4;
+		if (s[0] == 0xf0)
+			lo = 0x90;	/* shorter than four bytes */
+		else if (s[0] == 0xf4)
+			hi = 0x8f;	/* past U+10FFFF */
+	} else {
+		return 0;
+	}
+	for (i = 1; i < n; i++, lo = 0x80, hi = 0xbf)
+		if (s[i] < lo || s[i] > hi)
+			return 0;
+	return n;
+}
+
 /* A string, quoted and escaped. A device name may hold any byte but '/', ':'
- * and whitespace, a quote and a backslash among them. */
+ * and whitespace: a quote and a backslash among them, and bytes that are not
+ * UTF-8, which JSON text must be (RFC 8259, 8.1). Well-formed UTF-8 passes as
+ * it is. Each byte outside it becomes \udcXX, the lone low surrogate that a
+ * surrogateescape reader -- Python's, and with it os.fsdecode() -- reads back
+ * as that one byte: for such a reader a name stays the kernel's byte for
+ * byte, and as no UTF-8 sequence encodes a surrogate, it never comes out as
+ * another name does. \u00XX would not keep even that -- a Latin-1 0xe4 would
+ * read as the UTF-8 "ä" of another port, under the same key. OpenWrt's
+ * readers are json-c's (jsonfilter, ucode, jshn), which turn a lone low
+ * surrogate into U+FFFD: for them the byte is lost and two such names can
+ * share a key, as they would with U+FFFD written here. Only root names a
+ * device, and nothing in this tree reads status that way. A decoder that
+ * refuses lone surrogates (RFC 8259, 8.2) sees one only in a name no UTF-8
+ * decoder could have read at all. */
 static void ft_json_string(struct ft_json *j, const char *s)
 {
+	size_t n;
+
 	ft_json_add(j, "\"");
-	for (; *s; s++) {
+	for (; *s; s += n) {
 		unsigned char c = (unsigned char)*s;
 
+		n = 1;
 		if (c == '"' || c == '\\')
 			ft_json_add(j, "\\%c", c);
 		else if (c < 0x20)
 			ft_json_add(j, "\\u%04x", c);
-		else
-			ft_json_add(j, "%c", c);
+		else if ((n = ft_utf8_length((const unsigned char *)s)))
+			ft_json_add(j, "%.*s", (int)n, s);
+		else {
+			ft_json_add(j, "\\udc%02x", c);
+			n = 1;
+		}
 	}
 	ft_json_add(j, "\"");
 }

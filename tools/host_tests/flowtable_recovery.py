@@ -137,6 +137,36 @@ def test_status_reports_the_hardware_qos(controller):
     assert all(len(p["classes"]) == 96 and p["held"] == list(range(32)) for p in big.values())
 
 
+def test_status_port_names_stay_utf8_and_their_own(controller):
+    """JSON text is UTF-8 (RFC 8259, 8.1) and a netdev's name need not be. A
+    name that is UTF-8 comes out as it is. Each byte of one that is not comes
+    out as the lone surrogate \\udcXX, which reads back as that byte under
+    surrogateescape (os.fsdecode()'s convention): every port keeps its own
+    key, byte for byte, and none can collide with another's -- \\u00e4 for a
+    Latin-1 0xe4 would read back as the UTF-8 name "wän" beside it."""
+    c = controller
+    c.backend(qos_mark_mask=0xffff0000, **QOS_LEVELS)
+    names = [
+        b"w\xc3\xa4n",              # UTF-8 "wän"
+        b"w\xe4n",                  # the same name in Latin-1
+        b"x\xe2\x82", b"x\xe2\x82y",  # a sequence cut short, at the end and before more
+        b"\xc0\xaf",                # an overlong '/'
+        b"\xed\xa0\x80",            # a surrogate, which UTF-8 never encodes
+        b"\xf4\x90\x80\x80",        # past U+10FFFF
+        b"\xf0\x9f\x98\x80",        # four bytes, well formed
+        b"del\x7f", b'q"\\',        # what JSON takes as it is, and what it escapes
+    ]
+    (c.root / "qos_ports").write_bytes(b"".join(
+        b"port dev=" + name + b" tree=0 channels=- spare=0 held=- leaves=0 leaves_free=64 "
+        b"policers=0\n" for name in names))
+    result = run_process([str(c.binary), "status"], env=c.env, capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    text = result.stdout.decode("utf-8")
+    ports = json.loads(text)["qos"]["ports"]
+    assert [name.encode("utf-8", "surrogateescape") for name in ports] == names, list(ports)
+    assert '"wän"' in text and r'"w\udce4n"' in text and '"\U0001f600"' in text
+
+
 def test_status_needs_every_qos_field(controller):
     """Every QoS key and field `status` prints is the adapter's: one missing or
     garbled fails the read rather than reading as zero or none. The health

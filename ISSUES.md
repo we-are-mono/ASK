@@ -190,6 +190,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A482 — `ask-flowtable status` printed a non-UTF-8 port name raw, which is not JSON text.** UTF-8 passes as
+  it is; other bytes become `\udcXX`, which surrogateescape reads back exactly (_:/^flowtable: keep status JSON UTF-8/_).
+
 - [x] **A481 — a tc police rate past 2^32 Kbit/s was narrowed into the profile.** `rate 4294967297kbit` metered at
   1 Kbit/s; byte, peak and packet rates that do not fit are now refused (_:/^cdx: refuse a police rate/_).
 
