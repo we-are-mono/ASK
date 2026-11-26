@@ -546,10 +546,15 @@ selector can match. The tuples are those leaving, those between the NAT
 translations, the reverse direction's, and the two receiving ones. A changed
 default, a mark or interface in the policy's key, or a tunnelled entry still
 retires conservatively. A CHILD_SA rekey therefore retires only the flows its
-own selectors name, not every offloaded flow on the gateway.
+own selectors name, not every offloaded flow on the gateway. An XFRM
+interface's policy (an `if_id`) retires nothing: only a lookup naming that
+interface selects it, every lookup admission makes names none, and a path
+through an XFRM interface is never admitted.
 Forwarding checks retain the received security path and enforce required
 transforms, including packet-offloaded policies. Marked policies conservatively
-exclude hardware admission when their selectors cannot be represented safely.
+exclude hardware admission when their selectors cannot be represented safely;
+an XFRM interface's marked policy does not, since no lookup admission makes
+can select it (patch 140).
 Restoring the policy permits automatic admission without recreating SAs or
 restarting the controller. SA retirement reserves its bookkeeping before
 installation, revokes dependent flows and waits for their hardware retirement

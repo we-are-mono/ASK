@@ -422,6 +422,14 @@ static bool ft_ipsec_forward_flowi(const struct cdx_ft_rule *rule,
  * default changed), a mark or interface in the policy's key, and a tunnelled
  * direction, whose outer header policy judges with a tuple of its own.
  *
+ * An XFRM interface's policy (an if_id) covers none, before any of that: a
+ * lookup selects a policy only with the if_id it names (xfrm_policy_match()),
+ * and every lookup a direction is admitted on names none -- xfrm_lookup(),
+ * xfrm_flowtable_policy_check() and the plain-route checks ask with 0, and so
+ * does a tunnel's outer route -- while a path through an xfrm interface is
+ * refused (ft_path_stack()). Retiring on one would retire every flow each
+ * time such a tunnel comes up or goes down.
+ *
  * A translated direction's two tuples are in two families, so the mixed
  * tuples between the translations mean nothing for it: its packets arrive as
  * the match, in its family, and leave as the translation, in the other, and
@@ -471,9 +479,10 @@ bool ft_policy_covers(const struct xfrm_policy *pol,
 		{ &rule->src, &rule->dst, rule->sport, rule->dport },
 	};
 
-	if (!pol || pol->mark.v || pol->mark.m || pol->if_id ||
-	    pol->selector.ifindex || rule->in_tunnel.present ||
-	    rule->out_tunnel.present)
+	if (pol && pol->if_id)
+		return false;
+	if (!pol || pol->mark.v || pol->mark.m || pol->selector.ifindex ||
+	    rule->in_tunnel.present || rule->out_tunnel.present)
 		return true;
 	if (rule->xlat_family)
 		/* The arriving tuple and its reverse; the translated ones. */

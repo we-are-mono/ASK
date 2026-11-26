@@ -8226,16 +8226,21 @@ static void test_ipsec_generation_retirement(void)
         u64 changes = ft_mr_xfrm_changes;
         ft_neigh_event(NULL, NETEVENT_XFRM_POLICY_UPDATE, &change);
         assert(!handle.invalid && mroute_kicks == kicks && ft_mr_xfrm_changes == changes);
-        /* A policy of the other family, or one whose selector names none of
-         * the direction's tuples, cannot change what admission concluded:
-         * the direction stays installed, and so does its next offer, which
-         * still carries the flow's creation generation. */
+        /* A policy of the other family, one whose selector names none of
+         * the direction's tuples, or an XFRM interface's, which only a
+         * lookup naming that interface selects, cannot change what
+         * admission concluded: the direction stays installed, and so does
+         * its next offer, which still carries the flow's creation
+         * generation. */
         struct xfrm_policy other_family = { .family = AF_INET6 };
         struct xfrm_policy elsewhere = { .family = AF_INET,
             .selector = { .daddr.ip = htonl(0xcb007109), .prefixlen_d = 32 } };
         struct xfrm_policy other_proto = { .family = AF_INET,
             .selector = { .proto = IPPROTO_TCP } };
-        const struct xfrm_policy *unrelated[] = { &other_family, &elsewhere, &other_proto };
+        struct xfrm_policy interface = { .family = AF_INET, .if_id = 7,
+            .selector = { .daddr.ip = htonl(0xc6336402), .prefixlen_d = 32 } };
+        const struct xfrm_policy *unrelated[] = { &other_family, &elsewhere, &other_proto,
+                                                  &interface };
         change.net = &init_net;
         for (unsigned i = 0; i < ARRAY_SIZE(unrelated); i++) {
             change.pol = unrelated[i];
@@ -8248,7 +8253,8 @@ static void test_ipsec_generation_retirement(void)
         assert(!handle.invalid && ft_count == 1);
         /* Every routed group is asked again all the same: an output policy
          * can govern a multicast copy, which nothing else would report. */
-        assert(mroute_kicks == kicks + 3 && ft_mr_xfrm_changes == changes + 3);
+        assert(mroute_kicks == kicks + ARRAY_SIZE(unrelated) &&
+               ft_mr_xfrm_changes == changes + ARRAY_SIZE(unrelated));
         /* What can select the direction retires it: a selector naming its
          * destination, by itself or as the reverse direction's source, one
          * bounded by a mark, which the walk cannot judge, and a change no
@@ -8267,7 +8273,7 @@ static void test_ipsec_generation_retirement(void)
             assert(handle.invalid && ft_count == 1);
             assert(ft_ipsec_policy_invalidations == retired + 1);
         }
-        assert(mroute_kicks == kicks + 3 + ARRAY_SIZE(covering) + 1);
+        assert(mroute_kicks == kicks + ARRAY_SIZE(unrelated) + ARRAY_SIZE(covering) + 1);
         ft_retire_workfn(NULL);
         assert(!ft_count && !live_hw && !allocated && !ft_handle_refs && !ft_neighbour_refs);
     }
@@ -8311,19 +8317,31 @@ static void test_policy_covers_tuples(void)
     struct xfrm_policy across = { .family = AF_INET, .selector = {
         .saddr.ip = b, .daddr.ip = d, .prefixlen_s = 32, .prefixlen_d = 32 } };
     assert(!ft_policy_covers(&across, &r));
-    /* A default (no policy), a mark, an if_id or an interface in the key, and
-     * a tunnelled direction cover it whatever the selector names -- even a
+    /* A default (no policy), a mark or an interface in the key, and a
+     * tunnelled direction cover it whatever the selector names -- even a
      * policy of the other family. */
     struct xfrm_policy other = { .family = AF_INET6 };
     assert(!ft_policy_covers(&other, &r));
     assert(ft_policy_covers(NULL, &r));
     other.mark.v = 1; assert(ft_policy_covers(&other, &r)); other.mark.v = 0;
     other.mark.m = 0xff; assert(ft_policy_covers(&other, &r)); other.mark.m = 0;
-    other.if_id = 7; assert(ft_policy_covers(&other, &r)); other.if_id = 0;
     other.selector.ifindex = 3; assert(ft_policy_covers(&other, &r)); other.selector.ifindex = 0;
     r.out_tunnel.present = true; assert(ft_policy_covers(&other, &r)); r.out_tunnel.present = false;
     r.in_tunnel.present = true; assert(ft_policy_covers(&other, &r)); r.in_tunnel.present = false;
     assert(!ft_policy_covers(&other, &r));
+    /* An XFRM interface's policy (an if_id) is selected only by a lookup
+     * naming that interface, and no lookup a direction is admitted on names
+     * one: it covers nothing, not even a direction its selector names
+     * exactly, whatever else it carries -- a mark, an interface, a
+     * tunnelled direction. */
+    struct xfrm_policy xfrmi = { .family = AF_INET, .if_id = 7, .selector = {
+        .saddr.ip = a, .daddr.ip = b, .prefixlen_s = 32, .prefixlen_d = 32 } };
+    assert(!ft_policy_covers(&xfrmi, &r));
+    xfrmi.mark.v = 1; xfrmi.mark.m = 0xff; assert(!ft_policy_covers(&xfrmi, &r));
+    xfrmi.selector.ifindex = 3; assert(!ft_policy_covers(&xfrmi, &r));
+    r.out_tunnel.present = true; assert(!ft_policy_covers(&xfrmi, &r)); r.out_tunnel.present = false;
+    r.in_tunnel.present = true; assert(!ft_policy_covers(&xfrmi, &r)); r.in_tunnel.present = false;
+    xfrmi.if_id = 0; assert(ft_policy_covers(&xfrmi, &r));
 }
 
 static void test_selective_routes(void)

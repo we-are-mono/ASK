@@ -580,6 +580,7 @@ struct xfrm_policy {
 	struct xfrm_dev_offload xdo;
 	struct { struct list_head all; bool dead; } walk;
 	struct { u32 m; } mark;
+	u32 if_id;
 	u32 index;
 	int type, action, xfrm_nr;
 	struct xfrm_tmpl xfrm_vec[XFRM_MAX_DEPTH];
@@ -2663,6 +2664,12 @@ static void test_receiving_policy(void)
 		pol.mark.m = 0xff;
 		list_add_tail(&pol.walk.all, &init_net.xfrm.policy_all);
 		assert(!xfrm_flowtable_policy_check(&init_net, &fl, families[f], NULL));
+		/* Unless it is an XFRM interface's: a lookup selects a policy only
+		 * with the if_id it names, and none a direction is admitted on
+		 * names one, whatever mark the packet comes to carry. */
+		pol.if_id = 7;
+		assert(xfrm_flowtable_policy_check(&init_net, &fl, families[f], NULL));
+		pol.if_id = 0;
 		/* A socket's own policy governs that socket's packets and never a
 		 * forwarded one, however it is marked. */
 		pol.index = 8 + XFRM_POLICY_MAX + XFRM_POLICY_OUT;

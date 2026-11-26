@@ -152,6 +152,9 @@ result independently of those temporary files.
 
 ## Open
 
+- [x] **A463 — an XFRM-interface policy retired every hardware flow, and a marked one blocked all admission.** No
+  admission lookup selects an `if_id` policy, so neither happens now (_:/^flowtable: ignore xfrm interface/_).
+
 - [x] **A461 — a LAN host's chosen MACs made bridged FDB events walk up to 4096 pairs under the bridge's lock.** Now one
   record per station takes the event, the worker marks pairs; hashes seeded; a port holds half (_:/^cdx: bound what a LAN/_).
 

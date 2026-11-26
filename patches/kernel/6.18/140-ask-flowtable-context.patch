@@ -113,10 +113,10 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  net/netfilter/nf_tables_api.c             |  47 +++-
  net/netfilter/nft_flow_offload.c          |  57 +++++
  net/xfrm/xfrm_device.c                    |  30 ++-
- net/xfrm/xfrm_policy.c                    | 124 ++++++++-
+ net/xfrm/xfrm_policy.c                    | 127 +++++++++-
  net/xfrm/xfrm_state.c                     |  26 +-
  net/xfrm/xfrm_user.c                      |   3 +
- 25 files changed, 1335 insertions(+), 120 deletions(-)
+ 25 files changed, 1338 insertions(+), 120 deletions(-)
 
 diff --git a/drivers/net/bonding/bond_main.c b/drivers/net/bonding/bond_main.c
 index 2e9e1b4d74da9..ab395eca5620c 100644
@@ -729,7 +729,7 @@ index 77d04c715e019..8501771fb3275 100644
  	struct hlist_head	*policy_byidx;
  	unsigned int		policy_idx_hmask;
 diff --git a/include/net/xfrm.h b/include/net/xfrm.h
-index 1e0e89bb68b0d..b73e7af6295f7 100644
+index 004aeb2d48fa2..d86b6192f8e72 100644
 --- a/include/net/xfrm.h
 +++ b/include/net/xfrm.h
 @@ -12,6 +12,7 @@
@@ -758,7 +758,7 @@ index 1e0e89bb68b0d..b73e7af6295f7 100644
  };
  
  struct xfrm_mode {
-@@ -1264,6 +1269,41 @@ static inline struct xfrm_offload *xfrm_offload(struct sk_buff *skb)
+@@ -1274,6 +1279,41 @@ static inline struct xfrm_offload *xfrm_offload(struct sk_buff *skb)
  #ifdef CONFIG_XFRM
  int __xfrm_policy_check(struct sock *, int dir, struct sk_buff *skb,
  			unsigned short family);
@@ -800,7 +800,7 @@ index 1e0e89bb68b0d..b73e7af6295f7 100644
  
  static inline bool __xfrm_check_nopolicy(struct net *net, struct sk_buff *skb,
  					 int dir)
-@@ -1421,6 +1461,24 @@ static inline void xfrm_sk_free_policy(struct sock *sk)
+@@ -1431,6 +1471,24 @@ static inline void xfrm_sk_free_policy(struct sock *sk)
  #else
  
  static inline void xfrm_sk_free_policy(struct sock *sk) {}
@@ -825,7 +825,7 @@ index 1e0e89bb68b0d..b73e7af6295f7 100644
  static inline int xfrm_sk_clone_policy(struct sock *sk, const struct sock *osk) { return 0; }
  static inline int xfrm6_route_forward(struct sk_buff *skb) { return 1; }
  static inline int xfrm4_route_forward(struct sk_buff *skb) { return 1; }
-@@ -1719,14 +1777,40 @@ struct xfrm_state *xfrm_state_lookup_byspi(struct net *net, __be32 spi,
+@@ -1729,14 +1787,40 @@ struct xfrm_state *xfrm_state_lookup_byspi(struct net *net, __be32 spi,
  int xfrm_state_check_expire(struct xfrm_state *x);
  void xfrm_state_update_stats(struct net *net);
  #ifdef CONFIG_XFRM_OFFLOAD
@@ -869,7 +869,7 @@ index 1e0e89bb68b0d..b73e7af6295f7 100644
  
  }
  #else
-@@ -2101,8 +2185,8 @@ static inline void xfrm_dev_state_advance_esn(struct xfrm_state *x)
+@@ -2111,8 +2195,8 @@ static inline void xfrm_dev_state_advance_esn(struct xfrm_state *x)
  	struct xfrm_dev_offload *xso = &x->xso;
  	struct net_device *dev = READ_ONCE(xso->dev);
  
@@ -880,7 +880,7 @@ index 1e0e89bb68b0d..b73e7af6295f7 100644
  }
  
  static inline bool xfrm_dst_offload_ok(struct dst_entry *dst)
-@@ -2128,8 +2212,8 @@ static inline void xfrm_dev_policy_delete(struct xfrm_policy *x)
+@@ -2138,8 +2222,8 @@ static inline void xfrm_dev_policy_delete(struct xfrm_policy *x)
  	struct xfrm_dev_offload *xdo = &x->xdo;
  	struct net_device *dev = xdo->dev;
  
@@ -891,7 +891,7 @@ index 1e0e89bb68b0d..b73e7af6295f7 100644
  }
  
  static inline void xfrm_dev_policy_free(struct xfrm_policy *x)
-@@ -2137,11 +2221,13 @@ static inline void xfrm_dev_policy_free(struct xfrm_policy *x)
+@@ -2147,11 +2231,13 @@ static inline void xfrm_dev_policy_free(struct xfrm_policy *x)
  	struct xfrm_dev_offload *xdo = &x->xdo;
  	struct net_device *dev = xdo->dev;
  
@@ -2404,7 +2404,7 @@ index a787e2d45fc5c..1372afab839a6 100644
  
  err_flow_add:
 diff --git a/net/xfrm/xfrm_device.c b/net/xfrm/xfrm_device.c
-index 4d96c8eebde01..645f2c984af22 100644
+index e7e7d6267f82e..6f6fcca800415 100644
 --- a/net/xfrm/xfrm_device.c
 +++ b/net/xfrm/xfrm_device.c
 @@ -267,6 +267,7 @@ int xfrm_dev_state_add(struct net *net, struct xfrm_state *x,
@@ -2513,7 +2513,7 @@ index 4d96c8eebde01..645f2c984af22 100644
  		NL_SET_ERR_MSG_WEAK(extack, "Device failed to offload this policy");
  		return err;
  	}
-@@ -489,8 +505,8 @@ bool xfrm_dev_offload_ok(struct sk_buff *skb, struct xfrm_state *x)
+@@ -502,8 +518,8 @@ bool xfrm_dev_offload_ok(struct sk_buff *skb, struct xfrm_state *x)
  		break;
  	}
  
@@ -2525,7 +2525,7 @@ index 4d96c8eebde01..645f2c984af22 100644
  	return true;
  }
 diff --git a/net/xfrm/xfrm_policy.c b/net/xfrm/xfrm_policy.c
-index 25f9cbd3ce6a4..f9a8315c68bc9 100644
+index c13382bcc6582..a1dcc141b5484 100644
 --- a/net/xfrm/xfrm_policy.c
 +++ b/net/xfrm/xfrm_policy.c
 @@ -34,6 +34,7 @@
@@ -2546,7 +2546,7 @@ index 25f9cbd3ce6a4..f9a8315c68bc9 100644
  
  static const struct xfrm_policy_afinfo *xfrm_policy_get_afinfo(unsigned short family)
  {
-@@ -2228,8 +2232,22 @@ static struct xfrm_policy *xfrm_policy_lookup(struct net *net,
+@@ -2235,8 +2239,22 @@ static struct xfrm_policy *xfrm_policy_lookup(struct net *net,
  		return pol;
  #endif
  	return xfrm_policy_lookup_bytype(net, XFRM_POLICY_TYPE_MAIN, fl, family,
@@ -2570,7 +2570,7 @@ index 25f9cbd3ce6a4..f9a8315c68bc9 100644
  
  static struct xfrm_policy *xfrm_sk_policy_lookup(const struct sock *sk, int dir,
  						 const struct flowi *fl,
-@@ -2323,6 +2341,8 @@ static void __xfrm_policy_link(struct xfrm_policy *pol, int dir)
+@@ -2330,6 +2348,8 @@ static void __xfrm_policy_link(struct xfrm_policy *pol, int dir)
  	list_add(&pol->walk.all, &net->xfrm.policy_all);
  	WRITE_ONCE(net->xfrm.policy_count[dir], net->xfrm.policy_count[dir] + 1);
  	xfrm_pol_hold(pol);
@@ -2579,7 +2579,7 @@ index 25f9cbd3ce6a4..f9a8315c68bc9 100644
  }
  
  static struct xfrm_policy *__xfrm_policy_unlink(struct xfrm_policy *pol,
-@@ -2341,6 +2361,8 @@ static struct xfrm_policy *__xfrm_policy_unlink(struct xfrm_policy *pol,
+@@ -2348,6 +2368,8 @@ static struct xfrm_policy *__xfrm_policy_unlink(struct xfrm_policy *pol,
  
  	list_del_init(&pol->walk.all);
  	WRITE_ONCE(net->xfrm.policy_count[dir], net->xfrm.policy_count[dir] - 1);
@@ -2588,7 +2588,7 @@ index 25f9cbd3ce6a4..f9a8315c68bc9 100644
  
  	return pol;
  }
-@@ -3543,6 +3565,100 @@ static inline int secpath_has_nontransport(const struct sec_path *sp, int k, int
+@@ -3550,6 +3572,103 @@ static inline int secpath_has_nontransport(const struct sec_path *sp, int k, int
  	return 0;
  }
  
@@ -2607,10 +2607,13 @@ index 25f9cbd3ce6a4..f9a8315c68bc9 100644
 +	/* A packet mark can be assigned by prerouting after a hardware lookup.
 +	 * The conntrack mark is not a substitute for that classification. A
 +	 * socket's own policy governs only that socket's packets, never a
-+	 * forwarded one, so a mark on it decides nothing here. */
++	 * forwarded one, so a mark on it decides nothing here. Nor does one on
++	 * an XFRM interface's policy: a lookup selects a policy only with the
++	 * if_id it names, and none made for a forwarded packet off an
++	 * interface flowtable admission accepts names one. */
 +	spin_lock_bh(&net->xfrm.xfrm_policy_lock);
 +	list_for_each_entry(pol, &net->xfrm.policy_all, walk.all) {
-+		if (!xfrm_policy_is_dead_or_sk(pol) && pol->mark.m) {
++		if (!xfrm_policy_is_dead_or_sk(pol) && pol->mark.m && !pol->if_id) {
 +			spin_unlock_bh(&net->xfrm.xfrm_policy_lock);
 +			return false;
 +		}
@@ -2689,7 +2692,7 @@ index 25f9cbd3ce6a4..f9a8315c68bc9 100644
  static bool icmp_err_packet(const struct flowi *fl, unsigned short family)
  {
  	const struct flowi4 *fl4 = &fl->u.ip4;
-@@ -3822,7 +3938,8 @@ int __xfrm_policy_check(struct sock *sk, int dir, struct sk_buff *skb,
+@@ -3829,7 +3948,8 @@ int __xfrm_policy_check(struct sock *sk, int dir, struct sk_buff *skb,
  			tpp = stp;
  		}
  
@@ -2699,7 +2702,7 @@ index 25f9cbd3ce6a4..f9a8315c68bc9 100644
  			/* This policy template was already checked by HW
  			 * and secpath was removed in __xfrm_policy_check2.
  			 */
-@@ -4313,6 +4430,7 @@ static int __net_init xfrm_net_init(struct net *net)
+@@ -4320,6 +4440,7 @@ static int __net_init xfrm_net_init(struct net *net)
  
  	/* Initialize the per-net locks here */
  	spin_lock_init(&net->xfrm.xfrm_state_lock);
@@ -2707,7 +2710,7 @@ index 25f9cbd3ce6a4..f9a8315c68bc9 100644
  	spin_lock_init(&net->xfrm.xfrm_policy_lock);
  	seqcount_spinlock_init(&net->xfrm.xfrm_policy_hash_generation, &net->xfrm.xfrm_policy_lock);
  	mutex_init(&net->xfrm.xfrm_cfg_mutex);
-@@ -4594,6 +4712,8 @@ static int xfrm_policy_migrate(struct xfrm_policy *pol,
+@@ -4601,6 +4722,8 @@ static int xfrm_policy_migrate(struct xfrm_policy *pol,
  		}
  	}
  
