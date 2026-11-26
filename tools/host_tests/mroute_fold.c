@@ -23,6 +23,7 @@ static inline void atomic_long_set(atomic_long_t *v, long i) { v->counter = i; }
 static inline void atomic_long_add(long i, atomic_long_t *v) { v->counter += i; }
 static unsigned long jiffies = 1000;
 struct list_head { struct list_head *next, *prev; };
+struct hlist_node { struct hlist_node *next, **pprev; };
 struct net_device { int unused; };
 struct mr_mfc {
     struct { struct { atomic_long_t pkt, bytes; unsigned long lastuse; } res; } mfc_un;

@@ -138,10 +138,62 @@ static void list_del(struct list_head *e)
     e->next = e->prev = e;
 }
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
+/* Every node a walk visits, list or hash bucket, so a case can bound what one
+ * event costs the learner. */
+static unsigned long walked;
 #define list_for_each_entry(pos, head, member) \
     for (pos = list_entry((head)->next, __typeof__(*pos), member); \
-         &pos->member != (head); \
+         &pos->member != (head) && (++walked, 1); \
          pos = list_entry(pos->member.next, __typeof__(*pos), member))
+
+/* --- hashtable.h, enough of it --------------------------------------- */
+struct hlist_node { struct hlist_node *next, **pprev; };
+struct hlist_head { struct hlist_node *first; };
+#define DEFINE_HASHTABLE(name, bits) struct hlist_head name[1 << (bits)]
+#define HASH_SIZE(name) (sizeof(name) / sizeof((name)[0]))
+#define hash_init(name) memset(name, 0, sizeof(name))
+static inline void hlist_add_head(struct hlist_node *n, struct hlist_head *h)
+{
+    n->next = h->first;
+    if (h->first)
+        h->first->pprev = &n->next;
+    h->first = n;
+    n->pprev = &h->first;
+}
+/* hlist_del_init(): a node on no list is left alone. */
+static inline void hash_del(struct hlist_node *n)
+{
+    if (!n->pprev)
+        return;
+    *n->pprev = n->next;
+    if (n->next)
+        n->next->pprev = n->pprev;
+    n->next = NULL;
+    n->pprev = NULL;
+}
+#define hash_add(name, node, key) hlist_add_head(node, &(name)[(key) % HASH_SIZE(name)])
+#define hlist_entry_safe(ptr, type, member) \
+    ((ptr) ? list_entry(ptr, type, member) : NULL)
+#define hash_for_each_possible(name, obj, member, key) \
+    for (obj = hlist_entry_safe((name)[(key) % HASH_SIZE(name)].first, __typeof__(*(obj)), member); \
+         obj && (++walked, 1); \
+         obj = hlist_entry_safe((obj)->member.next, __typeof__(*(obj)), member))
+
+/* The adapter's per-boot seed, and a hash that mixes every word it is given. */
+__attribute__((unused)) static u32 ft_hash_seed = 0x5eed;
+static inline u32 jhash2(const u32 *k, u32 length, u32 initval)
+{
+    u32 h = initval ^ 0x9e3779b9;
+
+    for (u32 i = 0; i < length; i++) {
+        h ^= k[i];
+        h *= 0x01000193;
+        h ^= h >> 15;
+    }
+    return h;
+}
+#define lower_32_bits(n) ((u32)(n))
+#define upper_32_bits(n) ((u32)((u64)(n) >> 32))
 
 /* --- netdev ----------------------------------------------------------- */
 struct net_device {
@@ -365,6 +417,28 @@ static void mr_cache_put(struct mr_mfc *c)
     cache_holds--;
 }
 
+/* What the FIB chain hands a notifier, live or replaying a table: the family
+ * as an RTNL one, and for an entry the table it is in. */
+#define RTNL_FAMILY_IPMR 128
+#define RTNL_FAMILY_IP6MR 129
+struct fib_notifier_info { int family; };
+struct fib_rule { bool is_default; };
+struct fib_rule_notifier_info { struct fib_notifier_info info; struct fib_rule *rule; };
+struct vif_entry_notifier_info {
+    struct fib_notifier_info info;
+    struct net_device *dev;
+    unsigned short vif_index;
+    unsigned short vif_flags;
+    u32 tb_id;
+};
+struct mfc_entry_notifier_info {
+    struct fib_notifier_info info;
+    struct mr_mfc *mfc;
+    u32 tb_id;
+};
+static bool ipmr_rule_default(const struct fib_rule *rule) { return rule->is_default; }
+static bool ip6mr_rule_default(const struct fib_rule *rule) { return rule->is_default; }
+
 /* --- the backend interface -------------------------------------------- */
 /* The listener and group descriptions come from cdx_mcast_backend.h itself,
  * at the head of the generated include, so a field added there is a field
@@ -438,6 +512,7 @@ static struct inet6_dev *__in6_dev_get(const struct net_device *dev)
 #define kzalloc(n, f) calloc(1, (n))
 #define kfree(p) free(p)
 #define GFP_KERNEL 0
+#define GFP_ATOMIC 1
 #define scnprintf snprintf
 
 static void strscpy(char *dst, const char *src, size_t size)
@@ -452,6 +527,9 @@ static void strscpy(char *dst, const char *src, size_t size)
 
 /* --- the learner's own state ------------------------------------------ */
 static LIST_HEAD(ft_mr_groups);
+/* The groups by the entry each follows, and how many each family follows. */
+__attribute__((unused)) static DEFINE_HASHTABLE(ft_mr_index, 10);
+__attribute__((unused)) static unsigned int ft_mr_followed[2];
 static int ft_mr_lock;
 static unsigned int ft_mr_count;
 /* The families an MFC entry was turned away in at FT_MR_MAX_GROUPS. */
@@ -785,6 +863,42 @@ static enum ft_mr_state refuse(struct ft_mr_group *g)
     return state;
 }
 
+/* Let go of every group the way the worker does, so the references balance,
+ * and start the learner's books again. */
+static void drop_all(void)
+{
+    while (ft_mr_groups.next != &ft_mr_groups) {
+        struct ft_mr_group *dead = list_entry(ft_mr_groups.next,
+                                              struct ft_mr_group, list);
+        list_del(&dead->list);
+        mr_cache_put(dead->mfc);
+        free(dead);
+    }
+    hash_init(ft_mr_index);
+    memset(ft_mr_followed, 0, sizeof(ft_mr_followed));
+    ft_mr_count = 0;
+    ft_mr_capped = 0;
+    assert(cache_holds == 0 && holds == 0);
+}
+
+/* An entry-event of `family` for `mfc` in `table`. */
+static struct ft_mr_event entry_event(unsigned long event, u8 family, u32 table,
+                                      struct mr_mfc *mfc)
+{
+    struct ft_mr_event ev;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.event = event;
+    ev.family = family;
+    ev.table = table;
+    ev.mfc = mfc;
+    return ev;
+}
+
+/* The most nodes one event may visit: a lookup in one bucket of the index,
+ * never a walk of every group the learner follows. */
+#define EVENT_WALK 16
+
 int main(void)
 {
     struct ft_mr_group *g;
@@ -839,20 +953,12 @@ int main(void)
     oif(g, 1, 1);
     assert(derive(g, &plan) == FT_MR_PENDING);
     ft_mr_plan_put(&plan);
-    /* Another table is one this learner does not read, and a rule can send
-     * traffic to it whatever this entry says. */
-    g->table = 100;
-    assert(refuse(g) == FT_MR_REFUSED_TABLE);
-    /* Its VIF indexes are another table's, so it names no oif to watch. */
-    assert(derive(g, &plan) == FT_MR_REFUSED_TABLE && !plan.oifs_known);
-    /* Before the switch, too: switched off, it is still another table's. */
+    /* An entry of another table is never a group at all; see what another
+     * table holds, below. Multicast acceleration switched off keeps every
+     * group in software, ahead of the policy. Its oifs are named all the
+     * same, so Linux forwarding it meanwhile confirms it for the moment the
+     * switch comes back on. */
     ft_mc_enabled = false;
-    assert(refuse(g) == FT_MR_REFUSED_TABLE);
-    g->table = RT_TABLE_DEFAULT;
-    /* Multicast acceleration switched off keeps every group in software,
-     * ahead of the policy. Its oifs are named all the same, so Linux
-     * forwarding it meanwhile confirms it for the moment the switch comes
-     * back on. */
     ft_mr_policy[ft_mr_idx(AF_INET)] = 1;
     assert(refuse(g) == FT_MR_REFUSED_PAUSED);
     ft_mr_policy[ft_mr_idx(AF_INET)] = 0;
@@ -894,11 +1000,8 @@ int main(void)
     LAN.mtu = 1400;
     init_net.xfrm.policy_count[XFRM_POLICY_OUT] = 1;
     xfrm_governed = LAN.ifindex;
-    g->table = 100;
     ft_mc_enabled = false;
     ft_mr_policy[ft_mr_idx(AF_INET)] = 1;
-    assert(refuse(g) == FT_MR_REFUSED_TABLE);
-    g->table = RT_TABLE_DEFAULT;
     assert(refuse(g) == FT_MR_REFUSED_PAUSED);
     ft_mc_enabled = true;
     assert(refuse(g) == FT_MR_REFUSED_POLICY);
@@ -2056,16 +2159,7 @@ int main(void)
         ft_mr_apply(&ev);
         assert(ft_mr_policy[ft_mr_idx(AF_INET)] == 0);
 
-        /* Drain the way the worker does, so the references balance. */
-        while (ft_mr_groups.next != &ft_mr_groups) {
-            struct ft_mr_group *dead = list_entry(ft_mr_groups.next,
-                                                  struct ft_mr_group, list);
-            list_del(&dead->list);
-            mr_cache_put(dead->mfc);
-            free(dead);
-        }
-        ft_mr_count = 0;
-        assert(cache_holds == 0 && holds == 0);
+        drop_all();
     }
 
     /* ---- the cap on groups followed ----------------------------------- */
@@ -2108,16 +2202,128 @@ int main(void)
         assert(ft_mr_apply(&ev) && ft_mr_find(&v6._c));
         assert(ft_mr_count == FT_MR_MAX_GROUPS + 1 && ft_mr_capped_entries == capped + 1);
 
-        while (ft_mr_groups.next != &ft_mr_groups) {
-            struct ft_mr_group *dead = list_entry(ft_mr_groups.next,
-                                                  struct ft_mr_group, list);
-            list_del(&dead->list);
-            mr_cache_put(dead->mfc);
-            free(dead);
+        drop_all();
+    }
+
+    /* ---- what one event costs ----------------------------------------- */
+
+    /* A daemon that writes an entry per source -- smcroute's wildcard
+     * routes, pimd, igmpproxy -- fills a family to its cap and then offers
+     * an entry for every new source, and a resync replays every entry the
+     * kernel has under RTNL. Each is one lookup by the entry it names and
+     * one count of its family, however many groups the learner follows: a
+     * walk of all of them for each made one resync of 64k entries 66 million
+     * visits (A467). */
+    reset();
+    {
+        static struct mfc_cache full[FT_MR_MAX_GROUPS + 2];
+        static struct mfc6_cache six;
+        unsigned long before;
+        struct ft_mr_event ev;
+
+        for (unsigned i = 0; i < FT_MR_MAX_GROUPS; i++) {
+            full[i].mfc_origin = ip4(10, 1, i >> 8, i & 0xff);
+            full[i].mfc_mcastgrp = ip4(239, 10, 0, 1);
+            ev = entry_event(FIB_EVENT_ENTRY_ADD, AF_INET, RT_TABLE_DEFAULT,
+                             &full[i]._c);
+            assert(ft_mr_apply(&ev));
         }
-        ft_mr_count = 0;
-        ft_mr_capped = 0;
-        assert(cache_holds == 0 && holds == 0);
+        assert(ft_mr_count == FT_MR_MAX_GROUPS);
+        /* One past the cap, turned away. */
+        ev = entry_event(FIB_EVENT_ENTRY_ADD, AF_INET, RT_TABLE_DEFAULT,
+                         &full[FT_MR_MAX_GROUPS]._c);
+        before = walked;
+        assert(ft_mr_apply(&ev));
+        assert(walked - before <= EVENT_WALK);
+        assert(ft_mr_count == FT_MR_MAX_GROUPS && ft_mr_capped);
+        /* A replace of one followed. */
+        ev = entry_event(FIB_EVENT_ENTRY_REPLACE, AF_INET, RT_TABLE_DEFAULT,
+                         &full[300]._c);
+        ft_mr_find(&full[300]._c)->dirty = false;
+        before = walked;
+        assert(ft_mr_apply(&ev));
+        assert(walked - before <= EVENT_WALK);
+        assert(ft_mr_find(&full[300]._c)->dirty);
+        /* A delete of one followed, and of one turned away. */
+        ev.event = FIB_EVENT_ENTRY_DEL;
+        before = walked;
+        assert(ft_mr_apply(&ev));
+        assert(walked - before <= EVENT_WALK && ft_mr_find(&full[300]._c)->gone);
+        ev.mfc = &full[FT_MR_MAX_GROUPS + 1]._c;
+        before = walked;
+        assert(ft_mr_apply(&ev));
+        assert(walked - before <= EVENT_WALK);
+        /* The other family has room of its own, found as cheaply. */
+        ev = entry_event(FIB_EVENT_ENTRY_ADD, AF_INET6, RT6_TABLE_DFLT, &six._c);
+        before = walked;
+        assert(ft_mr_apply(&ev));
+        assert(walked - before <= EVENT_WALK);
+        assert(ft_mr_count == FT_MR_MAX_GROUPS + 1 && ft_mr_find(&six._c));
+        drop_all();
+    }
+
+    /* ---- what another table holds ------------------------------------- */
+
+    /* Only the default table is ever carried, so an entry in any other is
+     * not followed at all: it takes none of the family's places and never
+     * counts as turned away, however many a daemon writes there (A467). The
+     * two families do not share an id, so 253 is another table to ip6mr. */
+    reset();
+    {
+        static struct mfc_cache other[FT_MR_MAX_GROUPS + 1];
+        static struct mfc6_cache other6, mine6;
+        static struct mfc_cache mine;
+        u64 capped = ft_mr_capped_entries;
+        struct ft_mr_event ev;
+
+        for (unsigned i = 0; i < ARRAY_SIZE(other); i++) {
+            other[i].mfc_origin = ip4(10, 2, i >> 8, i & 0xff);
+            other[i].mfc_mcastgrp = ip4(239, 11, 0, 1);
+            ev = entry_event(FIB_EVENT_ENTRY_ADD, AF_INET, 100, &other[i]._c);
+            assert(ft_mr_apply(&ev));
+        }
+        ev = entry_event(FIB_EVENT_ENTRY_ADD, AF_INET6, RT_TABLE_DEFAULT, &other6._c);
+        assert(ft_mr_apply(&ev));
+        assert(!ft_mr_count && !cache_holds && !ft_mr_capped);
+        assert(ft_mr_capped_entries == capped);
+        /* And the default table's are followed as ever. */
+        ev = entry_event(FIB_EVENT_ENTRY_ADD, AF_INET, RT_TABLE_DEFAULT, &mine._c);
+        assert(ft_mr_apply(&ev) && ft_mr_find(&mine._c));
+        ev = entry_event(FIB_EVENT_ENTRY_ADD, AF_INET6, RT6_TABLE_DFLT, &mine6._c);
+        assert(ft_mr_apply(&ev) && ft_mr_find(&mine6._c));
+        assert(ft_mr_count == 2 && cache_holds == 2);
+        drop_all();
+    }
+
+    /* Nor is a resync made to hold one: its dump replays every table's
+     * entries under RTNL, and an event the learner would only drop is never
+     * allocated, nor its entry held. The live chain is answered the same. */
+    {
+        static struct mfc_cache entry4;
+        static struct mfc6_cache entry6;
+        struct mfc_entry_notifier_info men;
+        struct ft_mr_event *ev;
+
+        memset(&men, 0, sizeof(men));
+        men.info.family = RTNL_FAMILY_IPMR;
+        men.mfc = &entry4._c;
+        men.tb_id = 100;
+        assert(!ft_mr_event_alloc(FIB_EVENT_ENTRY_ADD, &men.info) && !cache_holds);
+        assert(!ft_mr_event_alloc(FIB_EVENT_ENTRY_DEL, &men.info) && !cache_holds);
+        men.tb_id = RT_TABLE_DEFAULT;
+        ev = ft_mr_event_alloc(FIB_EVENT_ENTRY_ADD, &men.info);
+        assert(ev && !IS_ERR(ev) && ev->family == AF_INET && ev->mfc == &entry4._c);
+        assert(cache_holds == 1);
+        mr_cache_put(ev->mfc);
+        free(ev);
+        men.info.family = RTNL_FAMILY_IP6MR;
+        men.mfc = &entry6._c;
+        assert(!ft_mr_event_alloc(FIB_EVENT_ENTRY_ADD, &men.info) && !cache_holds);
+        men.tb_id = RT6_TABLE_DFLT;
+        ev = ft_mr_event_alloc(FIB_EVENT_ENTRY_REPLACE, &men.info);
+        assert(ev && !IS_ERR(ev) && ev->family == AF_INET6 && cache_holds == 1);
+        mr_cache_put(ev->mfc);
+        free(ev);
     }
 
     /* ---- the words /proc prints --------------------------------------- */
@@ -2127,7 +2333,7 @@ int main(void)
          * ten different questions the same way. */
         static const enum ft_mr_state all[] = {
             FT_MR_PENDING, FT_MR_INSTALLED, FT_MR_BRIDGED, FT_MR_UNCONFIRMED,
-            FT_MR_REFUSED_TABLE, FT_MR_REFUSED_PAUSED,
+            FT_MR_REFUSED_PAUSED,
             FT_MR_REFUSED_POLICY, FT_MR_REFUSED_WILDCARD,
             FT_MR_REFUSED_SCOPE, FT_MR_REFUSED_INGRESS, FT_MR_REFUSED_HOST,
             FT_MR_REFUSED_THRESHOLD, FT_MR_REFUSED_LISTENER,

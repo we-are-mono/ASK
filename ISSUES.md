@@ -199,6 +199,9 @@ result independently of those temporary files.
 - [x] **A310 — cdx's clsact police/DSCP block callbacks could outlive the module, on a failed init or an unload.** tc
   is served only once init can no longer fail, and each bound callback pins the module (_:/^cdx: let no tc filter/_).
 
+- [x] **A467 — past its cap the routed learner re-dumped every MFC entry under RTNL after each retirement.** Groups
+  indexed by entry, a capped resync once per 5 s, other tables unfollowed, 2048 events a run (_:/^cdx: bound what a daemon/_).
+
 - [x] **A466 — the health probe failed a busy RTNL as it would a dead one.** A late probe asked again behind the
   request it killed; one now stays outstanding, failing at 30 s unanswered: a higher bar, not a cure (A496) (_:/^flowtable: fail the health probe on an RTNL/_).
 

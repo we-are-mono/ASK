@@ -76,9 +76,14 @@ def test_mroute_learner(tmp_path):
             "ft_mr_xfrm_plain",
             "ft_mr_derive",
             "ft_mr_plan_same",
+            # The index the chain's events look their group up in.
+            "ft_mr_key",
             "ft_mr_find",
+            "ft_mr_link",
             "ft_mr_dirty_family",
             "ft_mr_apply",
+            # What the chain and a resync's dump are turned into, or not.
+            "ft_mr_event_alloc",
         ]))
     binary = tmp_path / "mroute_learner"
     run_process([
@@ -169,6 +174,22 @@ def test_the_worker_decides_against_the_chain_as_it_stands():
     assert "unresolved = READ_ONCE" not in worker
     resync = function(source, "ft_mr_resync")
     assert resync.index("failed |= BIT(idx);") < resync.index("rtnl_unlock();")
+
+
+def test_a_resync_replays_against_the_index_under_its_rtnl():
+    """A resync replays every entry the kernel has, and each finds its group
+    in the index by the entry it follows, keyed under the adapter's per-boot
+    seed as its other indexes are. What the queue held from before the
+    snapshot is dropped under the RTNL the snapshot was taken under: let go
+    of first, an older event queued behind it would undo it (A467)."""
+    source = flowtable_source()
+    assert "ft_hash_seed" in function(source, "ft_mr_key")
+    assert "hash_for_each_possible(ft_mr_index" in function(source, "ft_mr_find")
+    resync = function(source, "ft_mr_resync")
+    regions = _held_regions(resync, "rtnl_lock();", "rtnl_unlock();")
+    stale = resync.index("list_move_tail(&ev->list, &stale);")
+    assert any(start < stale < end for start, end in regions)
+    assert resync.index("ops->fib_dump(") < stale
 
 
 def test_the_drain_takes_no_rtnl_of_its_own():

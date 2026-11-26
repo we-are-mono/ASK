@@ -16,10 +16,14 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_mroute_refresh(tmp_path):
     source = flowtable_source()
     header = (ROOT / "cdx/cdx_mcast_backend.h").read_text()
-    # The restart bound the cases count against, as the worker defines it.
-    restarts = re.search(r"^#define FT_MR_MAX_RESTARTS\b.*\n", source, re.M).group(0)
+    # The bounds the cases count against -- the restarts a run may take, the
+    # groups a family may follow and the events a run applies -- as the
+    # worker defines them.
+    bounds = "".join(re.search(rf"^#define {name}\b.*\n", source, re.M).group(0)
+                     for name in ("FT_MR_MAX_RESTARTS", "FT_MR_MAX_GROUPS",
+                                  "FT_MR_QUEUE_BUDGET"))
     (tmp_path / "mroute_backend.inc").write_text(
-        restarts
+        bounds
         + declaration(header, "cdx_mc_listener")
         + declaration(header, "cdx_mc_group_spec"))
     start = source.index("enum ft_mr_state {")
@@ -52,6 +56,7 @@ def test_mroute_refresh(tmp_path):
             "ft_mr_plan_put", "ft_mr_offload_flag", "ft_mr_route_baseline",
             "ft_mr_counters", "ft_mr_route_retire",
             "ft_mr_release_copies", "ft_mr_release_set", "ft_mr_group_free",
+            "ft_mr_unlink", "ft_mr_capped_room",
             "ft_mr_dirty_family",
             "ft_mr_device_gone", "ft_mr_may_list", "ft_mr_egress_mark",
             "ft_mr_egress_drain", "ft_mr_key_taken", "ft_mr_queue_behind",

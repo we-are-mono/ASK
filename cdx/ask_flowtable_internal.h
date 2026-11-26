@@ -725,8 +725,8 @@ enum ft_mr_state {
 	FT_MR_UNCONFIRMED,
 	/* Everything from here down is a refusal, in the order the contract
 	 * tests them. ft_mr_refusal() depends on the four above staying below
-	 * the first of them. */
-	FT_MR_REFUSED_TABLE,
+	 * the first of them. An entry of a table other than the default one has
+	 * no refusal of its own: it is never followed (ft_mr_apply()). */
 	/* Multicast acceleration is switched off; see ft_mc_enabled. */
 	FT_MR_REFUSED_PAUSED,
 	FT_MR_REFUSED_POLICY,
@@ -772,6 +772,8 @@ enum ft_mr_state {
  */
 struct ft_mr_group {
 	struct list_head list;
+	/* In ft_mr_index by the MFC entry it follows. */
+	struct hlist_node index;
 	struct mr_mfc *mfc;
 	u32 table;
 	u8 family;

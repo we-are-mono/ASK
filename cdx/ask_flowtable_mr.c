@@ -99,6 +99,14 @@
  * resync asked for since the run last tried one. The other family's events
  * and another entry's never do. */
 #define FT_MR_MAX_RESTARTS	4
+/* How many queued events one run applies before it decides and retires with
+ * what it has, and leaves the rest to the next run, which it queues: an add
+ * and a delete for every group both families may follow. Each is a lookup and
+ * a count, so the budget bounds the time a run spends before it reaches a
+ * decision, not what a daemon may write -- one adding and expiring an entry
+ * per source would otherwise keep the worker applying for as long as it
+ * wrote, with nothing decided, installed or retired meanwhile (A467). */
+#define FT_MR_QUEUE_BUDGET	(2 * 2 * FT_MR_MAX_GROUPS)
 
 /* Why a group is not being replicated, for an operator looking at a stream
  * that is not offloaded. Every refusal in the contract has a word of its own:
@@ -110,7 +118,6 @@ static const char *ft_mr_state_text(enum ft_mr_state state)
 	case FT_MR_INSTALLED:		return "installed";
 	case FT_MR_BRIDGED:		return "pending-bridged";
 	case FT_MR_UNCONFIRMED:		return "pending-confirm";
-	case FT_MR_REFUSED_TABLE:	return "refused-table";
 	case FT_MR_REFUSED_PAUSED:	return "refused-paused";
 	case FT_MR_REFUSED_POLICY:	return "refused-policy";
 	case FT_MR_REFUSED_WILDCARD:	return "refused-wildcard";
@@ -134,7 +141,7 @@ static const char *ft_mr_state_text(enum ft_mr_state state)
 
 static bool ft_mr_refusal(enum ft_mr_state state)
 {
-	return state >= FT_MR_REFUSED_TABLE;
+	return state >= FT_MR_REFUSED_PAUSED;
 }
 
 /* One VIF, mirrored from the chain rather than read out of ipmr.
@@ -166,6 +173,12 @@ struct ft_mr_event {
 };
 
 static LIST_HEAD(ft_mr_groups);
+/* The groups by the MFC entry each follows, which every event of the chain
+ * and every entry a resync replays is looked up by. Walking every group for
+ * each, as many as both families follow, made a resync of a family past its
+ * cap a walk of all of them per entry the kernel has, under RTNL (A467). */
+#define FT_MR_INDEX_BITS	10
+static DEFINE_HASHTABLE(ft_mr_index, FT_MR_INDEX_BITS);
 DEFINE_MUTEX(ft_mr_lock);
 static LIST_HEAD(ft_mr_queue);
 static DEFINE_SPINLOCK(ft_mr_queue_lock);
@@ -176,10 +189,19 @@ unsigned int ft_mr_count, ft_mr_installed;
  * stats interval, and one past what the hardware could hold buys nothing. An
  * MFC entry past it stays in software, counted in mroute_capped (each time
  * the chain or a resync offers it), and the families it was turned away in
- * (a bit each) are resynced once a group is freed, which picks it up if there
- * is room. */
+ * (a bit each) are resynced once a group of theirs is retired, at most once
+ * an interval, which picks it up if there is room (ft_mr_capped_room()). Only
+ * an entry of the default table is followed: it is the one table carried, so
+ * an entry of another takes no place and is never turned away.
+ * `ft_mr_followed` is what the cap counts, per family, kept by the worker
+ * alone, as the list is. */
 #define FT_MR_MAX_GROUPS	512
 static unsigned long ft_mr_capped;
+static unsigned int ft_mr_followed[2];
+/* When the worker last asked for a resync to pick up what the cap turned
+ * away; see ft_mr_capped_room(). */
+static unsigned long ft_mr_capped_resync_at;
+static bool ft_mr_capped_resynced;
 u64 ft_mr_capped_entries;
 unsigned int ft_mr_policy[2];
 u64 ft_mr_refused, ft_mr_install_errors, ft_mr_lost;
@@ -726,8 +748,6 @@ static enum ft_mr_state ft_mr_derive(struct ft_mr_group *g,
 
 	ASSERT_RTNL();
 	oifs[0] = '\0';
-	if (g->table != ft_mr_default_table(g->family))
-		return FT_MR_REFUSED_TABLE;
 	/* Every oif ipmr forwards the stream to, by the device it sends each
 	 * copy through: what has to be seen leaving by each before the group is
 	 * carried. Listed ahead of every other test, which the VIF mirror of
@@ -932,14 +952,45 @@ static bool ft_mr_plan_same(const struct ft_mr_group *g,
 
 /* ---- the chain, the queue and the worker ------------------------------- */
 
+/* The ft_mr_index key of the group following `mfc`: the entry's address, which
+ * the group's hold keeps from being reused, under the adapter's seed. */
+static u32 ft_mr_key(const struct mr_mfc *mfc)
+{
+	unsigned long p = (unsigned long)mfc;
+	u32 key[2] = { lower_32_bits(p), upper_32_bits(p) };
+
+	return jhash2(key, ARRAY_SIZE(key), ft_hash_seed);
+}
+
+/* The group following `mfc`, if any. Called with ft_mr_lock held. */
 static struct ft_mr_group *ft_mr_find(const struct mr_mfc *mfc)
 {
 	struct ft_mr_group *g;
 
-	list_for_each_entry(g, &ft_mr_groups, list)
+	hash_for_each_possible(ft_mr_index, g, index, ft_mr_key(mfc))
 		if (g->mfc == mfc)
 			return g;
 	return NULL;
+}
+
+/* Follow a new group: listed, indexed by its entry and counted in its family.
+ * Called with ft_mr_lock held. */
+static void ft_mr_link(struct ft_mr_group *g)
+{
+	list_add(&g->list, &ft_mr_groups);
+	hash_add(ft_mr_index, &g->index, ft_mr_key(g->mfc));
+	ft_mr_count++;
+	ft_mr_followed[ft_mr_idx(g->family)]++;
+}
+
+/* And stop following one: off the index and the counts, and onto `to`, for
+ * the caller to free it from. Called with ft_mr_lock held. */
+static void ft_mr_unlink(struct ft_mr_group *g, struct list_head *to)
+{
+	hash_del(&g->index);
+	list_move(&g->list, to);
+	ft_mr_count--;
+	ft_mr_followed[ft_mr_idx(g->family)]--;
 }
 
 static void ft_mr_dirty_family(u8 family)
@@ -1001,6 +1052,11 @@ static bool ft_mr_apply(struct ft_mr_event *ev)
 		break;
 	}
 
+	/* The one table carried, as for the VIFs: an entry of another is never
+	 * followed, so it neither takes a place nor counts as turned away. The
+	 * chain and a resync's dump already drop it (ft_mr_event_alloc()). */
+	if (ev->table != ft_mr_default_table(ev->family))
+		return true;
 	g = ft_mr_find(ev->mfc);
 	if (ev->event == FIB_EVENT_ENTRY_DEL) {
 		if (g) {
@@ -1010,11 +1066,7 @@ static bool ft_mr_apply(struct ft_mr_event *ev)
 		return true;
 	}
 	if (!g) {
-		unsigned int family_groups = 0;
-
-		list_for_each_entry(g, &ft_mr_groups, list)
-			family_groups += g->family == ev->family;
-		if (family_groups >= FT_MR_MAX_GROUPS) {
+		if (ft_mr_followed[idx] >= FT_MR_MAX_GROUPS) {
 			ft_mr_capped_entries++;
 			set_bit(idx, &ft_mr_capped);
 			return true;
@@ -1043,8 +1095,7 @@ static bool ft_mr_apply(struct ft_mr_event *ev)
 			g->src.ip = c->mfc_origin;
 			g->dst.ip = c->mfc_mcastgrp;
 		}
-		list_add(&g->list, &ft_mr_groups);
-		ft_mr_count++;
+		ft_mr_link(g);
 	}
 	/* The addresses are the rhashtable key and cannot change, so a
 	 * replace is a new parent or a new threshold set and both are read
@@ -1064,6 +1115,7 @@ static struct ft_mr_event *ft_mr_event_alloc(unsigned long event,
 	struct vif_entry_notifier_info *ven;
 	struct mfc_entry_notifier_info *men;
 	struct fib_rule_notifier_info *fri;
+	u8 family = info->family == RTNL_FAMILY_IP6MR ? AF_INET6 : AF_INET;
 	struct ft_mr_event *ev;
 
 	switch (event) {
@@ -1071,9 +1123,17 @@ static struct ft_mr_event *ft_mr_event_alloc(unsigned long event,
 	case FIB_EVENT_RULE_DEL:
 	case FIB_EVENT_VIF_ADD:
 	case FIB_EVENT_VIF_DEL:
+		break;
 	case FIB_EVENT_ENTRY_ADD:
 	case FIB_EVENT_ENTRY_REPLACE:
 	case FIB_EVENT_ENTRY_DEL:
+		/* An entry of a table other than the default one is never
+		 * followed (ft_mr_apply()), so nothing is allocated for it nor
+		 * its entry held: a resync's dump replays every table's under
+		 * RTNL. */
+		men = container_of(info, struct mfc_entry_notifier_info, info);
+		if (men->tb_id != ft_mr_default_table(family))
+			return NULL;
 		break;
 	default:
 		return NULL;
@@ -1082,7 +1142,7 @@ static struct ft_mr_event *ft_mr_event_alloc(unsigned long event,
 	if (!ev)
 		return ERR_PTR(-ENOMEM);
 	ev->event = event;
-	ev->family = info->family == RTNL_FAMILY_IP6MR ? AF_INET6 : AF_INET;
+	ev->family = family;
 	switch (event) {
 	case FIB_EVENT_RULE_ADD:
 	case FIB_EVENT_RULE_DEL:
@@ -1847,13 +1907,50 @@ static enum ft_mr_state ft_mr_record(struct ft_mr_group *g, struct cdx_mc_group 
 	return state;
 }
 
+/* Ask for a resync of each family that turned an entry away at its cap and
+ * has room again, which is what picks the entry up. The cap counts the groups
+ * a family follows, so room is a group of its own retired and its place not
+ * yet taken: a retirement in the other family, or a place the next live entry
+ * took before the worker looked, makes none. Only the worker applies entries,
+ * retires groups and asks, so it reads the counts without the lock.
+ *
+ * A resync dumps every entry the kernel has under RTNL, and a daemon expiring
+ * an entry per source retires a group as often as it likes, so one is asked
+ * for an FT_MR_STATS_INTERVAL at most -- the pace of the refresh, which
+ * already re-derives every group -- and the restarts a pending resync sends a
+ * run on only run the one asked for here. Room left waiting is asked for by
+ * the first run once the interval is out: the refresh wakes one each interval
+ * while a family stays capped, even with nothing followed (A467). */
+static void ft_mr_capped_room(void)
+{
+	unsigned long due = 0;
+	unsigned int idx;
+
+	if (READ_ONCE(ft_mr_stopping))
+		return;
+	for (idx = 0; idx < ARRAY_SIZE(ft_mr_followed); idx++)
+		if (test_bit(idx, &ft_mr_capped) &&
+		    ft_mr_followed[idx] < FT_MR_MAX_GROUPS)
+			__set_bit(idx, &due);
+	if (!due || (ft_mr_capped_resynced &&
+		     time_before(jiffies, ft_mr_capped_resync_at + FT_MR_STATS_INTERVAL)))
+		return;
+	ft_mr_capped_resync_at = jiffies;
+	ft_mr_capped_resynced = true;
+	for_each_set_bit(idx, &due, ARRAY_SIZE(ft_mr_followed)) {
+		clear_bit(idx, &ft_mr_capped);
+		set_bit(idx, &ft_mr_resync_pending);
+	}
+	schedule_work(&ft_mr_work);
+}
+
 static void ft_mr_work_fn(struct work_struct *work)
 {
+	unsigned int restarts = 0, applies = FT_MR_QUEUE_BUDGET, xt_seq, budget;
+	bool retiring, left, more = false, backlog = false;
 	struct ft_mr_group *g, *tmp;
 	struct ft_mr_event *ev;
-	unsigned int restarts = 0, xt_seq, budget;
 	unsigned long unresolved;
-	bool retiring, left, more = false;
 	LIST_HEAD(dead);
 
 	/* Registration may replay its dump after a sequence mismatch. Do not
@@ -1867,16 +1964,24 @@ static void ft_mr_work_fn(struct work_struct *work)
 	budget = 2 * READ_ONCE(ft_mr_count) + 8;
 again:
 	retiring = false;
-	/* 1. What the chain saw. */
+	/* 1. What the chain saw, up to FT_MR_QUEUE_BUDGET events a run --
+	 * across its restarts too. What is left is a backlog: the run goes on to
+	 * decide and retire with the mirror it has, and the next, which the end
+	 * of this one queues, applies the rest. */
 	for (;;) {
 		spin_lock_bh(&ft_mr_queue_lock);
-		ev = list_first_entry_or_null(&ft_mr_queue,
-					      struct ft_mr_event, list);
+		ev = NULL;
+		if (applies)
+			ev = list_first_entry_or_null(&ft_mr_queue,
+						      struct ft_mr_event, list);
+		else
+			backlog = !list_empty(&ft_mr_queue);
 		if (ev)
 			list_del(&ev->list);
 		spin_unlock_bh(&ft_mr_queue_lock);
 		if (!ev)
 			break;
+		applies--;
 		mutex_lock(&ft_mr_lock);
 		if (!ft_mr_stopping && !ft_mr_apply(ev))
 			ft_mr_lost_event(ev->family);
@@ -1956,8 +2061,7 @@ again:
 				break;
 			}
 			deletes += !!g->hw;
-			list_move(&g->list, &dead);
-			ft_mr_count--;
+			ft_mr_unlink(g, &dead);
 		}
 		mutex_unlock(&ft_mr_lock);
 		list_for_each_entry(g, &dead, list) {
@@ -1979,16 +2083,8 @@ again:
 		if (left)
 			cdx_ft_let_waiters();
 	}
-	/* Room again for an entry the cap turned away: the resync, at the top
-	 * of the next run, finds it. */
-	if (retiring && READ_ONCE(ft_mr_capped) && !READ_ONCE(ft_mr_stopping)) {
-		unsigned long capped = xchg(&ft_mr_capped, 0);
-		unsigned int idx;
-
-		for_each_set_bit(idx, &capped, 2)
-			set_bit(idx, &ft_mr_resync_pending);
-		schedule_work(&ft_mr_work);
-	}
+	/* Room again for an entry the cap turned away. */
+	ft_mr_capped_room();
 
 	/* 5. One group per pass: the transaction is dropped between each,
 	 * because ft_mr_lock is never held across taking it.
@@ -2012,6 +2108,7 @@ again:
 		bool added = false, counted = false, deleted = false;
 		bool touched = false, recorded = false;
 		struct cdx_ft_counters last;
+		unsigned int idx;
 		s64 changes = 0;
 		u8 retries = 0;
 		int rc = 0;
@@ -2067,9 +2164,19 @@ again:
 		 * was queued need not ask it, a VIF in another table or the
 		 * default rule for one. Bounded, so a chain that never falls
 		 * quiet delays a decision rather than preventing it; a removed
-		 * VIF is still answered then, by ft_mr_vif_dev(). */
+		 * VIF is still answered then, by ft_mr_vif_dev(). Once step 1
+		 * has left a backlog, nothing queued is waited for -- the mirror
+		 * is behind by more than any go back would apply, and the next
+		 * run applies it -- but a resync of the group's family still is,
+		 * unless this run tried one and failed: one the cap's room asked
+		 * for, or one an event lost meanwhile did. Decided with it
+		 * pending, the group would be refused and taken out of hardware
+		 * for a run (A467). */
+		idx = ft_mr_idx(target->family);
 		if (restarts < FT_MR_MAX_RESTARTS &&
-		    ft_mr_queue_behind(target, unresolved)) {
+		    (backlog ? test_bit(idx, &ft_mr_resync_pending) &&
+			       !test_bit(idx, &unresolved) :
+			       ft_mr_queue_behind(target, unresolved))) {
 			rtnl_unlock();
 			mutex_lock(&ft_mr_lock);
 			target->busy = false;
@@ -2079,7 +2186,7 @@ again:
 			restarts++;
 			goto again;
 		}
-		if (test_bit(ft_mr_idx(target->family), &ft_mr_resync_pending))
+		if (test_bit(idx, &ft_mr_resync_pending))
 			state = FT_MR_REFUSED_RESYNC;
 		else
 			state = retries >= FT_MR_MAX_RETRIES ?
@@ -2258,8 +2365,8 @@ again:
 			dev_put(put_in);
 	}
 
-	/* What the budget left undecided is the next run's. */
-	if (more && !READ_ONCE(ft_mr_stopping))
+	/* What the budgets left undecided or unapplied is the next run's. */
+	if ((more || backlog) && !READ_ONCE(ft_mr_stopping))
 		schedule_work(&ft_mr_work);
 
 	/* The forwarding check exists while a group is watched; the ruleset is
@@ -2280,8 +2387,10 @@ again:
 			mod_delayed_work(system_wq, &ft_mr_ruleset,
 					 FT_MR_RULESET_APPLYING);
 	}
-	if ((ft_mr_count || READ_ONCE(ft_mr_resync_pending)) &&
-	    !READ_ONCE(ft_mr_stopping))
+	/* And while a family stays capped, which ft_mr_capped_room() may have
+	 * left to a run an interval on. */
+	if ((ft_mr_count || READ_ONCE(ft_mr_resync_pending) ||
+	     READ_ONCE(ft_mr_capped)) && !READ_ONCE(ft_mr_stopping))
 		schedule_delayed_work(&ft_mr_stats, FT_MR_STATS_INTERVAL);
 }
 
@@ -2312,8 +2421,8 @@ static void ft_mr_stats_fn(struct work_struct *work)
 	}
 	mutex_unlock(&ft_mr_lock);
 	cdx_ft_end();
-	if ((ft_mr_count || READ_ONCE(ft_mr_resync_pending)) &&
-	    !READ_ONCE(ft_mr_stopping)) {
+	if ((ft_mr_count || READ_ONCE(ft_mr_resync_pending) ||
+	     READ_ONCE(ft_mr_capped)) && !READ_ONCE(ft_mr_stopping)) {
 		schedule_work(&ft_mr_work);
 		schedule_delayed_work(&ft_mr_stats, FT_MR_STATS_INTERVAL);
 	}
@@ -2366,6 +2475,7 @@ void ft_mr_exit(void)
 			cdx_mc_group_del(&g->hw);
 			cdx_ft_end();
 		}
+		hash_del(&g->index);
 		list_del(&g->list);
 		ft_mr_group_free(g);
 	}
@@ -2377,6 +2487,8 @@ void ft_mr_exit(void)
 			ft_mr_vif[idx][i].flags = 0;
 		}
 	ft_mr_count = 0;
+	memset(ft_mr_followed, 0, sizeof(ft_mr_followed));
+	ft_mr_capped = 0;
 	ft_mr_installed = 0;
 	ft_mr_policy[0] = 0;
 	ft_mr_policy[1] = 0;

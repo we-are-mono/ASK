@@ -104,7 +104,9 @@ opposite conclusion**: IPv4's is `RT_TABLE_DEFAULT`, 253, while IPv6's
 `RT6_TABLE_DFLT` is `#define`d to `RT6_TABLE_MAIN`, which is `RT_TABLE_MAIN`,
 **254** (`include/net/ip6_fib.h`, `include/uapi/linux/rtnetlink.h`). So a `table=`
 of 253 in an IPv4 row and 254 in an IPv6 one are both the default. An entry in
-any other table is `refused-table`.
+any other table is not followed at all: it has no row, takes none of the
+family's places under the cap and is never counted in `mroute_capped`, and the
+event for it is never even queued.
 
 **The global switch.** With multicast acceleration switched off -- the offload
 service does so when it stops or its policy is disabled; see
@@ -809,6 +811,30 @@ chain that never falls quiet delays decisions rather than preventing them.
 Past that, a mirrored device no longer registered in `init_net` is still read
 as the removed VIF it is, while a picked entry whose delete is still queued
 can be put in hardware for the one pass before the next run retires it.
+
+**What a writing daemon costs.** A daemon that writes an entry per source —
+`smcroute`'s wildcard routes, `pimd`, `igmpproxy` on upcalls from senders that
+vary their address — keeps the chain busy for as long as new sources arrive,
+and its expiry deletes them as fast. Each event finds its group in an index by
+the entry it follows, and the cap is a count per family, so an event costs the
+same however many groups are followed. One run applies at most
+`FT_MR_QUEUE_BUDGET` events — an add and a delete for every group both
+families may follow — and then decides and retires with the mirror it has,
+leaving the rest to the next run, which it queues; with such a backlog no pass
+goes back for what is queued, since no go back could catch up with it. So
+nothing queued for the picked group is waited for — its own entry's delete, or
+that of a VIF whose device is still registered, which `ft_mr_vif_dev()` cannot
+catch — and its copies can go to a removed VIF for one run, as they already
+could once a run's go backs were spent. A resync pending for its family is
+still gone back for, unless the run already tried it and failed: decided with
+it pending, the group would be refused and taken out of hardware for it. A
+family at its cap (`FT_MR_MAX_GROUPS`, 512) that turned an entry away is
+resynced once one of its own groups retires and leaves the place free, which
+is what picks the entry up. That resync dumps every entry the kernel holds
+under RTNL, so it is asked for at most once per `FT_MR_STATS_INTERVAL` (5 s),
+the go backs of a run included; room left waiting is asked for once the
+interval is out, the refresh waking the worker for it even with nothing
+followed (A467).
 
 One caller does take the transaction under RTNL: the egress drain a DSCP
 filter runs, under the RTNL `tc` took for it — RTNL then the transaction, the

@@ -81,12 +81,23 @@ struct cdx_mc_group { bool live; unsigned copies; struct net_device *in; s64 bui
 #define WARN_ON_ONCE(x) assert(!(x))
 struct cdx_ft_counters { u64 packets, bytes; };
 struct work_struct { bool queued; };
-#include "mroute_types.inc"
-/* The confirmation table's building blocks: hlist and RCU as a single thread
- * sees them, a grace period that only counts, and nftables' generation as a
- * field a case can move. */
+/* The confirmation table's building blocks, and the groups' index: hlist and
+ * RCU as a single thread sees them, a grace period that only counts, and
+ * nftables' generation as a field a case can move. */
 struct hlist_node { struct hlist_node *next, **pprev; };
 struct hlist_head { struct hlist_node *first; };
+#include "mroute_types.inc"
+/* hlist_del_init(): the groups a case links by hand are in no bucket. */
+static inline void hash_del(struct hlist_node *n)
+{
+    if (!n->pprev)
+        return;
+    *n->pprev = n->next;
+    if (n->next)
+        n->next->pprev = n->pprev;
+    n->next = NULL;
+    n->pprev = NULL;
+}
 struct rcu_head { int unused; };
 static void hlist_add_head_rcu(struct hlist_node *n, struct hlist_head *h)
 {
@@ -219,9 +230,14 @@ static bool ft_mr_ready;
 /* The `multicast` parameter both learners answer to, on at load. */
 static bool ft_mc_enabled = true;
 static unsigned long ft_mr_resync_pending;
-/* The families an entry was turned away in at the group cap. */
+/* The families an entry was turned away in at the group cap, the groups each
+ * follows, and when a resync last went to pick up what the cap turned away. */
 static unsigned long ft_mr_capped;
+static unsigned int ft_mr_followed[2];
+__attribute__((unused)) static unsigned long ft_mr_capped_resync_at;
+__attribute__((unused)) static bool ft_mr_capped_resynced;
 static void set_bit(unsigned n, unsigned long *p) { *p |= 1UL << n; }
+static inline void clear_bit(unsigned n, unsigned long *p) { *p &= ~(1UL << n); }
 #define for_each_set_bit(bit, addr, size) \
     for ((bit) = 0; (bit) < (size); (bit)++) if ((*(addr) >> (bit)) & 1)
 /* The ruleset's answer for a confirmed group, as nft_port_dependent() gives
@@ -822,6 +838,24 @@ static void ft_mr_confirm_sync(void)
 #include "mroute_refresh.inc"
 static void run(void)
 { ft_mr_work.queued = false; ft_mr_work_fn(&ft_mr_work); }
+/* A group the chain's add would have followed: listed and counted in its
+ * family. ft_mr_apply() is compiled in mroute_learner.c; here a case adds the
+ * group itself. */
+static void follow(struct ft_mr_group *g)
+{
+    list_add(&g->list, &ft_mr_groups);
+    ft_mr_count++;
+    ft_mr_followed[ft_mr_idx(g->family)]++;
+}
+/* The family counts as the list has them, after a case set them by hand. */
+static void recount(void)
+{
+    struct ft_mr_group *h;
+
+    memset(ft_mr_followed, 0, sizeof(ft_mr_followed));
+    list_for_each_entry(h, &ft_mr_groups, list)
+        ft_mr_followed[ft_mr_idx(h->family)]++;
+}
 static void refresh(void)
 {
     ft_mr_stats.queued = false;
@@ -865,8 +899,7 @@ int main(void)
     g->mfc = &cache;
     g->family = AF_INET;
     g->dirty = true;
-    list_add(&g->list, &ft_mr_groups);
-    ft_mr_count = 1;
+    follow(g);
     /* Initial provider enumeration may queue work before the learner is
      * published. No partial snapshot may reach the backend. */
     run();
@@ -1171,8 +1204,8 @@ int main(void)
         h->mfc = &other;
         h->family = AF_INET;
         h->dirty = true;
-        list_add(&h->list, &ft_mr_groups);
-        ft_mr_count = 2;
+        follow(h);
+        assert(ft_mr_count == 2);
         run();
         assert(h->state == FT_MR_UNCONFIRMED && h->watch && !h->watch->seen);
         seen(h, OIF_A);
@@ -2102,6 +2135,30 @@ int main(void)
     assert(!cache.mfc_flags && !ft_mr_count && !ft_mr_installed);
     assert(!ft_mr_watch_count[0] && !confirm_hooked[0]);
 
+    /* With nothing followed, a family whose cap turned an entry away, and
+     * whose resync the interval still holds back, is not forgotten: the
+     * refresh stays armed, and wakes the worker that asks for it once the
+     * interval is out (A467). */
+    {
+        unsigned s0 = resyncs;
+
+        assert(!ft_mr_followed[0] && !ft_mr_followed[1] && !ft_mr_capped);
+        set_bit(ft_mr_idx(AF_INET6), &ft_mr_capped);
+        ft_mr_capped_resync_at = jiffies;
+        ft_mr_capped_resynced = true;
+        ft_mr_stats.queued = false;
+        run();
+        assert(resyncs == s0 && !ft_mr_resync_pending && ft_mr_stats.queued);
+        jiffies += FT_MR_STATS_INTERVAL;
+        ft_mr_stats.queued = false;
+        ft_mr_work.queued = false;
+        ft_mr_stats_fn(&ft_mr_stats);
+        assert(ft_mr_work.queued && ft_mr_stats.queued);
+        run();
+        run();
+        assert(resyncs == s0 + 1 && !ft_mr_resync_pending && !ft_mr_capped);
+    }
+
     /* ---- IPv6 ------------------------------------------------------------
      *
      * The same admission for ip6mr's entries, in a table and a hook of the
@@ -2115,8 +2172,7 @@ int main(void)
     g->dst.all[0] = 0xff0e0000;
     g->dst.all[3] = 1;
     g->dirty = true;
-    list_add(&g->list, &ft_mr_groups);
-    ft_mr_count = 1;
+    follow(g);
     run();
     assert(!hardware.live && g->state == FT_MR_UNCONFIRMED);
     assert(confirm_hooked[1] && !confirm_hooked[0] && ft_mr_watch_count[1] == 1);
@@ -2257,6 +2313,135 @@ int main(void)
         assert(!lost_after_resync && resyncs == s0 + 2 && !ft_mr_resync_pending);
         assert(deletes == del0 && hardware.live && g->state == FT_MR_INSTALLED);
     }
+    /* ---- the cap's resyncs (A467) ----------------------------------------
+     *
+     * A family at its cap with an entry turned away is resynced once a
+     * retirement makes room in it, which is how the entry is picked up. A
+     * daemon expiring per-source entries retires groups as often as it
+     * likes, and each resync replays every entry the kernel has under RTNL:
+     * one is asked for an interval at most -- the restarts a run takes for a
+     * pending resync included -- and the room left waiting is asked for once
+     * the interval is out. The family is the installed group's, which each
+     * run picks and goes back for the pending resync with. */
+    {
+        static struct mr_mfc churned[8];
+        unsigned s0 = resyncs, fam = ft_mr_idx(g->family);
+
+        jiffies += FT_MR_STATS_INTERVAL;
+        for (unsigned i = 0; i < ARRAY_SIZE(churned); i++) {
+            struct ft_mr_group *h = calloc(1, sizeof(*h));
+
+            assert(h);
+            churned[i].refs = 1;
+            h->mfc = &churned[i];
+            h->family = g->family;
+            h->gone = true;
+            follow(h);
+            /* Full again, and the next source turned away. */
+            ft_mr_followed[fam] = FT_MR_MAX_GROUPS;
+            set_bit(fam, &ft_mr_capped);
+            g->dirty = true;
+            run();
+            assert(!churned[i].refs && !g->busy);
+        }
+        run();
+        assert(resyncs == s0 + 1);
+        assert(test_bit(fam, &ft_mr_capped) && !ft_mr_resync_pending);
+        assert(hardware.live && g->state == FT_MR_INSTALLED);
+        /* The room the last retirement made, asked for an interval on. */
+        jiffies += FT_MR_STATS_INTERVAL;
+        run();
+        run();
+        assert(resyncs == s0 + 2 && !ft_mr_capped && !ft_mr_resync_pending);
+        recount();
+    }
+    /* Room is the family's own: a group of the other family retiring makes
+     * none for the entry the cap turned away, nor does a slot the next
+     * source took before the worker looked. Neither asks for a resync. */
+    {
+        struct mr_mfc other_fam = { .refs = 1 };
+        struct ft_mr_group *h = calloc(1, sizeof(*h));
+        unsigned s0 = resyncs, fam = ft_mr_idx(g->family);
+
+        assert(h);
+        jiffies += FT_MR_STATS_INTERVAL;
+        h->mfc = &other_fam;
+        h->family = g->family == AF_INET ? AF_INET6 : AF_INET;
+        h->gone = true;
+        follow(h);
+        ft_mr_followed[fam] = FT_MR_MAX_GROUPS;
+        set_bit(fam, &ft_mr_capped);
+        g->dirty = true;
+        run();
+        run();
+        assert(!other_fam.refs && resyncs == s0 && test_bit(fam, &ft_mr_capped));
+        ft_mr_capped = 0;
+        recount();
+    }
+    /* A daemon writing faster than the worker applies (A467): one run takes
+     * FT_MR_QUEUE_BUDGET of what the chain queued, decides what it has to
+     * against a mirror it knows to be behind -- no restart could catch it
+     * up -- and queues the next run for the rest. */
+    {
+        unsigned a0 = applied, d0 = derives, n = 2 * FT_MR_QUEUE_BUDGET + 5;
+
+        for (unsigned i = 0; i < n; i++) {
+            struct ft_mr_event *e = calloc(1, sizeof(*e));
+
+            assert(e);
+            e->family = AF_INET;
+            e->event = FIB_EVENT_VIF_DEL;
+            e->table = 100;
+            list_add_tail(&e->list, &ft_mr_queue);
+        }
+        g->dirty = true;
+        run();
+        assert(applied - a0 == FT_MR_QUEUE_BUDGET);
+        assert(!list_empty(&ft_mr_queue) && ft_mr_work.queued);
+        assert(derives == d0 + 1 && !g->dirty && !g->busy);
+        run();
+        assert(applied - a0 == 2 * FT_MR_QUEUE_BUDGET && ft_mr_work.queued);
+        run();
+        assert(applied - a0 == n && list_empty(&ft_mr_queue));
+        assert(hardware.live && g->state == FT_MR_INSTALLED);
+    }
+    /* A backlog sends no pass back for what is queued, but a resync of the
+     * picked group's family still is gone back for: one the cap's room asked
+     * for in this run, or one an event lost while the worker waited asks
+     * for. Decided with it pending, the group would be refused for it and
+     * taken out of hardware for a run -- every installed group of a capped
+     * family, each interval, under a daemon writing past the budget. */
+    for (unsigned lost = 0; lost < 2; lost++) {
+        unsigned s0 = resyncs, del0 = deletes, fam = ft_mr_idx(g->family);
+
+        jiffies += FT_MR_STATS_INTERVAL;
+        for (unsigned i = 0; i < 2 * FT_MR_QUEUE_BUDGET; i++) {
+            struct ft_mr_event *e = calloc(1, sizeof(*e));
+
+            assert(e);
+            e->family = AF_INET;
+            e->event = FIB_EVENT_VIF_DEL;
+            e->table = 100;
+            list_add_tail(&e->list, &ft_mr_queue);
+        }
+        if (lost) {
+            speech = SPEAK_LOST;
+            speak_while_waiting = 1;
+        } else {
+            ft_mr_followed[fam] = FT_MR_MAX_GROUPS - 1;
+            set_bit(fam, &ft_mr_capped);
+        }
+        g->dirty = true;
+        run();
+        speech = SPEAK_VIF;
+        assert(!speak_while_waiting && !list_empty(&ft_mr_queue));
+        assert(resyncs == s0 + 1 && !ft_mr_resync_pending && !ft_mr_capped);
+        assert(deletes == del0 && hardware.live && g->offloaded);
+        assert(g->state == FT_MR_INSTALLED && !g->dirty && !g->busy);
+        while (!list_empty(&ft_mr_queue))
+            run();
+        recount();
+    }
     /* Multicast acceleration switched off: the group is refused as paused
      * and its entry comes out; back on, it is carried again at once, its
      * confirmations kept. The switch is checked again inside the transaction,
@@ -2338,8 +2523,7 @@ int main(void)
     g->dst.all[0] = 0xff0e0000;
     g->dst.all[3] = 1;
     g->dirty = true;
-    list_add(&g->list, &ft_mr_groups);
-    ft_mr_count = 1;
+    follow(g);
     run();
     assert(g->state == FT_MR_UNCONFIRMED);
     seen(g, OIF_A);
@@ -2363,6 +2547,7 @@ int main(void)
     assert(!hardware.live && !cache.refs && !cache.mfc_flags);
     assert(!input.refs && !output[0].refs && !output[1].refs);
     assert(!ft_mr_count && !ft_mr_installed);
+    assert(!ft_mr_followed[0] && !ft_mr_followed[1]);
     assert(ft_mr_groups.next == &ft_mr_groups);
     puts("routed refresh, failure fallback, retry and teardown scenarios passed");
     return 0;
