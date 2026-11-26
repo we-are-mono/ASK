@@ -1334,6 +1334,18 @@ static int apply_l2_encap(struct ins_entry_info *info, const struct cdx_l2_encap
 {
 	struct dpa_l2hdr_info *l2_info = &info->l2_info;
 
+	/* The bound is the description's arrays, not the ingress strip's. The
+	 * STRIP_ALL_VLAN_HDRS parameter validates MAX_VLAN_PER_FLOW (2) ids
+	 * and insert_remove_vlan_hm() writes one per ingress tag: a third and
+	 * fourth would overwrite the statistics word written before them, a
+	 * fifth and sixth the flags -- all inside the parameter, but a strip
+	 * that checks two tags and counts through a pointer made of tag ids.
+	 * No caller can pass one. Every ingress stack here is a rule's or a
+	 * group's, refused past CDX_FT_VLAN_MAX (2, pinned to
+	 * NF_FLOW_TABLE_ENCAP_MAX) by cdx_ft_add(), cdx_ft_l2_add() and
+	 * cdx_mc_check(); a listener names egress tags only, and the interface
+	 * walk none at all. Raising that bound needs this one to become the
+	 * strip's. */
 	if (encap->num_ingress > DPA_CLS_HM_MAX_VLANs ||
 	    encap->num_egress > DPA_CLS_HM_MAX_VLANs) {
 		DPA_ERROR("%s::encapsulation deeper than the hardware supports\n", __func__);
