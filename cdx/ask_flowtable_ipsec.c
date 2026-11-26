@@ -3038,8 +3038,21 @@ static void ft_xdo_state_delete(CDX_XDO_DEV(dev) struct xfrm_state *x)
 }
 
 /* Nothing left to do: delete has already queued the hardware retirement, and
- * the handle it took is gone. This exists so the core has something to call
- * and so a state that somehow reaches free still un-owns its SA.
+ * the handle it took is gone.
+ *
+ * The core calls delete before free for every state this accepted, on both
+ * lines: __xfrm_state_delete(), xfrm_add_sa()'s failed add or update, the
+ * state xfrm_state_update() merges away, xfrm_state_find()'s discarded
+ * candidate, xfrm_dev_state_flush() and, on 6.18, xfrm_state_migrate()'s
+ * failed add all reach xfrm_dev_state_delete() first, and a state whose
+ * xdo_dev_state_add() failed reaches neither. The one way to free unannounced
+ * is 6.18's xfrm_state_construct(), whose mode user_init can fail after the
+ * add -- and only IPTFS has one, a mode ft_xdo_state_add() refuses. An acquire
+ * placeholder is accepted without a handle. So a handle still set here means
+ * the core changed, and the WARN is there to say so: its SA would still be on
+ * ft_ipsec_owned, where the accounting pass and the inbound pairing read the
+ * state this call is about to see freed, and ft_xdo_state_delete() is what
+ * would take it off.
  */
 static void ft_xdo_state_free(CDX_XDO_DEV(dev) struct xfrm_state *x)
 {
