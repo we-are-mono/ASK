@@ -8876,6 +8876,20 @@ static void test_dependency_changes(void)
     assert(!changes_matched());
     assert(!ft_changes.routes[0] && !ft_changes.routes[1] && !ft_changes.policies &&
            !ft_changes.any_policy && !ft_changes.every);
+    /* A policy with an if_id selects no admissible direction (A463): however
+     * many of them change, none is noted, none fills the set into any
+     * policy, and none queues a run. */
+    {
+        struct xfrm_policy xfrmi = pol;
+
+        xfrmi.if_id = 7;
+        work_queued_retire = false;
+        for (unsigned p = 0; p <= FT_POLICY_CHANGES; p++) {
+            xfrmi.selector.daddr.ip = htonl(0xcb007100 + p);
+            ft_policy_changed(&xfrmi);
+        }
+        assert(!ft_changes.policies && !ft_changes.any_policy && !work_queued_retire);
+    }
 
     /* Past its room a family's set merges the two neighbours sharing the
      * longest prefix: one /24 past 256 noted ones of 172.16/16 merges
