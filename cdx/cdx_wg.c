@@ -1367,6 +1367,18 @@ static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	ether_addr_copy(data + ETH_ALEN, x.h_source);
 	((struct ethhdr *)data)->h_proto = htons(ETH_P_IP);
 	tfd = *fd;
+	/* The 9-bit field holds it: the new Ethernet header starts 44 bytes past
+	 * the received frame's (its outer IPv4 header, options refused above,
+	 * UDP and the message header, less the 14 bytes written over them), so
+	 * any receive headroom up to 467 bytes fits. The board's is 256: the
+	 * private area with fsl_fm_rx_extra_headroom's default 64, the parse,
+	 * time stamp and hash results, and the 96 bytes of manip space its
+	 * device tree's buffer-layout asks for, at its 64-byte alignment; so
+	 * 300. At that alignment no layout above 448 works: the port's buffer
+	 * start margin and the FD's offset are 9-bit fields too, and past them
+	 * the port's own receive breaks first. A layout landing between 468 and
+	 * 511, at a finer alignment, has to send these frames up the stack
+	 * instead. */
 	tfd.offset = data - vaddr;
 	tfd.length20 = ilen + ETH_HLEN;
 	tfd.cmd = 0;
@@ -1980,7 +1992,18 @@ static void cdx_wg_steers_stats(const struct net_device *wg,
  * egress port returns the buffer to it after transmission, as it does for a
  * frame the classifier forwards; the pool's per-CPU count is therefore left
  * alone. Returns false, with the frame untouched, for anything the seal
- * declines. */
+ * declines.
+ *
+ * A contiguous frame only: the seal reads and rewrites the frame as one
+ * buffer and the FD goes on with its format, so a scatter/gather frame's
+ * table would be sealed as if it were the frame and the port would then
+ * read its rewritten entries as buffers. None is expected -- only Ethernet
+ * ports' entries enqueue to a seal queue (no offline port's,
+ * create_enque_hm()), a port's receive buffer holds the largest frame it
+ * accepts (FSL_DPAA_ETH_JUMBO_FRAME, on a part without erratum A050385),
+ * and the fragmenter writes each fragment into one buffer of that size --
+ * but one is declined, as the receive side declines one before its raw
+ * forward, and cdx_wg_seal_slow() drops it, counted. */
 static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 			struct dpa_bp *dpa_bp, const struct qm_fd *in)
 {
@@ -1992,7 +2015,7 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 	struct qman_fq *fq;
 	int err;
 
-	if (unlikely(!o))
+	if (unlikely(!o || in->format != qm_fd_contig))
 		return false;
 	err = o->seal(dev, cdx_wg_can_tx, cdx_wg_may_send, phys_to_virt(qm_fd_addr(in)),
 		      dpa_fd_offset(in), dpa_fd_length(in), dpa_bp->size, &tx);
@@ -2011,6 +2034,8 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 	if (err)
 		return false;
 	cdx_wg_steer_note(dev, &tx);
+	/* Below the frame's own offset (the outer header goes in front of the
+	 * Ethernet header it replaces), so the 9-bit field holds it. */
 	fd.offset = tx.off;
 	fd.length20 = tx.len;
 	fd.cmd = 0;
