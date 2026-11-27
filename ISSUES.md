@@ -213,6 +213,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A491 — WireGuard's fast-path AEAD self-test never ran its general-register branch past 128 bytes.** It now runs
+  both at every length, never takes one it could not run, and zeroes the computed tag and tail (_:/^wireguard: test both/_).
+
 - [x] **A490 — any user could hold up cdx's batched jobs by reading `/proc/cdx_wireguard` in a loop.** Its read takes
   the transaction, so each batch waited its 100 ms for the reader; now mode 0400 (_:/^cdx, wireguard: make the device counters root's/_).
 

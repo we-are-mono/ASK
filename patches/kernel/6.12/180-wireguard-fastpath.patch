@@ -39,7 +39,9 @@ Offload entry points (include/net/wg_fastpath.h):
   section a message, the Poly1305 key from the first five-block ChaCha
   call, and in none at 128 bytes or less (ACKs); arm64 exports
   chacha_4block_xor_neon and a poly1305_blocks_arm64() wrapper for it.
-  A boot self-test against the library guards it.
+  A boot self-test runs the NEON and the general-register branch
+  against the library at every length; one it could not run is
+  never taken. Neither leaves key, keystream or tag on the stack.
 - The seal's header template holds its device with no NETDEV_UNREGISTER
   release, so the caller's can_tx admits only devices never unregistered.
 - wg_fastpath_seal() asks its caller of every packet, with the outer
@@ -57,7 +59,7 @@ Offload entry points (include/net/wg_fastpath.h):
  drivers/net/wireguard/allowedips.c    |  35 ++
  drivers/net/wireguard/allowedips.h    |   5 +
  drivers/net/wireguard/device.c        |   8 +
- drivers/net/wireguard/fastpath.c      | 660 ++++++++++++++++++++++++++
+ drivers/net/wireguard/fastpath.c      | 711 ++++++++++++++++++++++++++
  drivers/net/wireguard/main.c          |   1 +
  drivers/net/wireguard/netlink.c       |   6 +-
  drivers/net/wireguard/peer.c          |  18 +-
@@ -71,9 +73,9 @@ Offload entry points (include/net/wg_fastpath.h):
  include/crypto/poly1305.h             |   3 +
  include/net/netfilter/nf_flow_table.h |  22 +
  include/net/wg_fastpath.h             |  91 ++++
- net/netfilter/nf_flow_table_inet.c    |  54 +++
+ net/netfilter/nf_flow_table_inet.c    |  54 ++
  net/netfilter/nf_flow_table_ip.c      |  99 ++++
- 22 files changed, 1200 insertions(+), 26 deletions(-)
+ 22 files changed, 1251 insertions(+), 26 deletions(-)
  create mode 100644 drivers/net/wireguard/fastpath.c
  create mode 100644 include/net/wg_fastpath.h
 
@@ -216,10 +218,10 @@ index 055ea38771568..8610fa9ce7c3e 100644
  	.ndo_stop		= wg_stop,
 diff --git a/drivers/net/wireguard/fastpath.c b/drivers/net/wireguard/fastpath.c
 new file mode 100644
-index 0000000000000..0b7fc884df76f
+index 0000000000000..ae98ee4e19123
 --- /dev/null
 +++ b/drivers/net/wireguard/fastpath.c
-@@ -0,0 +1,660 @@
+@@ -0,0 +1,711 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Seal a forwarded IPv4 packet for its peer in place, in the buffer a NIC
@@ -271,8 +273,28 @@ index 0000000000000..0b7fc884df76f
 + * ones run ChaCha and Poly1305 on general registers and open none. */
 +#define WG_FP_NEON_MIN 128
 +
-+/* Set once wg_fastpath_init()'s self-test has matched the library. */
++/* Set once wg_fastpath_init()'s self-test has matched the library: the
++ * general-register branch, and the NEON one where the self-test could run
++ * it. A branch it did not run is never taken. */
 +static bool wg_fp_aead_ready __read_mostly;
++static bool wg_fp_neon_ready __read_mostly;
++
++/* XOR @len bytes at @data with ChaCha20's keystream on general registers, as
++ * the library's generic fallback does. */
++static void wg_fp_chacha_generic(u32 *state, u8 *data, unsigned int len)
++{
++	u8 stream[CHACHA_BLOCK_SIZE] __aligned(sizeof(long));
++	unsigned int n;
++
++	while (len) {
++		n = min(len, CHACHA_BLOCK_SIZE);
++		chacha_block_generic(state, stream, 20);
++		crypto_xor(data, stream, n);
++		data += n;
++		len -= n;
++	}
++	memzero_explicit(stream, sizeof(stream));
++}
 +
 +/* XOR @len bytes at @data with the keystream from block 1 on: @ks holds
 + * blocks 1 to 4 after a NEON start, @state the rest. */
@@ -281,7 +303,7 @@ index 0000000000000..0b7fc884df76f
 +	unsigned int n;
 +
 +	if (!neon) {
-+		chacha_crypt_generic(state, data, data, len, 20);
++		wg_fp_chacha_generic(state, data, len);
 +		return;
 +	}
 +	n = min(len, 4 * CHACHA_BLOCK_SIZE);
@@ -297,7 +319,7 @@ index 0000000000000..0b7fc884df76f
 +		len -= n;
 +	}
 +	if (len)
-+		chacha_crypt_generic(state, data, data, len, 20);
++		wg_fp_chacha_generic(state, data, len);
 +}
 +
 +/*
@@ -307,14 +329,17 @@ index 0000000000000..0b7fc884df76f
 + * block taken from the first five-block ChaCha call rather than a scalar
 + * one of its own, and no NEON section for short messages. @len is the
 + * plaintext's; the tag follows it. Opening checks the tag before a byte is
-+ * written. Returns false only for a bad tag.
++ * written. Returns false only for a bad tag. On NEON when @neon, which the
++ * caller has seen is usable; else on general registers. Nothing of the key,
++ * the keystream or a tag is left on the stack: the tag computed to check a
++ * forged one is that forgery's valid tag.
 + */
-+static bool wg_fp_aead(u8 *data, unsigned int len, u64 nonce,
-+		       const u8 key[CHACHA20POLY1305_KEY_SIZE], bool seal)
++static bool wg_fp_aead_branch(u8 *data, unsigned int len, u64 nonce,
++			      const u8 key[CHACHA20POLY1305_KEY_SIZE], bool seal,
++			      bool neon)
 +{
 +	const u8 *zero = page_address(ZERO_PAGE(0));
 +	const unsigned int full = round_down(len, POLY1305_BLOCK_SIZE);
-+	const bool neon = len > WG_FP_NEON_MIN && crypto_simd_usable();
 +	__le64 lens[2] = { 0, cpu_to_le64(len) }, iv[2] = { 0, cpu_to_le64(nonce) };
 +	u8 ks[5 * CHACHA_BLOCK_SIZE], tail[POLY1305_BLOCK_SIZE], mac[POLY1305_DIGEST_SIZE];
 +	u32 state[CHACHA_STATE_WORDS], k[CHACHA_KEY_SIZE / sizeof(u32)];
@@ -331,7 +356,7 @@ index 0000000000000..0b7fc884df76f
 +		chacha_4block_xor_neon(state, ks, zero, 20, sizeof(ks));
 +		state[12] += 5;
 +	} else {
-+		chacha_crypt_generic(state, ks, zero, CHACHA_BLOCK_SIZE, 20);
++		chacha_block_generic(state, ks, 20);
 +	}
 +	poly1305_init_arch(&poly, ks);
 +	if (seal)
@@ -353,13 +378,54 @@ index 0000000000000..0b7fc884df76f
 +	if (neon)
 +		kernel_neon_end();
 +	memzero_explicit(ks, sizeof(ks));
++	memzero_explicit(tail, sizeof(tail));
++	memzero_explicit(mac, sizeof(mac));
 +	memzero_explicit(state, sizeof(state));
 +	memzero_explicit(k, sizeof(k));
 +	return ok;
 +}
 +
-+/* Every branch of wg_fp_aead() against the library, both ways, and a forged
-+ * tag; the fast path keeps the library's calls unless it all matches. */
++/* NEON for a message longer than WG_FP_NEON_MIN where it is usable, once the
++ * self-test has run that branch; general registers otherwise -- in a hard
++ * interrupt or with interrupts off, a message of any length. */
++static bool wg_fp_aead(u8 *data, unsigned int len, u64 nonce,
++		       const u8 key[CHACHA20POLY1305_KEY_SIZE], bool seal)
++{
++	return wg_fp_aead_branch(data, len, nonce, key, seal,
++				 len > WG_FP_NEON_MIN && wg_fp_neon_ready &&
++				 crypto_simd_usable());
++}
++
++/* One message of @len through one branch against the library, both ways,
++ * and a forged tag, which is refused and leaves the ciphertext as it was. */
++static bool __init wg_fp_aead_test(u8 *a, u8 *b, u8 *c, unsigned int len,
++				   unsigned int forge, bool neon)
++{
++	u8 key[CHACHA20POLY1305_KEY_SIZE];
++	u64 nonce = get_random_u64();
++	bool ok;
++
++	get_random_bytes(key, sizeof(key));
++	get_random_bytes(a, len);
++	memcpy(b, a, len);
++	memcpy(c, a, len);
++	chacha20poly1305_encrypt(a, a, len, NULL, 0, nonce, key);
++	ok = wg_fp_aead_branch(b, len, nonce, key, true, neon) &&
++	     !memcmp(a, b, len + POLY1305_DIGEST_SIZE) &&
++	     wg_fp_aead_branch(b, len, nonce, key, false, neon) && !memcmp(b, c, len);
++	a[len + forge % POLY1305_DIGEST_SIZE] ^= 1;
++	memcpy(b, a, len + POLY1305_DIGEST_SIZE);
++	ok = ok && !wg_fp_aead_branch(b, len, nonce, key, false, neon) &&
++	     !memcmp(a, b, len + POLY1305_DIGEST_SIZE);
++	memzero_explicit(key, sizeof(key));
++	return ok;
++}
++
++/* Both branches of wg_fp_aead() at every length, each against the library:
++ * general registers run any message where NEON is unusable, so the length
++ * that picks a branch does not pick what is tested. NEON is tested where
++ * this runs with it usable, process context at boot; the fast path keeps
++ * the library's calls unless everything tested matches. */
 +void __init wg_fastpath_init(void)
 +{
 +	static const u16 lens[] __initconst = {
@@ -367,45 +433,32 @@ index 0000000000000..0b7fc884df76f
 +		257, 300, 319, 320, 321, 383, 384, 385, 447, 448, 449, 576, 577,
 +		1280, 1419, 1420, 1424, 1500, 8960, 9000,
 +	};
-+	u8 key[CHACHA20POLY1305_KEY_SIZE], *a, *b, *c;
 +	const unsigned int max = 9000 + POLY1305_DIGEST_SIZE;
-+	unsigned int i, len;
++	const bool neon = crypto_simd_usable();
++	unsigned int i;
 +	bool ok = true;
-+	u64 nonce;
++	u8 *a, *b, *c;
 +
 +	if (!cpu_have_named_feature(ASIMD))
 +		return;
 +	a = kmalloc(max, GFP_KERNEL);
 +	b = kmalloc(max, GFP_KERNEL);
 +	c = kmalloc(max, GFP_KERNEL);
-+	for (i = 0; ok && a && b && c && i < ARRAY_SIZE(lens); i++) {
-+		len = lens[i];
-+		get_random_bytes(key, sizeof(key));
-+		nonce = get_random_u64();
-+		get_random_bytes(a, len);
-+		memcpy(b, a, len);
-+		memcpy(c, a, len);
-+		chacha20poly1305_encrypt(a, a, len, NULL, 0, nonce, key);
-+		ok = wg_fp_aead(b, len, nonce, key, true) &&
-+		     !memcmp(a, b, len + POLY1305_DIGEST_SIZE) &&
-+		     wg_fp_aead(b, len, nonce, key, false) && !memcmp(b, c, len);
-+		/* A forged tag is refused and leaves the ciphertext as it was. */
-+		a[len + i % POLY1305_DIGEST_SIZE] ^= 1;
-+		memcpy(b, a, len + POLY1305_DIGEST_SIZE);
-+		ok = ok && !wg_fp_aead(b, len, nonce, key, false) &&
-+		     !memcmp(a, b, len + POLY1305_DIGEST_SIZE);
-+	}
++	for (i = 0; ok && a && b && c && i < ARRAY_SIZE(lens); i++)
++		ok = wg_fp_aead_test(a, b, c, lens[i], i, false) &&
++		     (!neon || wg_fp_aead_test(a, b, c, lens[i], i, true));
 +	/* A mismatch warns, as a failed crypto self-test does (alg_test()). */
-+	if (ok && a && b && c)
++	if (ok && a && b && c) {
++		wg_fp_neon_ready = neon;
 +		wg_fp_aead_ready = true;
-+	else if (!ok)
++	} else if (!ok) {
 +		WARN(1, "wireguard: fast path AEAD self-test failed; using the library's\n");
-+	else
++	} else {
 +		pr_err("wireguard: fast path AEAD self-test could not allocate; using the library's\n");
++	}
 +	kfree(a);
 +	kfree(b);
 +	kfree(c);
-+	memzero_explicit(key, sizeof(key));
 +}
 +#else
 +#define wg_fp_aead_ready false
