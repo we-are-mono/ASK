@@ -2464,7 +2464,10 @@ int cdx_wg_init(void)
 	rc = register_netdevice_notifier(&cdx_wg_netdev_nb);
 	if (rc)
 		goto err_rx_cgr;
-	if (!proc_create_single("cdx_wireguard", 0444, NULL, cdx_wg_show))
+	/* Root's only, as /proc/ask_flowtable/ is: a reader on a loop keeps a
+	 * waiter on the transaction, and every batched job then waits out
+	 * cdx_ft_let_waiters()' bound between all its batches. */
+	if (!proc_create_single("cdx_wireguard", 0400, NULL, cdx_wg_show))
 		pr_warn("cdx: /proc/cdx_wireguard not created\n");
 	WRITE_ONCE(cdx_wg_ready, true);
 	register_cdx_deinit_func(cdx_wg_exit);

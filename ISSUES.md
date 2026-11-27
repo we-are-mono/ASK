@@ -213,6 +213,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A490 — any user could hold up cdx's batched jobs by reading `/proc/cdx_wireguard` in a loop.** Its read takes
+  the transaction, so each batch waited its 100 ms for the reader; now mode 0400 (_:/^cdx, wireguard: make the device counters root's/_).
+
 - [x] **A485 — an HTB rate or ceil CEETM cannot hold was shaped at what was left of it.** Past ~16 Gbit/s the token
   rate's 11 bits narrowed it (20gbit shaped ~3.6), past 2^61 B/s `* 8` wrapped; both refused (_:/^cdx: refuse an HTB rate/_).
 

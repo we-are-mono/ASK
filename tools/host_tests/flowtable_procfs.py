@@ -130,6 +130,82 @@ def test_qos_rows_and_the_class_width():
     assert '"%06x"' in function(source, "ft_qos_class_row")
 
 
+# How far a read is followed for the transaction: from the function a file's
+# read runs -- its show, or what its operations table names, which counts for
+# nothing -- through the helpers that calls.
+READ_DEPTH = 8
+TRANSACTION = re.compile(r"\bcdx_ft_begin\(|mutex_lock\(&cdx_info->ctrl\.mutex\)")
+DEFINITION = re.compile(r"^(static )?(?:inline )?(?:const )?(?:struct (?:proc_ops|seq_operations) "
+                        r"(\w+)\s*=\s*|\w[^\n;(]*\b(\w+)\([^;]*?\)\s*)\{", re.M)
+PROC_CREATE = re.compile(r"\bproc_create(?:_net)?(?:_single|_seq)?(?:_data|_private)?\(\s*([^,]+?)\s*,"
+                         r"\s*(\w+)\s*,\s*[^,]+,\s*&?(\w+)")
+
+
+def _definitions(cdx):
+    """cdx's definitions -- functions, and the proc_ops and seq_operations
+    tables -- as each file sees them: its own first, then another file's
+    that is not static, and a header's from every file."""
+    sources = {path.name: re.sub(r"/\*.*?\*/", "", path.read_text(), flags=re.S)
+               for path in sorted(cdx.glob("*.[ch]"))}
+    local, shared = {}, {}
+    for file, source in sources.items():
+        for match in DEFINITION.finditer(source):
+            end, depth = match.end(), 1
+            while depth:
+                depth += (source[end] == "{") - (source[end] == "}")
+                end += 1
+            name = match.group(2) or match.group(3)
+            entry = (file, source[match.start():end], bool(match.group(2)))
+            local.setdefault(file, {}).setdefault(name, entry)
+            if file.endswith(".h") or not match.group(1):
+                shared.setdefault(name, entry)
+    return sources, local, shared
+
+
+def _takes_transaction(local, shared, file, name):
+    """Whether a read that runs `name`, as `file` names it, takes the CDX
+    transaction within READ_DEPTH calls. A function is looked at again when
+    a shorter way reaches it, which leaves it more depth to go."""
+    best, todo = {}, [(file, name, READ_DEPTH)]
+    while todo:
+        file, name, depth = todo.pop()
+        found = local.get(file, {}).get(name) or shared.get(name)
+        if not found or best.get((found[0], name), 0) >= depth:
+            continue
+        where, body, table = found
+        best[(where, name)] = depth
+        if TRANSACTION.search(body):
+            return True
+        if table or depth > 1:
+            todo += [(where, callee, depth if table else depth - 1)
+                     for callee in dict.fromkeys(re.findall(r"\b(\w+)\b", body)) if callee != name]
+    return False
+
+
+def _transaction_reads(cdx):
+    """Every procfs file cdx and the adapter create whose read takes the
+    transaction, as (name, mode)."""
+    sources, local, shared = _definitions(cdx)
+    created = [(file, *made) for file, source in sources.items() if file.endswith(".c")
+               for made in PROC_CREATE.findall(source)]
+    assert any(name == '"cdx_wireguard"' for _, name, _, _ in created), created
+    return [(name, mode) for file, name, mode, entry in created
+            if _takes_transaction(local, shared, file, entry)]
+
+
+def test_a_read_that_takes_the_transaction_is_root_only():
+    """Each read of a procfs file whose show takes the CDX transaction holds it
+    for as long as it renders, and a reader on a loop keeps a waiter on it
+    for good: every batched job (the stats pass, multicast and routed
+    retirement) then waits out cdx_ft_let_waiters()' bound between all its
+    batches. Such a file is root's to read, as /proc/ask_flowtable/ is."""
+    taking = _transaction_reads(ROOT / "cdx")
+    assert taking
+    for name, mode in taking:
+        assert re.fullmatch(r"0[0-7]{3}", mode), (name, mode)
+        assert not int(mode, 8) & 0o077, f"{name} is mode {mode}: its read takes the transaction"
+
+
 def test_flows_rows_are_documented():
     """Both families' flows rows print the fields the page lists, in its
     order."""
