@@ -3720,6 +3720,14 @@ int qman_ceetm_query_write_statistics(u16 cid, enum qm_dc_portal dcp_idx,
 }
 EXPORT_SYMBOL(qman_ceetm_query_write_statistics);
 
+/* Narrows without a word: a token rate's whole part is 11 bits (struct
+ * qm_ceetm_rate), so a rate of 2048 bytes or more per update period -- about
+ * 16.38 Gbit/s at the default CONFIG_QMAN_CEETM_UPDATE_PERIOD of 1000 ns --
+ * keeps only the low bits of its whole part. The shifts wrap further up:
+ * bps << 16 from 2^48, the second from PRES * 2^32 bps (over 10^13 there).
+ * A caller must bound the rate to the largest token rate first (cdx's
+ * ceetm_set_channel_rates() does, A485); the *_set_*_rate_bps() wrappers
+ * below have no caller. */
 int qman_ceetm_bps2tokenrate(u64 bps, struct qm_ceetm_rate *token_rate,
 							int rounding)
 {
