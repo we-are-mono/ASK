@@ -2807,6 +2807,28 @@ t_Error FM_PORT_ConfigExtBufPools(t_Handle h_FmPort, t_FmExtPools *p_FmExtPools)
     return E_OK;
 }
 
+t_Error FM_PORT_ConfigBufEndMargin(t_Handle h_FmPort, uint16_t endMargin)
+{
+    t_FmPort *p_FmPort = (t_FmPort*)h_FmPort;
+
+    SANITY_CHECK_RETURN_ERROR(p_FmPort, E_INVALID_HANDLE);
+    SANITY_CHECK_RETURN_ERROR(p_FmPort->p_FmPortDriverParam, E_INVALID_HANDLE);
+
+    if ((p_FmPort->portType != e_FM_PORT_TYPE_RX_10G)
+            && (p_FmPort->portType != e_FM_PORT_TYPE_RX))
+        RETURN_ERROR(MAJOR, E_INVALID_OPERATION,
+                     ("available for Rx ports only"));
+    if ((endMargin % OFFSET_UNITS) || (endMargin > MAX_EXT_BUFFER_OFFSET))
+        RETURN_ERROR(MAJOR, E_INVALID_VALUE,
+                     ("endMargin has to be a multiple of %d up to %d",
+                      OFFSET_UNITS, MAX_EXT_BUFFER_OFFSET));
+
+    /* FM_PORT_Init() works out the start margin, and keeps this. */
+    p_FmPort->p_FmPortDriverParam->bufMargins.endMargins = endMargin;
+
+    return E_OK;
+}
+
 t_Error FM_PORT_ConfigErrorsToDiscard(t_Handle h_FmPort,
                                       fmPortFrameErrSelect_t errs)
 {

@@ -34,6 +34,7 @@
 #define __DPA_H
 
 #include <linux/netdevice.h>
+#include <linux/if_vlan.h>	/* VLAN_HLEN */
 #include <linux/fsl_qman.h>	/* struct qman_fq */
 
 #include "fm_ext.h"
@@ -112,17 +113,65 @@ static inline void DPA_BUG_ON(bool cond)
 			 DPA_BP_RAW_SIZE_STD : DPA_BP_RAW_SIZE_JUMBO)
 #endif
 
-/* This is what FMan is ever allowed to use.
- * FMan-DMA requires 16-byte alignment for Rx buffers, but SKB_DATA_ALIGN is
- * even stronger (SMP_CACHE_BYTES-aligned), so we just get away with that,
- * via SKB_WITH_OVERHEAD(). We can't rely on netdev_alloc_frag() giving us
- * half-page-aligned buffers (can we?), so we reserve some more space
- * for start-of-buffer alignment.
+/* What FMan may write into a receive buffer of raw size @raw: all of it but
+ * the cache line ahead, which holds the back-pointer to the skb built on the
+ * buffer, and the skb's shared info behind. FMan-DMA requires 16-byte
+ * alignment for Rx buffers, but SKB_DATA_ALIGN is even stronger
+ * (SMP_CACHE_BYTES-aligned), so we just get away with that, via
+ * SKB_WITH_OVERHEAD().
  */
-#define dpa_bp_size(buffer_layout)	(SKB_WITH_OVERHEAD(DPA_BP_RAW_SIZE) - \
-						SMP_CACHE_BYTES)
+#define DPA_BP_SIZE(raw)	(SKB_WITH_OVERHEAD(raw) - SMP_CACHE_BYTES)
 /* We must ensure that skb_shinfo is always cacheline-aligned. */
 #define DPA_SKB_SIZE(size)	((size) & ~(SMP_CACHE_BYTES - 1))
+/* The raw size of a receive buffer FMan may write @size bytes of: what
+ * build_skb() is given for it (_dpa_bp_add_8_bufs()).
+ */
+#define DPA_BP_RAW(size)	(SMP_CACHE_BYTES + DPA_SKB_SIZE(size) + \
+				 SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
+
+/* The jumbo class's buffer size (dpa_priv_bp_probe()): the largest receive
+ * buffer, which holds whole the largest frame a port takes. SEC's output pool
+ * and the fragment pool take frames that large into one buffer, so they are
+ * this size too. With erratum A050385, or without the jumbo layout, it is the
+ * one class there is, of DPA_BP_RAW_SIZE_STD.
+ */
+#define dpa_bp_jumbo_size()	DPA_BP_SIZE(DPA_BP_RAW_SIZE)
+
+/* Bytes FMan leaves unwritten at the end of every buffer it receives a frame
+ * into, and reckons with as it picks the pool whose buffers hold the frame
+ * (dpaa_eth_init_rx_port()): every received frame has that much tailroom,
+ * whichever pool's buffer it is in. WireGuard's seal grows a frame where it
+ * lies by its padding to 16 bytes and its 16-byte tag, 31 bytes at most. A
+ * multiple of 16, as FMan takes it.
+ */
+#define DPA_BP_END_MARGIN	32
+
+/* The largest frame of a port at the standard MTU: 1500 bytes of payload, the
+ * Ethernet header, two VLAN tags and the FCS.
+ */
+#define DPA_STD_FRM_LEN		(ETH_DATA_LEN + ETH_HLEN + 2 * VLAN_HLEN + \
+				 ETH_FCS_LEN)
+
+/* The most receive pools a private port has (dpa_priv_bp_probe()). */
+#define DPA_PRIV_BP_MAX		2
+
+/* The standard class's buffer size (dpa_priv_bp_probe()): a frame of
+ * DPA_STD_FRM_LEN behind a port's receive headroom @headroom and ahead of the
+ * end margin, rounded up to what fills a page fragment cache's page evenly,
+ * which the buffers are carved from (_dpa_bp_add_8_bufs()). The board's
+ * 256-byte headroom gives 1,920 bytes: fourteen 2,304-byte buffers to the
+ * 32 KiB page, an skb built over one charged 2,560 bytes.
+ */
+static inline size_t dpa_bp_std_size(unsigned int headroom)
+{
+	unsigned int raw = DPA_BP_RAW(ALIGN(headroom + DPA_STD_FRM_LEN +
+					    DPA_BP_END_MARGIN,
+					    SMP_CACHE_BYTES));
+
+	raw = ALIGN_DOWN(PAGE_FRAG_CACHE_MAX_SIZE /
+			 (PAGE_FRAG_CACHE_MAX_SIZE / raw), SMP_CACHE_BYTES);
+	return DPA_BP_SIZE(raw);
+}
 
 /* Maximum size of a buffer for which recycling is allowed.
  * We need an upper limit such that forwarded skbs that get reallocated on Tx
@@ -322,6 +371,19 @@ struct dpa_bp {
 	 * for freeing of individual buffers taken from the pool
 	 */
 	void (*free_buf_cb)(void *addr);
+	/* A private port's receive pool: what each CPU seeded it with and has
+	 * not taken out since (dpaa_eth_refill_bpools()), counted once for
+	 * every private port, as they all receive into the same pools. NULL
+	 * for any other pool.
+	 */
+	int __percpu			*percpu_count;
+	/* A private port's receive pool: the frames each CPU received into a
+	 * larger pool than this one, which they fit (dpa_rx_spill()). FMan
+	 * takes a frame into a larger pool when this one has no buffer, so
+	 * the pool watch reads them as this pool's dry signal. NULL for any
+	 * other pool.
+	 */
+	unsigned long __percpu		*percpu_spill;
 };
 
 struct dpa_rx_errors {
@@ -371,9 +433,11 @@ struct dpa_percpu_priv_s {
 
 struct dpa_priv_s {
 	struct dpa_percpu_priv_s	__percpu *percpu_priv;
+	/* The port's receive pools, bp_count of them, in ascending order of
+	 * buffer size, as FMan is given them; a private port's are the ones
+	 * every private port shares (dpa_priv_bp_probe()).
+	 */
 	struct dpa_bp *dpa_bp;
-	/* current number of buffers in the bpool allotted to this CPU */
-	int __percpu *percpu_count;
 	/* Store here the needed Tx headroom for convenience and speed
 	 * (even though it can be computed based on the fields of buf_layout)
 	 */
@@ -447,18 +511,44 @@ struct fm_port_fqs {
 	struct dpa_fq *rx_errq;
 };
 
+/* The receive pool of @priv's that BMan pool @bpid is, or NULL: for a frame
+ * the port received, its own pool, the smallest whose buffers hold it, which
+ * FMan took its buffer from.
+ */
+static inline struct dpa_bp *dpa_priv_bp(const struct dpa_priv_s *priv,
+					 u8 bpid)
+{
+	size_t i;
 
+	for (i = 0; i < priv->bp_count; i++)
+		if (priv->dpa_bp[i].bpid == bpid)
+			return &priv->dpa_bp[i];
+	return NULL;
+}
+
+/* The count a buffer of @dpa_bp's moves as this CPU takes it out of the pool
+ * or puts it back: the pool's own per-CPU count, which every private port's
+ * receive pool keeps, or for any other pool the caller's @balance.
+ */
+static inline int *dpa_bp_count(const struct dpa_bp *dpa_bp, int *balance)
+{
+	return dpa_bp->percpu_count ? raw_cpu_ptr(dpa_bp->percpu_count) :
+				      balance;
+}
 
 int dpaa_eth_refill_bpools(struct dpa_bp *dpa_bp, int *count_ptr, int threshold);
 int dpaa_eth_reseed_bpool(struct dpa_bp *dpa_bp, int count);
 void dpa_pool_watch_add(struct dpa_priv_s *priv);
 void dpa_pool_watch_del(struct dpa_priv_s *priv);
 void dpa_pool_watch_stop(void);
-void dpa_pool_watch_stats(u64 *episodes, u64 *reseeded);
+void dpa_pool_watch_stats(const struct dpa_bp *bp, u64 *episodes,
+			  u64 *reseeded);
+u64 dpa_pool_spilled(const struct dpa_bp *bp);
 void __hot _dpa_rx(struct net_device *net_dev,
 		struct qman_portal *portal,
 		const struct dpa_priv_s *priv,
 		struct dpa_percpu_priv_s *percpu_priv,
+		struct dpa_bp *dpa_bp,
 		const struct qm_fd *fd,
 		u32 fqid,
 		int *count_ptr,
@@ -481,7 +571,7 @@ bool dpa_buf_is_recyclable(struct sk_buff *skb,
 #endif
 int __hot skb_to_contig_fd(struct dpa_priv_s *priv,
 			   struct sk_buff *skb, struct qm_fd *fd,
-			   int *count_ptr, int *offset);
+			   int *offset);
 int __hot skb_to_sg_fd(struct dpa_priv_s *priv,
 		       struct sk_buff *skb, struct qm_fd *fd);
 int __cold __attribute__((nonnull))
@@ -526,6 +616,38 @@ static inline ssize_t __must_check __attribute__((nonnull))
 dpa_fd_offset(const struct qm_fd *fd)
 {
 	return fd->offset;
+}
+
+/* FMan takes a frame into the smallest of the port's pools whose buffers hold
+ * it whole, its start margin, the frame and the end margin, and into a larger
+ * one when that pool has no buffer: it neither discards the frame nor says
+ * so, and the CPU, refilling a pool only as it takes the pool's buffers, would
+ * never put the smaller pool's back. A contiguous frame of @dpa_bp, a pool of
+ * @priv's, that the smallest pool holding it is not, is counted on that pool
+ * (percpu_spill), whose dry signal the pool watch reads it as. Every receive
+ * of a frame from a port's pools counts it once, as it takes the frame from
+ * its queue: the port's own (priv_rx_default_dqrr()), WireGuard's steer
+ * queues and the Wi-Fi forwarder's (cdx). Where the frame ends in its buffer,
+ * offset and length, is where FMan wrote it, a header taken off or put on at
+ * the front since leaving the end in place. Scatter/gather frames are larger
+ * than every pool; a copied frame landed where it did all the same.
+ */
+static inline void dpa_rx_spill(const struct dpa_priv_s *priv,
+				const struct dpa_bp *dpa_bp,
+				const struct qm_fd *fd)
+{
+	size_t need = dpa_fd_offset(fd) + dpa_fd_length(fd) + DPA_BP_END_MARGIN;
+	const struct dpa_bp *bp;
+
+	if (fd->format != qm_fd_contig)
+		return;
+	for (bp = priv->dpa_bp; bp < dpa_bp; bp++) {
+		if (bp->size < need)
+			continue;
+		if (likely(bp->percpu_spill))
+			this_cpu_inc(*bp->percpu_spill);
+		return;
+	}
 }
 
 static inline uint16_t dpa_get_headroom(struct dpa_buffer_layout_s *bl)

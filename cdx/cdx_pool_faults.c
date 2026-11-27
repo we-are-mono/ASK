@@ -1,15 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0+ */
 /*
- * Test-only: a leak of the shared Ethernet receive pool, on demand.
+ * Test-only: a leak of the shared Ethernet receive pools, on demand.
  *
- * pool_leak takes buffers out of the pool every private DPAA port receives
- * into and frees them, unseen by the driver's per-CPU count of that pool, as
- * a buffer the hardware loses is (A453): the driver goes on believing the pool
- * holds them, and the CPU's receive, the only thing that refills it, never
- * finds its count low. Written "N", it takes N buffers, or as many as the
- * pool holds if fewer; written "all", every buffer the pool holds. Reading it
- * gives how many it has taken in all. What the pool does about it (A454) is
- * for a test to watch.
+ * pool_leak takes buffers out of each of the pools every private DPAA port
+ * receives into and frees them, unseen by the driver's per-CPU count of that
+ * pool, as a buffer the hardware loses is (A453): the driver goes on believing
+ * the pool holds them, and the CPU's receive, the only thing that refills it,
+ * never finds its count low. Written "N", it takes N buffers from each pool,
+ * or as many as a pool holds if fewer; written "all", every buffer the pools
+ * hold, so a port has none to receive any frame into. Either after
+ * "standard " or "jumbo ", it takes them from that pool alone: the smallest
+ * or the largest, the same pool where a port has one. Reading it gives how
+ * many it has taken in all. What the pools -- and FMan, finding one empty --
+ * do about it (A454) is for a test to watch.
  *
  * Absent from a production build.
  */
@@ -33,10 +36,10 @@ static DEFINE_MUTEX(pl_lock);
 static bool pl_ready;
 static u64 pl_taken;
 
-/* The port whose probe made the pool every private port receives into
- * (dpa_priv_common_bpid), held: the pool's record is that port's device
+/* The port whose probe made the pools every private port receives into
+ * (dpa_priv_common_bp), held: the pools' records are that port's device
  * memory, and the port's removal waits for the reference before it frees
- * the pool or the record. Found under RCU, not RTNL: a parameter's set runs
+ * the pools or the records. Found under RCU, not RTNL: a parameter's set runs
  * under the module's parameter lock, which a datapath restart takes under
  * the control mutex, itself taken under RTNL (cdx_flowtable_backend.c). */
 static struct net_device *pl_pool_owner(netdevice_tracker *tracker)
@@ -50,7 +53,8 @@ static struct net_device *pl_pool_owner(netdevice_tracker *tracker)
 		if (!dpa_netdev_is_dpaa(dev))
 			continue;
 		priv = netdev_priv(dev);
-		if (priv->mac_dev && priv->percpu_count && priv->dpa_bp &&
+		if (priv->mac_dev && priv->dpa_bp && priv->bp_count &&
+		    priv->dpa_bp->percpu_count &&
 		    priv->dpa_bp->dev == dev->dev.parent) {
 			netdev_hold(dev, tracker, GFP_ATOMIC);
 			rcu_read_unlock();
@@ -101,11 +105,21 @@ static int pl_set(const char *val, const struct kernel_param *kp)
 {
 	netdevice_tracker tracker;
 	struct net_device *owner;
-	struct dpa_bp *bp;
-	u64 want, taken;
-	u8 bpid;
+	struct dpa_priv_s *priv;
+	u64 want, total, taken[DPA_PRIV_BP_MAX] = {};
+	u8 bpid[DPA_PRIV_BP_MAX] = {};
+	bool standard = false, jumbo = false;
+	size_t b, n, first, last;
+	size_t skip;
 	int rc;
 
+	skip = str_has_prefix(val, "standard ");
+	standard = skip;
+	if (!skip) {
+		skip = str_has_prefix(val, "jumbo ");
+		jumbo = skip;
+	}
+	val += skip;
 	if (sysfs_streq(val, "all")) {
 		want = U64_MAX;
 	} else {
@@ -125,14 +139,23 @@ static int pl_set(const char *val, const struct kernel_param *kp)
 		mutex_unlock(&pl_lock);
 		return -ENODEV;
 	}
-	bp = ((struct dpa_priv_s *)netdev_priv(owner))->dpa_bp;
-	bpid = bp->bpid;
-	taken = pl_take(bp, want);
+	priv = netdev_priv(owner);
+	n = min_t(size_t, priv->bp_count, DPA_PRIV_BP_MAX);
+	/* The pools in the port's order, smallest buffers first. */
+	first = jumbo ? n - 1 : 0;
+	last = standard ? 0 : n - 1;
+	for (b = first; b <= last; b++) {
+		bpid[b] = priv->dpa_bp[b].bpid;
+		taken[b] = pl_take(&priv->dpa_bp[b], want);
+		pl_taken += taken[b];
+	}
+	total = pl_taken;
 	netdev_put(owner, &tracker);
-	pl_taken += taken;
 	mutex_unlock(&pl_lock);
-	pr_info("cdx: pool leak took %llu buffers from pool %u, %llu in all\n",
-		taken, bpid, pl_taken);
+	for (b = first; b <= last; b++)
+		pr_info("cdx: pool leak took %llu buffers from pool %u\n",
+			taken[b], bpid[b]);
+	pr_info("cdx: pool leak has taken %llu buffers in all\n", total);
 	return 0;
 }
 
@@ -151,7 +174,7 @@ static const struct kernel_param_ops pl_ops = {
 	.get = pl_get,
 };
 module_param_cb(pool_leak, &pl_ops, NULL, 0600);
-MODULE_PARM_DESC(pool_leak, "\"N\" or \"all\": take N or every buffer from the private ports' shared receive pool and free it, unseen by the driver's count, as a lost buffer is (test)");
+MODULE_PARM_DESC(pool_leak, "[\"standard \"|\"jumbo \"]\"N\" or \"all\": take N or every buffer from each of the private ports' shared receive pools, or from the one named, and free it, unseen by the driver's count, as a lost buffer is (test)");
 
 /* Nothing to undo at unload: the knob holds nothing, and what it touches is
  * the driver's. */

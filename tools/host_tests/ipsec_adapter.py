@@ -469,7 +469,7 @@ def test_ipsec_backend(tmp_path):
         + "\n" + pdb[pdb.index("struct ipsec_encap_cbc {"):decap]
         + "\n" + re.search(r"^#define MAX_SHARED_DESC_SIZE\s.*$", layout, re.M).group()
         + "\n" + layout[layout.index("struct desc_hdr {"):
-                        layout.index("/* For all Buffer pools")]
+                        layout.index("#define IPSEC_BUFSIZE")]
         # The classifier entry an outbound SA's frames leave SEC by, which a
         # NAT-T SA can share.
         + "\n" + re.search(r"^struct hw_ct \{.*?^\};",

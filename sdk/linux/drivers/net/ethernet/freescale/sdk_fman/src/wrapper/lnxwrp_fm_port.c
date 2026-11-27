@@ -692,6 +692,15 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
                                                     &p_LnxWrpFmPortDev->buffPrefixContent)) != E_OK)
             RETURN_ERROR(MINOR, err, NO_MSG);
 
+        /* A port with storage profiles stores what it receives by its
+         * default profile, which takes the port's pools above and has to
+         * take its end margin as well. */
+        if ((p_LnxWrpFmPortDev->settings.param.portType != e_FM_PORT_TYPE_OH_OFFLINE_PARSING) &&
+            p_LnxWrpFmPortDev->rxBufEndMargin &&
+            (err = FM_VSP_ConfigBufEndMargin(p_LnxWrpFmPortDev->h_DfltVsp,
+                                             p_LnxWrpFmPortDev->rxBufEndMargin)) != E_OK)
+            RETURN_ERROR(MINOR, err, NO_MSG);
+
         if ((err = FM_VSP_Init(p_LnxWrpFmPortDev->h_DfltVsp)) != E_OK)
             RETURN_ERROR(MINOR, err, NO_MSG);
     }
@@ -769,6 +778,19 @@ static t_Error InitFmPortDev(t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
 						e_FM_PORT_DEQ_FULL_PREFETCH);
 		if (errCode
 		    != E_OK)
+			RETURN_ERROR(MAJOR, errCode, NO_MSG);
+	}
+
+	/* The end margin the Ethernet driver asked for (fm_set_rx_port_params()). */
+	if (((p_LnxWrpFmPortDev->settings.param.portType ==
+	      e_FM_PORT_TYPE_RX_10G)
+	     || (p_LnxWrpFmPortDev->settings.param.portType ==
+		 e_FM_PORT_TYPE_RX))
+	    && p_LnxWrpFmPortDev->rxBufEndMargin) {
+		t_Error errCode =
+			FM_PORT_ConfigBufEndMargin(p_LnxWrpFmPortDev->h_Dev,
+					p_LnxWrpFmPortDev->rxBufEndMargin);
+		if (errCode != E_OK)
 			RETURN_ERROR(MAJOR, errCode, NO_MSG);
 	}
 
@@ -900,6 +922,7 @@ void fm_set_rx_port_params(struct fm_port *port,
 		params->data_align;
 	p_LnxWrpFmPortDev->buffPrefixContent.manipExtraSpace =
 		params->manip_extra_space;
+	p_LnxWrpFmPortDev->rxBufEndMargin = params->buf_end_margin;
 
 	ADD_ADV_CONFIG_START(p_LnxWrpFmPortDev->settings.advConfig,
 			     FM_MAX_NUM_OF_ADV_SETTINGS)

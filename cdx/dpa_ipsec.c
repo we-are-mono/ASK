@@ -477,8 +477,10 @@ static enum qman_cb_dqrr_result ipsec_exception_pkt_handler(struct qman_portal *
 	}
 #endif /* CONFIG_FSL_ASK_QMAN_PORTAL_NAPI */
 
-	/* sg_fd_to_skb accounts each data buffer and the recycled SGT in
-	 * this packet-local balance. It must never touch the Ethernet count. */
+	/* sg_fd_to_skb accounts each data buffer and the recycled SGT of
+	 * SEC's output pool, which keeps no per-CPU count, in this
+	 * packet-local balance; an Ethernet receive pool's count it must
+	 * never touch. */
 	dpa_bp = dpa_bpid2pool(dq->fd.bpid);
 	if (unlikely(!dpa_bp)) {
 		xfrm_state_put(x);
@@ -1251,9 +1253,9 @@ static int add_ipsec_bpool(struct ipsec_info *info)
 	}
 
 	/* SEC writes a whole ESP frame, as large as the largest a port
-	 * accepts, into one buffer of this pool: the ports' own buffer size.
-	 * Only the device the buffers are mapped for is taken from a port's
-	 * pool, which is that size too. */
+	 * accepts, into one buffer of this pool: the size of the ports'
+	 * jumbo class. Only the device the buffers are mapped for is taken
+	 * from a port's pool, the jumbo one, found by that size. */
 	bp->size = IPSEC_BUFSIZE;
 	if (get_phys_port_poolinfo_bysize(bp->size, &info->parent_pool_info)) {
 		DPAIPSEC_ERROR("%s::failed to locate eth bman pool for ipsec\n", 

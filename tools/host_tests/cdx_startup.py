@@ -221,11 +221,11 @@ def test_port_records_keep_no_mtu():
 
 def test_fragment_pool_holds_a_port_frame():
     """The fragmenter writes a fragment as large as its path into one buffer
-    of this pool, so a jumbo path needs the ports' own buffer size; and at
-    that size the count is what SEC's output pool can have in flight, not the
-    2048 that cost 21 MB of jumbo buffers."""
+    of this pool, so a jumbo path needs the size of the ports' jumbo class;
+    and at that size the count is what SEC's output pool can have in flight,
+    not the 2048 that cost 21 MB of jumbo buffers."""
     source = (ROOT / "cdx/cdx_ehash.c").read_text()
-    assert re.search(r"^#define CDX_FRAG_BUFF_SIZE\s+dpa_bp_size\(NULL\)$", source, re.M)
+    assert re.search(r"^#define CDX_FRAG_BUFF_SIZE\s+dpa_bp_jumbo_size\(\)$", source, re.M)
     count = re.search(r"^#define CDX_FRAG_BUFFERS_CNT\s+(\d+)$", source, re.M)
     assert count and int(count.group(1)) == 512
     body = function(source, "cdx_create_fragment_bufpool")

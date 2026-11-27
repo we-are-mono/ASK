@@ -421,7 +421,7 @@ async def test_red_leaf_leaves_the_pool(qos):
     await lan_start(r, echo=[PORT_POOL])
     forward, _ = await admit(r, PORT_POOL)
     assert int(forward["qos"], 16) == HIGH_CQ, forward
-    bpid, idle = await pool_lowest(0)
+    bpid, idle = await pool_lowest(0, pool="standard")
     before, leaf_before = await port_drops(), await egress(r, dev)
     sent, (_, lowest), answered = await asyncio.gather(
         asyncio.to_thread(_flood, r.lan_ip, PORT_POOL, 4),
@@ -508,7 +508,7 @@ async def test_shrunk_leaf_backlog_stays_charged(qos):
     for _, cq, port in leaves:
         forward, _ = await admit(r, port)
         assert int(forward["qos"], 16) == cq, forward
-    bpid, idle = await pool_lowest(0)
+    bpid, idle = await pool_lowest(0, pool="standard")
     before, leaves_before = await port_drops(), await egress(r, dev)
 
     async def fill(port):
@@ -592,7 +592,7 @@ async def test_tree_taking_a_paused_port_strands_nothing(qos):
     # Admitted while the port still sends: an admission waits for the echo.
     await lan_start(r, echo=[PORT_ATTACH])
     await admit(r, PORT_ATTACH)
-    bpid, idle = await pool_lowest(0)
+    bpid, idle = await pool_lowest(0, pool="standard")
     before = await r.state()
     errors = int(await read(r.target, r.session, tx_errors))
 

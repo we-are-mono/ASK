@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * The private ports' receive pool, watched.
+ * The private ports' receive pools, watched.
  *
- * Every private port receives into one BMan pool (dpa_priv_common_bpid), and
- * only the CPU puts buffers into it: the receive path refills it
- * (dpaa_eth_refill_bpools()) once that CPU's count -- what it seeded, less
- * what it took out -- runs low. A buffer the hardware loses, one the
- * microcode never releases, leaves every count as it was. Such losses add up
- * unseen, and once the pool is empty every port discards every frame for want
- * of a buffer: none reaches a CPU, so nothing refills it, and nothing says
- * so. Only a reboot brought receive back.
+ * Every private port receives into the same BMan pools (dpa_priv_common_bp),
+ * a standard and a jumbo class, each frame into the smallest whose buffers
+ * hold it, and only the CPU puts buffers into them: the receive path refills
+ * a pool (dpaa_eth_refill_bpools()) once that CPU's count of it -- what it
+ * seeded, less what it took out -- runs low. A buffer the hardware loses, one
+ * the microcode never releases, leaves every count as it was. Such losses add
+ * up unseen, and once a pool is empty every port discards every frame bound
+ * for it for want of a buffer: none reaches a CPU, so nothing refills it, and
+ * nothing says so. Only a reboot brought receive back.
  *
- * So the pool is read once a second, beside the ports' out-of-buffer discard
- * counts. Holding fewer buffers than one refill would add on each CPU, it is
+ * So each pool is read once a second, on its own, beside the ports'
+ * out-of-buffer discard counts, which count toward every pool dry at the
+ * reading. Holding fewer buffers than one refill would add on each CPU, it is
  * dry. Dry at two readings in a row, with a frame discarded for want of a
  * buffer since the first, it is an episode: said once, counted for ethtool
  * -S, and the pool put back to what the per-CPU counts hold it to have, less
@@ -155,15 +157,25 @@ static void dpa_pool_added(struct dpa_pool_episode *e, u32 added)
 	WRITE_ONCE(e->reseeded, e->reseeded + added);
 }
 
+/* Each receive pool's watch: its episode, when the episode opened, and
+ * whether it was said, so that its end is said too. */
+struct dpa_pool_watch {
+	struct dpa_pool_episode e;
+	unsigned long open_at;
+	bool said;
+	/* The pool it last read, for dpa_pool_watch_stats(), and the frames
+	 * spilled from it into a larger pool as of that reading. */
+	const struct dpa_bp *bp;
+	u64 spilled;
+};
+
 /* The private ports, each on the list from its probe to its removal; the
- * watch's state; when it last read the pool and when the episode opened; and
- * whether the episode was said, so that its end is said too. */
+ * watch of each of the pools they share, in their order; and when it last
+ * read them. */
 static LIST_HEAD(dpa_pool_ports);
 static DEFINE_MUTEX(dpa_pool_lock);
-static struct dpa_pool_episode dpa_pool_episode;
+static struct dpa_pool_watch dpa_pool_watches[DPA_PRIV_BP_MAX];
 static unsigned long dpa_pool_read_at;
-static unsigned long dpa_pool_open_at;
-static bool dpa_pool_said;
 /* A pool emptied and refilled over and over by an overload that is no loss
  * must not flood the log; the episodes are counted all the same. */
 static DEFINE_RATELIMIT_STATE(dpa_pool_log, 10 * 60 * HZ, 10);
@@ -221,18 +233,105 @@ static s64 dpa_pool_seeded(int __percpu *counts, char *by_cpu, size_t len)
 	return sum;
 }
 
+/* The frames received into a larger pool than @bp, which they fit, summed
+ * over the CPUs (dpa_rx_spill()); none for a pool that keeps no count. */
+u64 dpa_pool_spilled(const struct dpa_bp *bp)
+{
+	u64 sum = 0;
+	int cpu;
+
+	if (!bp->percpu_spill)
+		return 0;
+	for_each_possible_cpu(cpu)
+		sum += READ_ONCE(*per_cpu_ptr(bp->percpu_spill, cpu));
+	return sum;
+}
+
+/* What one reading of the pools shares: the ports' out-of-buffer discards
+ * since the last, listed by port, how long since the last, and the frames
+ * waiting for the CPU, read once, for the first pool that asks. */
+struct dpa_pool_reading {
+	char ports[128];
+	u32 discards;
+	unsigned long now, since;
+	u64 queued;
+	bool queried;
+};
+
+/* One pool's reading, under dpa_pool_lock: its verdict, said, and what that
+ * asked for put back. A port counts a frame it discarded for want of a
+ * buffer whichever pool it found empty, so the discards count toward every
+ * pool dry at this reading. A frame FMan took into a larger pool for want of
+ * a buffer of this one, which the port does not count, is this pool's alone
+ * (dpa_rx_spill()), and counts the same. A waiting frame holds a buffer of
+ * either pool, so each pool's shortfall is reckoned less all of them: too
+ * little, which the episode's next reading makes up. */
+static void dpa_pool_read(struct dpa_pool_watch *w, struct dpa_bp *bp,
+			  struct dpa_pool_reading *r)
+{
+	struct dpa_pool_episode *e = &w->e;
+	u32 free, low, size, want, added = 0, spills = 0, lost;
+	enum dpa_pool_verdict verdict;
+	char by_cpu[64] = "";
+	u64 spilled;
+	s64 seeded;
+
+	/* What spilled before the watch first read the pool is no reading's. */
+	spilled = dpa_pool_spilled(bp);
+	if (w->bp == bp)
+		spills = min_t(u64, spilled - w->spilled, U32_MAX);
+	WRITE_ONCE(w->bp, bp);
+	w->spilled = spilled;
+	lost = r->discards + min(spills, U32_MAX - r->discards);
+	/* The counts before BMan's: a refill between the two reads then
+	 * shows in BMan's count and not yet in the counts, so it errs toward
+	 * adding too little, which the episode's next reading makes up. */
+	seeded = dpa_pool_seeded(bp->percpu_count, by_cpu, sizeof(by_cpu));
+	free = bman_query_free_buffers(bp->pool);
+	size = bp->config_count * num_possible_cpus();
+	low = CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD * num_possible_cpus();
+	if (!r->queried && dpa_pool_wants_queued(e, free, size, low)) {
+		r->queued = dpa_pool_queued();
+		r->queried = true;
+	}
+	verdict = dpa_pool_step(e, free, lost, seeded, r->queued, size, low,
+				&want);
+
+	switch (verdict) {
+	case DPA_POOL_OPEN:
+		w->open_at = r->now;
+		w->said = __ratelimit(&dpa_pool_log);
+		if (w->said)
+			pr_warn("fsl_dpa: receive pool %u ran dry: BMan holds %u of %u buffers, the driver counts %lld (%s by CPU), %llu frames wait for the CPU; out-of-buffer discards %s, %u in the last %u ms; %u frames taken into a larger pool; adding %u, episode %llu\n",
+				bp->bpid, free, size, seeded, by_cpu, r->queued,
+				r->ports, r->discards,
+				jiffies_to_msecs(r->since), spills, want,
+				e->episodes);
+		break;
+	case DPA_POOL_SPENT:
+		pr_err("fsl_dpa: receive pool %u still short after episode %llu added %llu buffers, the pool's size: BMan holds %u, the driver counts %lld (%s by CPU), %llu frames wait for the CPU; out-of-buffer discards %s; adding no more until it holds half its size\n",
+		       bp->bpid, e->episodes, e->added, free, seeded, by_cpu,
+		       r->queued, r->ports);
+		break;
+	case DPA_POOL_CLOSE:
+		if (w->said)
+			pr_info("fsl_dpa: receive pool %u is receiving again: episode %llu added %llu buffers over %u ms, BMan holds %u\n",
+				bp->bpid, e->episodes, e->added,
+				jiffies_to_msecs(r->now - w->open_at), free);
+		break;
+	default:
+		break;
+	}
+	if (want)
+		added = dpaa_eth_reseed_bpool(bp, want);
+	dpa_pool_added(e, added);
+}
+
 static void dpa_pool_watch_fn(struct work_struct *work)
 {
-	struct dpa_pool_episode *e = &dpa_pool_episode;
-	char ports[128] = "", by_cpu[64] = "";
-	u32 free, discards = 0, low, size, want, added = 0;
-	unsigned long now = jiffies, since;
-	enum dpa_pool_verdict verdict;
+	struct dpa_pool_reading r = { .ports = "", .now = jiffies };
 	struct dpa_priv_s *priv, *first;
-	struct dpa_bp *bp;
-	s64 seeded;
-	u64 queued = 0;
-	size_t n = 0;
+	size_t n = 0, b;
 
 	mutex_lock(&dpa_pool_lock);
 	first = list_first_entry_or_null(&dpa_pool_ports, struct dpa_priv_s,
@@ -243,58 +342,22 @@ static void dpa_pool_watch_fn(struct work_struct *work)
 		mutex_unlock(&dpa_pool_lock);
 		return;
 	}
-	bp = first->dpa_bp;
-	/* The counts before BMan's: a refill between the two reads then
-	 * shows in BMan's count and not yet in the counts, so it errs toward
-	 * adding too little, which the episode's next reading makes up. */
-	seeded = dpa_pool_seeded(first->percpu_count, by_cpu, sizeof(by_cpu));
-	free = bman_query_free_buffers(bp->pool);
 	list_for_each_entry(priv, &dpa_pool_ports, pool_watch) {
 		u32 count;
 
 		if (!dpa_pool_port_discards(priv, &count))
 			continue;
-		discards += count - priv->pool_discards;
+		r.discards += count - priv->pool_discards;
 		priv->pool_discards = count;
-		n += scnprintf(ports + n, sizeof(ports) - n, "%s%s %u",
+		n += scnprintf(r.ports + n, sizeof(r.ports) - n, "%s%s %u",
 			       n ? ", " : "", netdev_name(priv->net_dev), count);
 	}
-	size = bp->config_count * num_possible_cpus();
-	low = CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD * num_possible_cpus();
-	since = now - dpa_pool_read_at;
-	dpa_pool_read_at = now;
-	if (dpa_pool_wants_queued(e, free, size, low))
-		queued = dpa_pool_queued();
-	verdict = dpa_pool_step(e, free, discards, seeded, queued, size, low,
-				&want);
-
-	switch (verdict) {
-	case DPA_POOL_OPEN:
-		dpa_pool_open_at = now;
-		dpa_pool_said = __ratelimit(&dpa_pool_log);
-		if (dpa_pool_said)
-			pr_warn("fsl_dpa: receive pool %u ran dry: BMan holds %u of %u buffers, the driver counts %lld (%s by CPU), %llu frames wait for the CPU; out-of-buffer discards %s, %u in the last %u ms; adding %u, episode %llu\n",
-				bp->bpid, free, size, seeded, by_cpu, queued,
-				ports, discards, jiffies_to_msecs(since), want,
-				e->episodes);
-		break;
-	case DPA_POOL_SPENT:
-		pr_err("fsl_dpa: receive pool %u still short after episode %llu added %llu buffers, the pool's size: BMan holds %u, the driver counts %lld (%s by CPU), %llu frames wait for the CPU; out-of-buffer discards %s; adding no more until it holds half its size\n",
-		       bp->bpid, e->episodes, e->added, free, seeded, by_cpu,
-		       queued, ports);
-		break;
-	case DPA_POOL_CLOSE:
-		if (dpa_pool_said)
-			pr_info("fsl_dpa: receive pool %u is receiving again: episode %llu added %llu buffers over %u ms, BMan holds %u\n",
-				bp->bpid, e->episodes, e->added,
-				jiffies_to_msecs(now - dpa_pool_open_at), free);
-		break;
-	default:
-		break;
-	}
-	if (want)
-		added = dpaa_eth_reseed_bpool(bp, want);
-	dpa_pool_added(e, added);
+	r.since = r.now - dpa_pool_read_at;
+	dpa_pool_read_at = r.now;
+	/* Every port shares the first's pools. */
+	for (b = 0; b < first->bp_count && b < ARRAY_SIZE(dpa_pool_watches);
+	     b++)
+		dpa_pool_read(&dpa_pool_watches[b], &first->dpa_bp[b], &r);
 	mutex_unlock(&dpa_pool_lock);
 
 	queue_delayed_work(system_long_wq, &dpa_pool_watch_work,
@@ -331,9 +394,20 @@ void dpa_pool_watch_stop(void)
 	cancel_delayed_work_sync(&dpa_pool_watch_work);
 }
 
-/* Read without the lock, which a reseed holds for as long as it takes. */
-void dpa_pool_watch_stats(u64 *episodes, u64 *reseeded)
+/* @bp's episodes and the buffers they added; none for a pool the watch has
+ * not read -- a non-private port's own -- or not yet. Read without the lock,
+ * which a reseed holds for as long as it takes. */
+void dpa_pool_watch_stats(const struct dpa_bp *bp, u64 *episodes,
+			  u64 *reseeded)
 {
-	*episodes = READ_ONCE(dpa_pool_episode.episodes);
-	*reseeded = READ_ONCE(dpa_pool_episode.reseeded);
+	size_t b;
+
+	*episodes = 0;
+	*reseeded = 0;
+	for (b = 0; b < ARRAY_SIZE(dpa_pool_watches); b++) {
+		if (READ_ONCE(dpa_pool_watches[b].bp) != bp)
+			continue;
+		*episodes = READ_ONCE(dpa_pool_watches[b].e.episodes);
+		*reseeded = READ_ONCE(dpa_pool_watches[b].e.reseeded);
+	}
 }

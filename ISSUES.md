@@ -234,6 +234,9 @@ result independently of those temporary files.
   and OpenWrt images where nothing needs them (`user.max_user_namespaces=0`, which stops root's too, or a kernel
   without `CONFIG_USER_NS`).
 
+- [x] **A499 — since A471 a standard frame was charged its 10.5 KiB jumbo buffer: a local socket got ~0.14 of its buffer.** A
+  1,920-byte standard pool beside the jumbo one; a spill count reseeds it when FMan falls back (_:/^sdk_dpaa: receive a standard frame/_).
+
 - [x] **A491 — WireGuard's fast-path AEAD self-test never ran its general-register branch past 128 bytes.** It now runs
   both at every length, never takes one it could not run, and zeroes the computed tag and tail (_:/^wireguard: test both/_).
 

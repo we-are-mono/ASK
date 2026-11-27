@@ -381,8 +381,10 @@ async def pings_answered(address, count, delay=0):
 
 
 # The lowest free count of a BMan pool over a stretch, read from BMan's
-# big-endian content registers -- with no pool named, of the pool every DPAA
-# port receives into, which idle is the largest there is, many times SEC's own.
+# big-endian content registers -- with no pool ID given, of the receive pool
+# every DPAA port shares that the class names: the port lists its pools, one a
+# line, smallest buffers first (sysfs `bpids`), so "standard" is the first,
+# which every frame up to a standard one lands in, and "jumbo" the last.
 POOL_LOWEST = '''
 import ctypes, mmap, os, time
 fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
@@ -393,7 +395,8 @@ def free(word):
 counts = [free(word) for word in words]
 bpid = {bpid}
 if bpid < 0:
-    bpid = counts.index(max(counts))
+    pools = [int(line) for line in open('/sys/class/net/{port}/bpids').read().split()]
+    bpid = pools[{index}]
 lowest, end = counts[bpid], time.monotonic() + {seconds}
 while time.monotonic() < end:
     lowest = min(lowest, free(words[bpid]))
@@ -462,12 +465,20 @@ async def port_drops():
     return json.loads(result["stdout"].strip().splitlines()[-1])
 
 
-async def pool_lowest(seconds, bpid=-1):
-    """The pool `bpid` names, or with none the Ethernet pool, and the lowest
-    its free count reads over the next `seconds`, as (bpid, lowest). Read over
-    the DUT's console, so the stretch starts a moment after the call."""
-    result = await console_python(Console.target(), POOL_LOWEST.format(bpid=bpid, seconds=seconds),
-                                  timeout=seconds + 60)
+# The receive pools' classes, by where the ports list them (POOL_LOWEST).
+POOL_CLASSES = {"standard": 0, "jumbo": -1}
+
+
+async def pool_lowest(seconds, bpid=-1, pool=None):
+    """The pool `bpid` names, or with none the Ethernet receive pool of the
+    class `pool` names ("standard" or "jumbo", which a caller has to say), and
+    the lowest its free count reads over the next `seconds`, as (bpid,
+    lowest). Read over the DUT's console, so the stretch starts a moment after
+    the call."""
+    assert bpid >= 0 or pool in POOL_CLASSES, ("name the pool: a BMan pool ID or a class", bpid, pool)
+    script = POOL_LOWEST.format(bpid=bpid, seconds=seconds, port=TARGET_LAN_IF,
+                                index=POOL_CLASSES.get(pool, 0))
+    result = await console_python(Console.target(), script, timeout=seconds + 60)
     found = re.search(r"pool (\d+) (\d+)", result["stdout"])
     assert found, result
     return int(found.group(1)), int(found.group(2))

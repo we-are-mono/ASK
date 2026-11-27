@@ -6,9 +6,9 @@ pauses it, as a congested switch or host does -- its queue fills, and FMan
 drops the rest with nothing told, refused at the enqueue once the queue's group
 is full. The port must not then read as having sent them (A338), and the port
 they arrived on must count them as drops (A339). Each frame the queue holds
-takes a buffer from the pool every DPAA port receives into, so the group's
-bound must leave that pool enough to receive into whatever the frames' size
-(A341).
+takes a buffer from one of the pools every DPAA port receives into, so the
+group's bound must leave that pool enough to receive into whatever the
+frames' size (A341).
 """
 from __future__ import annotations
 
@@ -209,15 +209,22 @@ def snapshot():
     raise RuntimeError("the MAC never stood still for a reading")
 rule = ["INPUT", "-i", DEV, "-p", "udp", "--dport", "9", "-j", "DROP"]
 subprocess.run(["iptables", "-I", *rule], check=True)
-rfp, ebmpi = word(regs, 0x00c), word(regs, 0x100)
+# Every pool the port draws from (a standard and a jumbo one), each pointed at
+# the empty pool, so no frame size finds a buffer: of the port's four external
+# pool entries (FM_PORT_MAX_NUM_OF_EXT_POOLS), the valid ones.
+rfp = word(regs, 0x00c)
+ebmpi = [(0x100 + 4 * i, word(regs, 0x100 + 4 * i)) for i in range(4)]
 try:
     before = snapshot()
     time.sleep(1)
     put(0x00c, rfp & ~0x3ff)
-    put(0x100, (ebmpi & ~0x003f0000) | empty << 16)
+    for off, info in ebmpi:
+        if info & 0x80000000:
+            put(off, (info & ~0x003f0000) | empty << 16)
     time.sleep(2)
 finally:
-    put(0x100, ebmpi)
+    for off, info in ebmpi:
+        put(off, info)
     put(0x00c, rfp)
     subprocess.run(["iptables", "-D", *rule])
 time.sleep(1)

@@ -141,8 +141,9 @@ static_assert(CDX_CEETM_MAX_CHANNELS <= 32,
 /* What one tree's class queues may hold together, in frames.
  *
  * A frame on a class queue holds a buffer until the port sends it, however
- * short the frame: one of the pool every DPAA port receives into, or for an
- * IPsec flow one of SEC's output pool. Sixteen leaves at CDX_HTB_CQ_DEPTH
+ * short the frame: one of a pool every DPAA port receives into, the smallest
+ * whose buffers hold it, or for an IPsec flow one of SEC's output pool. A
+ * port's share is the same of each pool. Sixteen leaves at CDX_HTB_CQ_DEPTH
  * held 2,048 frames, more than SEC's pool then kept for them -- sixty-four
  * would hold four times what it keeps now (CDX_HTB_MAX_LEAVES) -- and a RED
  * limit of four megabytes counted in bytes held every buffer of the Ethernet

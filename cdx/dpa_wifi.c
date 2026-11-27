@@ -439,7 +439,7 @@ static int process_vap_rx_fwd_pkt(struct qman_portal *portal, struct qman_fq *fq
 	struct dpaa_vwd_priv_s *priv = &vwd;
 	struct sk_buff *skb;
 	struct net_device *net_dev;
-	struct dpa_bp *dpa_bp, *ipsec_bp, *frag_bp;
+	struct dpa_bp *dpa_bp, *ipsec_bp, *frag_bp, *eth_bp;
 	struct vap_desc_s *vap;
 	int *count_ptr;
 
@@ -489,12 +489,15 @@ static int process_vap_rx_fwd_pkt(struct qman_portal *portal, struct qman_fq *fq
 
 	/* If the packet is recieved from ipsec, then the buffer used is not
 	   from ethernet buffer pool or from kernel, so this buffer has to be
-	   copied to skb and to be sent to wifi driver, and the buffer from ipsec bufferpool 
-	   is released */ 
+	   copied to skb and to be sent to wifi driver, and the buffer from ipsec bufferpool
+	   is released */
 	/* If the packet is fragmented in fast path, then one of the packet will be received
 	   from fragment buffer pool */
+	/* So is a frame in any pool but the Ethernet receive pools, whose
+	   per-CPU counts the CPU refills them by. */
 	frag_bp  = get_frag_bp();
-	if ( (dpa_bp == ipsec_bp) || (dpa_bp == frag_bp) )
+	eth_bp = dpa_priv_bp(priv->eth_priv, dq->fd.bpid);
+	if ( (dpa_bp == ipsec_bp) || (dpa_bp == frag_bp) || !eth_bp )
 	{
 		/* Process secure packet transmitted to wifi */
 		skb = sec_frag_fd_to_vwd_skb(dq, dpa_bp);
@@ -502,12 +505,15 @@ static int process_vap_rx_fwd_pkt(struct qman_portal *portal, struct qman_fq *fq
 			goto rel_fd;
 		goto process_skb;
 	}
-	/* The buffer is from an Ethernet pool: refill that pool for the
-	   frame the Wi-Fi driver takes, as its buffers are skb buffers that
-	   will be freed to the kernel (a small frame's goes back at once,
-	   counted back in) */
-	count_ptr = raw_cpu_ptr(vwd.eth_priv->percpu_count);
-	if (unlikely(dpaa_eth_refill_bpools(dpa_bp, count_ptr,
+	/* A frame FMan took into a larger pool for want of a buffer of the
+	   one it fits: that pool's dry signal. */
+	dpa_rx_spill(priv->eth_priv, eth_bp, &dq->fd);
+	/* The buffer is from an Ethernet receive pool, the frame's own:
+	   refill that pool for the frame the Wi-Fi driver takes, as its
+	   buffers are skb buffers that will be freed to the kernel (a small
+	   frame's goes back at once, counted back in) */
+	count_ptr = raw_cpu_ptr(eth_bp->percpu_count);
+	if (unlikely(dpaa_eth_refill_bpools(eth_bp, count_ptr,
 			CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD))) {
 		//if we cant refill give this up
 		goto rel_fd;

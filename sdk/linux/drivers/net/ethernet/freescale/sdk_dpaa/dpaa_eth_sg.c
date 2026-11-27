@@ -263,14 +263,15 @@ handle_fail:
 EXPORT_SYMBOL(dpaa_bp_alloc_n_add_buffs);
 
 
-#ifdef CONFIG_FSL_DPAA_ETH_JUMBO_FRAME
 /* A jumbo Rx buffer is larger than a page, and the page fragment cache serves
  * nothing larger than one: it fails such a request outright. The buffers are
  * carved from compound pages here instead, as many to a page as fit, each
  * holding one reference on its page, which the skb built on it drops when it
  * is freed (skb_free_frag()). A page the order cannot be had at is replaced by
  * one a single buffer fits in. One carve serves one _dpa_bp_add_8_bufs() call;
- * the references of buffers it never handed out go with dpa_jumbo_end().
+ * the references of buffers it never handed out go with dpa_jumbo_end(), so
+ * its last page may hold fewer buffers than fit -- two of three for the
+ * eighth -- which their charge accounts for (dpa_bp_charge_bufs()).
  */
 #define DPA_JUMBO_PAGE_ORDER	3
 
@@ -312,22 +313,90 @@ static void dpa_jumbo_end(struct dpa_jumbo_carve *c)
 		put_page(c->page);
 	}
 }
-#endif
 
-/* gfp is GFP_ATOMIC from the receive path, which refills from softirq;
- * the pool watch reseeds from process context (dpaa_eth_reseed_bpool()).
- * netdev_alloc_frag() and build_skb() allocate atomically either way. */
-static int _dpa_bp_add_8_bufs(const struct dpa_bp *dpa_bp, gfp_t gfp)
+/* What an skb over a receive buffer of raw size @raw at @buf is charged: the
+ * buffer's share of the page it is in, and the sk_buff, as build_skb()
+ * charges @raw and the sk_buff. The page is divided among @sharers buffers,
+ * those it holds, for a page this pool's buffers have to themselves (a jumbo
+ * carve, erratum A050385's page to a buffer); or, with @sharers 0, for a page
+ * of a page fragment cache, whose other fragments may be any user's, among as
+ * many as fit -- the kernel's charge for a fragment, more than @raw only on
+ * the cache's order-0 fallback page.
+ */
+static unsigned int dpa_bp_charge(const void *buf, unsigned int raw,
+				  unsigned int sharers)
 {
+	unsigned long bytes = page_size(virt_to_head_page(buf));
+	unsigned long share = bytes / (sharers ? sharers :
+				       max_t(unsigned long, bytes / raw, 1));
+
+	return SKB_TRUESIZE(max_t(unsigned long, share, raw) -
+			    SKB_DATA_ALIGN(sizeof(struct skb_shared_info)));
+}
+
+/* The @n buffers one _dpa_bp_add_8_bufs() call built, @skbs, each charged
+ * what it pins, before BMan has them: a buffer of a page this call carved,
+ * @carved, shares it with the others of the call on that page, which are all
+ * the page holds -- fewer than fit where the call needed no more, or an
+ * allocation failed; one from a page fragment cache, its page's
+ * (dpa_bp_charge()).
+ */
+static void dpa_bp_charge_bufs(struct sk_buff **skbs, struct page **carved,
+			       unsigned int n, unsigned int raw)
+{
+	unsigned int i, j, sharers;
+
+	for (i = 0; i < n; i++) {
+		sharers = 0;
+		for (j = 0; carved[i] && j < n; j++)
+			sharers += carved[j] == carved[i];
+		skbs[i]->truesize = dpa_bp_charge(skbs[i]->head, raw, sharers);
+	}
+}
+
+/* An skb dpa_tx_extended() recycles into a pool of raw size @raw is charged
+ * as one of its buffers. What its head pins its page alone does not tell:
+ * one of the pools' carries the charge dpa_bp_charge_bufs() gave it, more
+ * than the page divided among as many as fit where the page holds fewer;
+ * another allocator's head, that allocator's charge. It keeps the charge it
+ * carries, held between the page divided among as many buffers as fit and
+ * the whole page, so it neither grows each time the skb is used again nor
+ * falls short of a buffer of the pool.
+ */
+static void dpa_bp_recycle_charge(struct sk_buff *skb, unsigned int raw)
+{
+	skb->truesize = clamp_t(unsigned int, skb->truesize,
+				dpa_bp_charge(skb->head, raw, 0),
+				dpa_bp_charge(skb->head, raw, 1));
+}
+
+/* Eight buffers sized for @dpa_bp (DPA_BP_RAW()), into it. A buffer no larger
+ * than a page comes from a page fragment cache, cache-line aligned, so its
+ * 32 KiB pages hold as many as fit -- fourteen of the standard class's -- each
+ * holding a reference on its page, as a jumbo carve's does: the per-CPU one
+ * of the receive path, or @nc, its caller's; a larger one is carved
+ * (dpa_jumbo_buf()). With erratum A050385 a buffer must not cross a 4K
+ * boundary, so each has a page of its own. Every allocation starts on a cache
+ * line, and each skb is charged what its buffer pins once the call knows how
+ * many share each page it carved (dpa_bp_charge_bufs()).
+ *
+ * gfp is GFP_ATOMIC from the receive path, which refills from softirq, with
+ * no @nc: the per-CPU page fragment cache allocates atomically whatever it is
+ * asked. The pool watch reseeds from process context
+ * (dpaa_eth_reseed_bpool()), with a cache of its own that takes gfp. build_skb()
+ * allocates the sk_buff atomically either way. */
+static int _dpa_bp_add_8_bufs(const struct dpa_bp *dpa_bp, gfp_t gfp,
+			      struct page_frag_cache *nc)
+{
+	unsigned int raw = DPA_BP_RAW(dpa_bp->size);
 	void *new_buf, *fman_buf;
 	struct bm_buffer bmb[8];
 	dma_addr_t addr;
 	uint8_t i;
 	struct device *dev = dpa_bp->dev;
-	struct sk_buff *skb, **skbh;
-#ifdef CONFIG_FSL_DPAA_ETH_JUMBO_FRAME
+	struct sk_buff *skb, **skbh, *skbs[8];
+	struct page *carved[8];
 	struct dpa_jumbo_carve carve = {};
-#endif
 
 	memset(bmb, 0, sizeof(struct bm_buffer) * 8);
 
@@ -348,44 +417,39 @@ static int _dpa_bp_add_8_bufs(const struct dpa_bp *dpa_bp, gfp_t gfp)
 				goto err_release_previous_bufs;
 			}
 			new_buf = page_address(new_page);
+		} else if (raw > PAGE_SIZE) {
+			new_buf = dpa_jumbo_buf(&carve, raw, gfp);
+			if (unlikely(!new_buf)) {
+				dev_err_ratelimited(dev, "%s: jumbo buffer of %u bytes failed\n",
+						    __func__, raw);
+				goto err_release_previous_bufs;
+			}
 		} else {
-#ifdef CONFIG_FSL_DPAA_ETH_JUMBO_FRAME
-			new_buf = dpa_jumbo_buf(&carve, SMP_CACHE_BYTES +
-						DPA_BP_RAW_SIZE_JUMBO, gfp);
+			new_buf = nc ? page_frag_alloc_align(nc, raw, gfp,
+							     SMP_CACHE_BYTES) :
+				       netdev_alloc_frag_align(raw,
+							       SMP_CACHE_BYTES);
 			if (unlikely(!new_buf)) {
-				dev_err_ratelimited(dev, "%s: jumbo buffer of %zu bytes failed\n",
-						    __func__, SMP_CACHE_BYTES +
-						    DPA_BP_RAW_SIZE_JUMBO);
+				dev_err_ratelimited(dev, "%s: a %u-byte page fragment failed\n",
+						    __func__, raw);
 				goto err_release_previous_bufs;
 			}
-#else
-			new_buf = netdev_alloc_frag(SMP_CACHE_BYTES +
-						    DPA_BP_RAW_SIZE);
-			if (unlikely(!new_buf)) {
-				dev_err_ratelimited(dev, "%s: netdev_alloc_frag(%d) failed\n",
-						    __func__, SMP_CACHE_BYTES + DPA_BP_RAW_SIZE);
-				goto err_release_previous_bufs;
-			}
-#endif
 		}
-
-		new_buf = PTR_ALIGN(new_buf, SMP_CACHE_BYTES);
 
 		/* Apart from the buffer that will be used by the FMan, the
 		 * skb also guarantees enough space to hold the backpointer
 		 * in the headroom and the shared info at the end.
 		 */
-		skb = build_skb(new_buf,
-				SMP_CACHE_BYTES + DPA_SKB_SIZE(dpa_bp->size) +
-				SKB_DATA_ALIGN(sizeof(struct skb_shared_info)));
+		skb = build_skb(new_buf, raw);
 		if (unlikely(!skb)) {
 			put_page(virt_to_head_page(new_buf));
-			dev_err_ratelimited(dev, "%s: build_skb(%zu) failed \n",
-					    __func__, SMP_CACHE_BYTES +
-					    DPA_SKB_SIZE(dpa_bp->size) +
-					    SKB_DATA_ALIGN(sizeof(struct skb_shared_info)));
+			dev_err_ratelimited(dev, "%s: build_skb(%u) failed \n",
+					    __func__, raw);
 			goto err_release_previous_bufs;
 		}
+		skbs[i] = skb;
+		carved[i] = unlikely(fm_has_errata_a050385()) || raw > PAGE_SIZE ?
+			    virt_to_head_page(new_buf) : NULL;
 
 		/* Reserve SMP_CACHE_BYTES in the skb's headroom to store the
 		 * backpointer. This area will not be synced to, or
@@ -415,9 +479,8 @@ static int _dpa_bp_add_8_bufs(const struct dpa_bp *dpa_bp, gfp_t gfp)
 	}
 
 release_bufs:
-#ifdef CONFIG_FSL_DPAA_ETH_JUMBO_FRAME
 	dpa_jumbo_end(&carve);
-#endif
+	dpa_bp_charge_bufs(skbs, carved, i, raw);
 	/* Release the buffers. In case bman is busy, keep trying
 	 * until successful. bman_release() is guaranteed to succeed
 	 * in a reasonable amount of time
@@ -436,9 +499,7 @@ err_release_previous_bufs:
 	if (likely(i))
 		goto release_bufs;
 
-#ifdef CONFIG_FSL_DPAA_ETH_JUMBO_FRAME
 	dpa_jumbo_end(&carve);
-#endif
 	return 0;
 }
 
@@ -453,7 +514,7 @@ int dpaa_eth_refill_bpools(struct dpa_bp *dpa_bp, int *countptr, int threshold)
 
 	if (unlikely(count <= (percpu_buf_cfg_count - threshold))) {
 		do {
-			new_bufs = _dpa_bp_add_8_bufs(dpa_bp, GFP_ATOMIC);
+			new_bufs = _dpa_bp_add_8_bufs(dpa_bp, GFP_ATOMIC, NULL);
 			if (unlikely(!new_bufs)) {
 				/* Avoid looping forever if we've temporarily
 				 * run out of memory. We'll try again at the
@@ -478,21 +539,26 @@ EXPORT_SYMBOL(dpaa_eth_refill_bpools);
  * a time, as the receive path's refill adds them, while eight more stay
  * within @count -- never past it, so short of it by up to seven -- or until
  * an allocation fails, and returns how many went in. Process context: it
- * may sleep, and it neither dips into the atomic reserves the receive path's
- * own refill needs nor has the OOM killer free memory for it. */
+ * may sleep, and its pages -- from a page fragment cache of its own, let go
+ * of when it is done, or carved -- neither dip into the atomic reserves the
+ * receive path's own refill needs nor have the OOM killer free memory for
+ * them; only each sk_buff is allocated atomically (build_skb()). */
 int dpaa_eth_reseed_bpool(struct dpa_bp *dpa_bp, int count)
 {
+	struct page_frag_cache nc = {};
 	int added = 0, new_bufs;
 
 	might_sleep();
 	while (count - added >= 8) {
 		new_bufs = _dpa_bp_add_8_bufs(dpa_bp, GFP_KERNEL | __GFP_NORETRY |
-					      __GFP_NOWARN);
+					      __GFP_NOWARN, &nc);
 		if (!new_bufs)
 			break;
 		added += new_bufs;
 		cond_resched();
 	}
+	/* Each buffer holds its own reference on its page. */
+	page_frag_cache_drain(&nc);
 	return added;
 }
 
@@ -646,33 +712,69 @@ bool dpa_buf_is_recyclable(struct sk_buff *skb,
 	return false;
 }
 EXPORT_SYMBOL(dpa_buf_is_recyclable);
+
+/* The receive pool of @priv's a transmitted skb's buffer can join once FMan
+ * has sent it, with *@buffer_start where its buffer starts, or NULL: the
+ * largest pool whose buffers the skb's can stand in for, while that pool's
+ * count on this CPU is short of what it is kept at. The skb is then charged
+ * as one of that pool's buffers (dpa_tx_extended()), so its head may be no
+ * larger than one: a jumbo buffer in the standard pool would pin four times
+ * its charge. And the frame FMan sends from the buffer has to lie within the
+ * pool's buffer size, which is all the buffer is mapped for. A buffer the
+ * port received into goes back to its own class; a larger head of the
+ * stack's is not taken.
+ */
+static struct dpa_bp *dpa_recycle_bp(const struct dpa_priv_s *priv,
+				     struct sk_buff *skb,
+				     unsigned char **buffer_start)
+{
+	int i;
+
+	if (!dpa_skb_is_recyclable(skb))
+		return NULL;
+	for (i = (int)priv->bp_count - 1; i >= 0; i--) {
+		struct dpa_bp *dpa_bp = &priv->dpa_bp[i];
+
+		if (*raw_cpu_ptr(dpa_bp->percpu_count) >= dpa_bp->target_count ||
+		    skb_end_offset(skb) >
+		    SKB_WITH_OVERHEAD(DPA_BP_RAW(dpa_bp->size)))
+			continue;
+		if (dpa_buf_is_recyclable(skb, dpa_bp->size, priv->tx_headroom,
+					  buffer_start) &&
+		    skb_tail_pointer(skb) - *buffer_start <= dpa_bp->size)
+			return dpa_bp;
+	}
+	return NULL;
+}
 #endif
 
 /* A received frame no longer than this is copied into an skb of its own, and
  * its buffer goes straight back to the pool (dpa_rx_copy()). An skb built over
  * a buffer pins the whole buffer and is charged for it, as every limit on
- * received memory needs it to be; with the jumbo layout that is about 10.5
- * KiB, so the default 212,992-byte socket receive buffer would hold about 20
- * small datagrams, and a flood of small frames would pin a buffer each. A
- * small frame's copy takes, and is charged, about 1 KiB. 256 bytes, most
- * drivers' copybreak, covers TCP acknowledgements, DNS queries, ICMP,
- * neighbour discovery, voice RTP and WireGuard's handshakes and keepalives,
- * in four cache lines the stack reads anyway; a longer frame is built over its
- * buffer, uncopied.
+ * received memory needs it to be: about 2.5 KiB for the standard class's,
+ * which a small frame lands in, so the default 212,992-byte socket receive
+ * buffer would hold about 80 small datagrams, and a flood of small frames
+ * would pin a buffer each. A small frame's copy takes, and is charged, about
+ * 1 KiB. 256 bytes, most drivers' copybreak, covers TCP acknowledgements, DNS
+ * queries, ICMP, neighbour discovery, voice RTP and WireGuard's handshakes and
+ * keepalives, in four cache lines the stack reads anyway; a longer frame is
+ * built over its buffer, uncopied.
  */
 #define DPA_RX_COPYBREAK	256
 
-/* A copy of a frame in @priv's pool no longer than DPA_RX_COPYBREAK, in an skb
- * sized to it, or NULL for the caller to build the skb over the buffer: a
- * longer frame, one in a buffer of another pool, or no memory for the copy.
- * The copy gets the headroom an skb over the buffer has -- the cache line the
- * back-pointer takes, then the frame's offset -- so a small frame forwarded
- * with a tag, a tunnel or a Wi-Fi header added needs no more room than that
- * skb would. The buffer is the CPU's (unmapped) and stays the caller's to
- * give back (dpa_bp_recycle_frag()) once it has read what else it needs of
- * the frame's private area. NAPI context.
+/* A copy of a frame in @dpa_bp, a receive pool of @priv's, no longer than
+ * DPA_RX_COPYBREAK, in an skb sized to it, or NULL for the caller to build the
+ * skb over the buffer: a longer frame, one in a buffer of no pool of the
+ * port's (@dpa_bp NULL), or no memory for the copy. The copy gets the
+ * headroom an skb over the buffer has -- the cache line the back-pointer
+ * takes, then the frame's offset -- so a small frame forwarded with a tag, a
+ * tunnel or a Wi-Fi header added needs no more room than that skb would. The
+ * buffer is the CPU's (unmapped) and stays the caller's to give back
+ * (dpa_bp_recycle_frag()) once it has read what else it needs of the frame's
+ * private area. NAPI context.
  */
 static struct sk_buff *dpa_rx_copy(const struct dpa_priv_s *priv,
+				   const struct dpa_bp *dpa_bp,
 				   const struct qm_fd *fd, const void *vaddr)
 {
 	unsigned int off = dpa_fd_offset(fd), len = dpa_fd_length(fd);
@@ -680,7 +782,7 @@ static struct sk_buff *dpa_rx_copy(const struct dpa_priv_s *priv,
 	unsigned int pad = NET_SKB_PAD + NET_IP_ALIGN;
 	struct sk_buff *skb;
 
-	if (len > DPA_RX_COPYBREAK || fd->bpid != priv->dpa_bp->bpid)
+	if (len > DPA_RX_COPYBREAK || !dpa_bp)
 		return NULL;
 	/* napi_alloc_skb() reserves pad; the rest of the headroom goes on top. */
 	pad = headroom > pad ? headroom - pad : 0;
@@ -695,39 +797,40 @@ static struct sk_buff *dpa_rx_copy(const struct dpa_priv_s *priv,
 
 /* dpa_rx_copy() for a receive path outside this file that unmaps a contiguous
  * frame's buffer as _dpa_rx() does and reads nothing else of its private area
- * (cdx/dpa_wifi.c): the copy, with the buffer already back in the pool and
- * counted on @count_ptr, or NULL for the caller to build the skb over the
- * buffer. Once it returns a copy, the caller must read nothing of the buffer:
- * the next frame may already be in it.
+ * (cdx/dpa_wifi.c): the copy, with the buffer already back in its pool, one of
+ * the port's, and counted on @count_ptr, that pool's count; or NULL for the
+ * caller to build the skb over the buffer. Once it returns a copy, the caller
+ * must read nothing of the buffer: the next frame may already be in it.
  */
 struct sk_buff *dpa_rx_copybreak(const struct dpa_priv_s *priv,
 				 const struct qm_fd *fd, int *count_ptr)
 {
+	struct dpa_bp *dpa_bp = dpa_priv_bp(priv, fd->bpid);
 	void *vaddr = phys_to_virt(qm_fd_addr(fd));
-	struct sk_buff *skb = dpa_rx_copy(priv, fd, vaddr);
+	struct sk_buff *skb = dpa_rx_copy(priv, dpa_bp, fd, vaddr);
 
 	if (skb)
-		dpa_bp_recycle_frag(priv->dpa_bp, (unsigned long)vaddr,
-				    count_ptr);
+		dpa_bp_recycle_frag(dpa_bp, (unsigned long)vaddr, count_ptr);
 	return skb;
 }
 EXPORT_SYMBOL(dpa_rx_copybreak);
 
 /* An skb for a contiguous frame: its copy if it is small (dpa_rx_copy()), the
- * buffer then back in the pool and counted on @count_ptr; otherwise the skb
- * the buffer was seeded with, around the frame where it lies. That skb keeps
- * the truesize build_skb() gave it, the whole buffer, which is what it pins
- * until it is freed: socket buffers, reassembly and every other limit on
- * received memory rely on that charge. The caller unmapped the buffer, and
- * takes the frame's buffer out of @count_ptr either way. On return the buffer
- * may be back in the pool, with the next frame already in it: the caller must
- * read nothing of it -- frame, parse results or private area -- and take what
- * it needs from the skb.
+ * buffer then back in its pool and counted on @count_ptr, that pool's count;
+ * otherwise the skb the buffer was seeded with, around the frame where it
+ * lies. That skb keeps the truesize build_skb() gave it, the whole buffer of
+ * the frame's own pool, which is what it pins until it is freed: socket
+ * buffers, reassembly and every other limit on received memory rely on that
+ * charge. The caller unmapped the buffer, and takes the frame's buffer out of
+ * @count_ptr either way. On return the buffer may be back in the pool, with
+ * the next frame already in it: the caller must read nothing of it -- frame,
+ * parse results or private area -- and take what it needs from the skb.
  */
 struct sk_buff *__hot contig_fd_to_skb(const struct dpa_priv_s *priv,
 				       const struct qm_fd *fd, bool *use_gro,
 				       int *count_ptr, bool dcl4c_valid)
 {
+	struct dpa_bp *dpa_bp = dpa_priv_bp(priv, fd->bpid);
 	dma_addr_t addr = qm_fd_addr(fd);
 	ssize_t fd_off = dpa_fd_offset(fd);
 	void *vaddr;
@@ -738,7 +841,7 @@ struct sk_buff *__hot contig_fd_to_skb(const struct dpa_priv_s *priv,
 	vaddr = phys_to_virt(addr);
 	DPA_BUG_ON(!IS_ALIGNED((unsigned long)vaddr, SMP_CACHE_BYTES));
 
-	skb = dpa_rx_copy(priv, fd, vaddr);
+	skb = dpa_rx_copy(priv, dpa_bp, fd, vaddr);
 	copied = skb != NULL;
 	if (!copied) {
 		/* Retrieve the skb and adjust data and tail pointers, to make
@@ -767,8 +870,7 @@ struct sk_buff *__hot contig_fd_to_skb(const struct dpa_priv_s *priv,
 
 	/* Nothing more of the buffer is read: a copy's goes back. */
 	if (copied)
-		dpa_bp_recycle_frag(priv->dpa_bp, (unsigned long)vaddr,
-				    count_ptr);
+		dpa_bp_recycle_frag(dpa_bp, (unsigned long)vaddr, count_ptr);
 	return skb;
 }
 EXPORT_SYMBOL(contig_fd_to_skb);
@@ -776,7 +878,11 @@ EXPORT_SYMBOL(contig_fd_to_skb);
 /* Build an skb with the data of the first S/G entry in the linear portion and
  * the rest of the frame as skb fragments.
  *
- * The page fragment holding the S/G Table is recycled here.
+ * Each data buffer is unmapped for the pool its entry names and taken out of
+ * that pool's count (dpa_bp_count()). The page fragment holding the S/G Table
+ * is recycled here, into the FD's pool, counted back on @count_ptr, that
+ * pool's count. A pool with no per-CPU count of its own -- SEC's output pool --
+ * is counted on @count_ptr, the caller's balance, for every buffer.
  */
 struct sk_buff *__hot sg_fd_to_skb(const struct dpa_priv_s *priv,
 					  const struct qm_fd *fd, bool *use_gro,
@@ -787,7 +893,7 @@ struct sk_buff *__hot sg_fd_to_skb(const struct dpa_priv_s *priv,
 	ssize_t fd_off = dpa_fd_offset(fd);
 	dma_addr_t sg_addr;
 	void *vaddr, *sg_vaddr;
-	struct dpa_bp *dpa_bp;
+	struct dpa_bp *dpa_bp, *sg_bp;
 	struct page *page, *head_page;
 	int frag_offset, frag_len;
 	int page_offset;
@@ -810,7 +916,8 @@ struct sk_buff *__hot sg_fd_to_skb(const struct dpa_priv_s *priv,
 		DPA_BUG_ON(!IS_ALIGNED((unsigned long)sg_vaddr,
 				SMP_CACHE_BYTES));
 
-		dma_unmap_single(dpa_bp->dev, sg_addr, dpa_bp->size,
+		sg_bp = dpa_bpid2pool(qm_sg_entry_get_bpid(&sgt[i]));
+		dma_unmap_single(sg_bp->dev, sg_addr, sg_bp->size,
 				 DMA_BIDIRECTIONAL);
 		if (i == 0) {
 			DPA_READ_SKB_PTR(skb, skbh, sg_vaddr, -1);
@@ -872,10 +979,10 @@ struct sk_buff *__hot sg_fd_to_skb(const struct dpa_priv_s *priv,
 			 * bad page accounting and eventually with segafults.
 			 */
 			skb_add_rx_frag(skb, i - 1, head_page, frag_offset,
-				frag_len, dpa_bp->size);
+				frag_len, sg_bp->size);
 		}
 		/* Update the pool count for the current {cpu x bpool} */
-		(*count_ptr)--;
+		(*dpa_bp_count(sg_bp, count_ptr))--;
 
 		if (qm_sg_entry_get_final(&sgt[i]))
 			break;
@@ -884,16 +991,21 @@ struct sk_buff *__hot sg_fd_to_skb(const struct dpa_priv_s *priv,
 
 	/* recycle the SGT fragment */
 	DPA_BUG_ON(dpa_bp != dpa_bpid2pool(fd->bpid));
-	dpa_bp_recycle_frag(dpa_bp, (unsigned long)vaddr, count_ptr);
+	dpa_bp_recycle_frag(dpa_bp, (unsigned long)vaddr,
+			    dpa_bp_count(dpa_bp, count_ptr));
 	return skb;
 }
 EXPORT_SYMBOL(sg_fd_to_skb);
 
 
+/* A frame the port received into @dpa_bp, its own pool, one of the port's,
+ * whose count on this CPU is @count_ptr (priv_rx_default_dqrr()).
+ */
 void __hot _dpa_rx(struct net_device *net_dev,
 		struct qman_portal *portal,
 		const struct dpa_priv_s *priv,
 		struct dpa_percpu_priv_s *percpu_priv,
+		struct dpa_bp *dpa_bp,
 		const struct qm_fd *fd,
 		u32 fqid,
 		int *count_ptr,
@@ -901,7 +1013,6 @@ void __hot _dpa_rx(struct net_device *net_dev,
 {
 	bool dcl4c_valid = !!(net_dev->features & NETIF_F_RXCSUM);
 	bool use_gro = !!(net_dev->features & NETIF_F_GRO);
-	struct dpa_bp *dpa_bp;
 	struct sk_buff *skb;
 	dma_addr_t addr = qm_fd_addr(fd);
 	u32 fd_status = fd->status;
@@ -916,9 +1027,6 @@ void __hot _dpa_rx(struct net_device *net_dev,
 		percpu_stats->rx_errors++;
 		goto _release_frame;
 	}
-
-	dpa_bp = priv->dpa_bp;
-	DPA_BUG_ON(dpa_bp != dpa_bpid2pool(fd->bpid));
 
 	/* prefetch the first 64 bytes of the frame or the SGT start */
 	dma_unmap_single(dpa_bp->dev, addr, dpa_bp->size, DMA_BIDIRECTIONAL);
@@ -978,18 +1086,20 @@ _release_frame:
 
 int __hot skb_to_contig_fd(struct dpa_priv_s *priv,
 			   struct sk_buff *skb, struct qm_fd *fd,
-			   int *count_ptr, int *offset)
+			   int *offset)
 {
 	struct sk_buff **skbh;
 	dma_addr_t addr;
-	struct dpa_bp *dpa_bp = priv->dpa_bp;
+	/* Every pool of the port's is mapped for this one device. */
+	struct device *dev = priv->dpa_bp->dev;
 	struct net_device *net_dev = priv->net_dev;
 	int err;
 	enum dma_data_direction dma_dir;
 	unsigned char *buffer_start;
 	int dma_map_size;
-
 #ifndef CONFIG_FSL_DPAA_TS
+	struct dpa_bp *dpa_bp;
+
 	/* Check recycling conditions; only if timestamp support is not
 	 * enabled, otherwise we need the fd back on tx confirmation
 	 */
@@ -999,10 +1109,8 @@ int __hot skb_to_contig_fd(struct dpa_priv_s *priv,
 	 * - the buffer meets the skb recycling conditions
 	 * - the buffer meets our own (size, offset, align) conditions
 	 */
-	if (likely((*count_ptr < dpa_bp->target_count) &&
-		   dpa_skb_is_recyclable(skb) &&
-		   dpa_buf_is_recyclable(skb, dpa_bp->size,
-					 priv->tx_headroom, &buffer_start))) {
+	dpa_bp = dpa_recycle_bp(priv, skb, &buffer_start);
+	if (likely(dpa_bp)) {
 		/* Buffer is recyclable; use the new start address
 		 * and set fd parameters and DMA mapping direction
 		 */
@@ -1056,8 +1164,8 @@ int __hot skb_to_contig_fd(struct dpa_priv_s *priv,
 	fd->cmd |= FM_FD_CMD_FCO;
 
 	/* Map the entire buffer size that may be seen by FMan, but no more */
-	addr = dma_map_single(dpa_bp->dev, skbh, dma_map_size, dma_dir);
-	if (unlikely(dma_mapping_error(dpa_bp->dev, addr))) {
+	addr = dma_map_single(dev, skbh, dma_map_size, dma_dir);
+	if (unlikely(dma_mapping_error(dev, addr))) {
 		if (netif_msg_tx_err(priv) && net_ratelimit())
 			netdev_err(net_dev, "dma_map_single() failed\n");
 		return -EINVAL;
@@ -2307,14 +2415,6 @@ static int cpe_fp_tx(struct sk_buff *skb, struct net_device *net_dev)
 }
 #endif
 
-static inline void skb_reset_truesize(struct sk_buff *skb, unsigned int size)
-{
-	size -= SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
-	skb->truesize = SKB_TRUESIZE(size);
-
-	return;
-}
-
 int __hot dpa_tx(struct sk_buff *skb, struct net_device *net_dev)
 {
 	struct dpa_priv_s       *priv;
@@ -2347,7 +2447,9 @@ int __hot dpa_tx_extended(struct sk_buff *skb, struct net_device *net_dev,
 	struct rtnl_link_stats64 *percpu_stats;
 	int err = 0;
 	bool nonlinear, skb_changed, skb_need_wa;
-	int *countptr, offset = 0;
+	int offset = 0;
+	/* The receive pool the buffer joins once sent (skb_to_contig_fd()). */
+	struct dpa_bp *recycle_bp = NULL;
 	struct sk_buff *nskb;
 	struct netdev_queue *txq;
 	int txq_id = skb_get_queue_mapping(skb);
@@ -2370,7 +2472,6 @@ int __hot dpa_tx_extended(struct sk_buff *skb, struct net_device *net_dev,
 	/* Non-migratable context, safe to use raw_cpu_ptr */
 	percpu_priv = raw_cpu_ptr(priv->percpu_priv);
 	percpu_stats = &percpu_priv->stats;
-	countptr = raw_cpu_ptr(priv->percpu_count);
 
 	clear_fd(&fd);
 
@@ -2473,27 +2574,27 @@ int __hot dpa_tx_extended(struct sk_buff *skb, struct net_device *net_dev,
 			skb = nskb;
 		}
 
-		err = skb_to_contig_fd(priv, skb, &fd, countptr, &offset);
+		err = skb_to_contig_fd(priv, skb, &fd, &offset);
 	}
 	if (unlikely(err < 0))
 		goto skb_to_fd_failed;
 
 	if (fd.bpid != 0xff) {
+		recycle_bp = dpa_priv_bp(priv, fd.bpid);
 		skb_recycle(skb);
 		/* skb_recycle() reserves NET_SKB_PAD as skb headroom,
 		 * but we need the skb to look as if returned by build_skb().
 		 * We need to manually adjust the tailptr as well.
 		 */
-		/* skb_reset_truesize() resets the skb truesize, to avoid 
-		 * skb truesize gets increment continuously when the same 
-		 * skb used for next fragments.
+		/* Charged as a buffer of the pool it joins, which its head is
+		 * no larger than (dpa_recycle_bp()), so that the charge does
+		 * not grow each time the same skb is used again.
 		 */
-		skb_reset_truesize(skb, SMP_CACHE_BYTES + DPA_SKB_SIZE(priv->dpa_bp->size) +
-				SKB_DATA_ALIGN(sizeof(struct skb_shared_info)));
+		dpa_bp_recycle_charge(skb, DPA_BP_RAW(recycle_bp->size));
 		skb->data = skb->head + offset;
 		skb_reset_tail_pointer(skb);
 
-		(*countptr)++;
+		(*raw_cpu_ptr(recycle_bp->percpu_count))++;
 		percpu_priv->tx_returned++;
 	}
 	if (unlikely(dpa_xmit(priv, percpu_stats, &fd, egress_fq, conf_fq) < 0))
@@ -2508,7 +2609,7 @@ int __hot dpa_tx_extended(struct sk_buff *skb, struct net_device *net_dev,
 
 xmit_failed:
 	if (fd.bpid != 0xff) {
-		(*countptr)--;
+		(*raw_cpu_ptr(recycle_bp->percpu_count))--;
 		percpu_priv->tx_returned--;
 		dpa_fd_release(net_dev, &fd);
 		percpu_stats->tx_errors++;

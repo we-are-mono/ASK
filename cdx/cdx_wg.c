@@ -1234,11 +1234,18 @@ static void cdx_wg_rx_open_stack(struct cdx_wg_rxq *q, struct net_device *wg,
 				 unsigned int ilen)
 {
 	struct dpa_priv_s *priv = netdev_priv(q->port);
-	struct dpa_bp *dpa_bp = priv->dpa_bp;
-	int *count_ptr = raw_cpu_ptr(priv->percpu_count);
+	/* The frame's own pool, one of the port's (cdx_wg_rxq_rx()). */
+	struct dpa_bp *dpa_bp = dpa_priv_bp(priv, fd->bpid);
 	bool use_gro = false;
 	struct sk_buff *skb;
+	int *count_ptr;
 
+	if (unlikely(!dpa_bp)) {
+		dpa_fd_release(q->port, fd);
+		cdx_wg_count(q, dropped);
+		return;
+	}
+	count_ptr = raw_cpu_ptr(dpa_bp->percpu_count);
 	if (unlikely(dpaa_eth_refill_bpools(dpa_bp, count_ptr,
 					    CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD))) {
 		dpa_fd_release(q->port, fd);
@@ -1404,9 +1411,9 @@ static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 
 /* One steered frame, under rcu_read_lock(). It was received by `port` and
  * enqueued as it arrived, so it is taken exactly as the port's own receive
- * would take it (priv_rx_default_dqrr(), _dpa_rx()): the port's pool refilled
- * against the port's per-CPU count, the skb built over the buffer
- * (scatter/gather too, a jumbo frame's) or, for a small frame, copied with
+ * would take it (priv_rx_default_dqrr(), _dpa_rx()): the frame's own pool,
+ * one of the port's, refilled against its per-CPU count, the skb built over
+ * the buffer (scatter/gather too) or, for a small frame, copied with
  * the buffer back in the pool, the parse results read for the L4 checksum,
  * and the port's receive counters advanced. While tc or a netdev chain runs
  * on what the port receives (cdx_wg_rx_tc()), the skb goes to the port's
@@ -1417,7 +1424,7 @@ static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	struct net_device *port = q->port, *wg;
 	struct dpa_priv_s *priv = netdev_priv(port);
 	struct dpa_percpu_priv_s *percpu_priv = raw_cpu_ptr(priv->percpu_priv);
-	struct dpa_bp *dpa_bp = priv->dpa_bp;
+	struct dpa_bp *dpa_bp;
 	bool use_gro = false, l4c, rx_tc;
 	struct sk_buff *skb;
 	int *count_ptr;
@@ -1426,17 +1433,21 @@ static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 		percpu_priv->stats.rx_errors++;
 		goto release;
 	}
-	/* Only the port's own pool: anything else -- SEC's output pool or the
-	 * fragment pool -- was not received by the port, and no steer enqueues
-	 * it. */
-	if (unlikely(dpa_bpid2pool(fd->bpid) != dpa_bp ||
+	/* Only the port's own pools: anything else -- SEC's output pool or
+	 * the fragment pool -- was not received by the port, and no steer
+	 * enqueues it. */
+	dpa_bp = dpa_priv_bp(priv, fd->bpid);
+	if (unlikely(!dpa_bp ||
 		     (fd->format != qm_fd_contig && fd->format != qm_fd_sg)))
 		goto release;
+	/* A frame FMan took into a larger pool for want of a buffer of the
+	 * one it fits: that pool's dry signal, whichever path takes it. */
+	dpa_rx_spill(priv, dpa_bp, fd);
 	rx_tc = cdx_wg_rx_tc(port);
 	if (!rx_tc && cdx_wg_rx_raw(q, fd, s))
 		return;
 	cdx_wg_skip(q, s);
-	count_ptr = raw_cpu_ptr(priv->percpu_count);
+	count_ptr = raw_cpu_ptr(dpa_bp->percpu_count);
 	if (unlikely(dpaa_eth_refill_bpools(dpa_bp, count_ptr,
 					    CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD)))
 		goto release;

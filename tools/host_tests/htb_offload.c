@@ -281,7 +281,7 @@ static u64 div64_u64(u64 a, u64 b) { return a / b; }
 static u64 div_u64(u64 a, u32 b) { return a / b; }
 #define ETH_DATA_LEN	1500
 #define VLAN_ETH_HLEN	18
-/* The pool every DPAA port receives into, as the board's defconfig seeds it
+/* Each pool every DPAA port receives into, as the board's defconfig seeds it
  * with four CPUs: 640 buffers per CPU per port. */
 #define CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT	640
 static unsigned int num_possible_cpus(void) { return 4; }

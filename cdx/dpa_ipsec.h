@@ -91,9 +91,11 @@ struct sec_descriptor {
         };
 };
 
-/* For all Buffer pools using the ethernet driver seed routine,
- * we'll be using the same   BPOOL size */
-#define IPSEC_BUFSIZE	dpa_bp_size(NULL)
+/* SEC writes a whole frame, as large as the largest a port takes, into one
+ * buffer of its output pool: the Ethernet receive pools' jumbo class, whose
+ * size names, by get_phys_port_poolinfo_bysize(), the port pool the buffers'
+ * device is borrowed from (add_ipsec_bpool()). */
+#define IPSEC_BUFSIZE	dpa_bp_jumbo_size()
 /* SEC's output pool. A frame holds one of its buffers from SEC's job until the
  * frame leaves: sent by a port, dropped, or copied out by the CPU. Every queue
  * such a frame can wait on is bounded in frames, and the bounds add up to the
@@ -151,7 +153,7 @@ struct sec_descriptor {
  * asks. */
 #define IPSEC_QDISC_FRAMES	(16 * IPSEC_SHARE_FRAMES)
 /* A frame waiting on an SA's input queue holds a buffer until SEC has read it,
- * and nothing replaces it meanwhile: one of the pool every DPAA port receives
+ * and nothing replaces it meanwhile: one of the pools every DPAA port receives
  * into, or, decrypted by one SA and sent on into another, one of this pool.
  * Offered faster than SEC encrypts or decrypts, the queues took the whole
  * Ethernet pool, and every port missed whatever it received, the kernel's own
@@ -162,8 +164,9 @@ struct sec_descriptor {
  * one port's forwarding queues may hold (fwd_pool_frames()). That is some
  * 2.5 ms of SEC's work in full-size frames. */
 #define IPSEC_TO_SEC_FRAMES	(4 * IPSEC_SHARE_FRAMES)
-/* Half a port's share of the Ethernet pool, in frames: half of what the port
- * itself seeds the pool with, for each CPU (dpa_priv_bp_seed()). Its own seed,
+/* Half a port's share of an Ethernet receive pool, in frames: half of what the
+ * port itself seeds each pool with, for each CPU (dpa_priv_bp_seed()); a frame
+ * holds a buffer of one of them, the smallest it fits. Its own seed,
  * not the pool's count, the running total every port probed after the first
  * raises by its seed, so that a port's bound does not grow with its place in
  * the probe order. A port's forwarding queues hold at most this many

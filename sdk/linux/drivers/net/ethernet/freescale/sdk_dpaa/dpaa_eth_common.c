@@ -1429,6 +1429,12 @@ dpaa_eth_init_tx_port(struct fm_port *port, struct dpa_fq *errq,
 			   buf_layout, frag_enabled);
 }
 
+/* An Rx port receives into each of @count pools of @bp, in ascending order of
+ * buffer size: FMan takes a frame into the smallest buffer that holds it
+ * whole, its start margin (the buffer layout's headroom) and its end margin
+ * included, and leaves the end margin unwritten (DPA_BP_END_MARGIN), as it
+ * does in a buffer of the port's default storage profile.
+ */
 static void
 dpaa_eth_init_rx_port(struct fm_port *port, struct dpa_bp *bp, size_t count,
 		struct dpa_fq *errq, struct dpa_fq *defq,
@@ -1447,6 +1453,7 @@ dpaa_eth_init_rx_port(struct fm_port *port, struct dpa_bp *bp, size_t count,
 		rx_port_param.pool_param[i].id = bp[i].bpid;
 		rx_port_param.pool_param[i].size = (uint16_t)bp[i].size;
 	}
+	rx_port_param.buf_end_margin = DPA_BP_END_MARGIN;
 
 	dpaa_eth_init_port(rx, port, rx_port_param, errq->fqid, defq->fqid,
 			   buf_layout, frag_enabled);

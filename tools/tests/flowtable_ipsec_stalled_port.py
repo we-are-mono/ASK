@@ -110,7 +110,7 @@ async def test_paused_lan_port_leaves_sec_its_buffers(ipv6_rig):
     assert refused["ipsec_offline_port_rejected"] > 0, record
 
 
-# What a port's class queues may hold of the pool every port receives into,
+# What a port's class queues may hold of a pool every port receives into,
 # altogether: half of what the port seeds it with, 640 for each of four CPUs.
 # With SEC's share of its own pool larger than that, the tighter of the two.
 TREE_SHARE = 4 * 640 // 2

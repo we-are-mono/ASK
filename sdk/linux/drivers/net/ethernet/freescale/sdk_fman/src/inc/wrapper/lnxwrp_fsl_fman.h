@@ -128,6 +128,9 @@ struct fm_port_params {
 	uint8_t manip_extra_space;  /**< Maximum extra size needed (insertion-size minus removal-size);
                                      Note that this field impacts the size of the buffer-prefix
                                      (i.e. it pushes the data offset); */
+	uint16_t buf_end_margin;    /**< Rx only: bytes left unwritten at the end of every external
+                                     buffer, which the pool choice reckons with (a multiple of 16);
+                                     the port's default storage profile takes it too. */
 };
 
 /**************************************************************************//**

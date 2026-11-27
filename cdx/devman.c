@@ -191,7 +191,7 @@ static u64 fwd_cgr_bytes(uint32_t speed)
 
 /* A port's egress groups count frames, because what a queued frame holds is a
  * buffer, however short the frame: a bound in bytes held some 30,000
- * minimum-size frames at 10 Gbit/s, more than twice the pool every DPAA port
+ * minimum-size frames at 10 Gbit/s, more than twice a pool every DPAA port
  * receives into, and a port its link partner paused then starved every port's
  * receive, the kernel's own frames included (A341). The bound at speed Mbit/s
  * through a port of this MTU is as many of the largest frames the MTU admits
@@ -211,20 +211,21 @@ static u64 fwd_cgr_frames(uint32_t speed, unsigned int mtu, u64 cap)
 	return clamp_t(u64, max_t(u64, largest, burst), 1, cap);
 }
 
-/* What a port's forwarding queues may hold of the pool every DPAA port
- * receives into: half of what the port itself seeds it with, its count for
- * each CPU (dpa_priv_bp_seed()), so that however many ports stall, their
- * forwarding queues leave half the pool to receive into; and each port's
- * queues to the CPU half its seed too (the driver's ingress group). A port's
- * two halves are its own share, so one port stalled and flooded at once still
- * leaves the others theirs. Beyond those shares, all of them together, SEC's
- * input queues take 512 frames (IPSEC_TO_SEC_FRAMES) and WireGuard's 2,048,
- * 1,024 in its seal queues and 1,024 in its steer queues (cdx_wg.c): every
- * port both at once, with those full as well, would ask 20% more than the
- * pool has -- 12,800 buffers with five ports and four CPUs. A frame takes one
- * buffer: they are sized for the largest frame FMan accepts, or the MTU for
- * what one holds. With four CPUs that is 1,280 frames: at 10 Gbit/s and a
- * standard MTU, 1.6 ms of the largest frames rather than fwd_queue_us's 2. */
+/* What a port's forwarding queues may hold of the pools every DPAA port
+ * receives into, a standard and a jumbo one, each frame in the smallest whose
+ * buffers hold it: half of what the port itself seeds each with, its count
+ * for each CPU (dpa_priv_bp_seed()), so that however many ports stall, their
+ * forwarding queues leave half of either pool to receive into, whatever size
+ * their frames are; and each port's queues to the CPU half its seed too (the
+ * driver's ingress group). A port's two halves are its own share, so one port
+ * stalled and flooded at once still leaves the others theirs. Beyond those
+ * shares, all of them together, SEC's input queues take 512 frames
+ * (IPSEC_TO_SEC_FRAMES) and WireGuard's 2,048, 1,024 in its seal queues and
+ * 1,024 in its steer queues (cdx_wg.c): every port both at once, with those
+ * full as well and every frame one size, would ask 20% more than that pool
+ * has -- 12,800 buffers with five ports and four CPUs. A frame takes one
+ * buffer. With four CPUs that is 1,280 frames: at 10 Gbit/s and a standard
+ * MTU, 1.6 ms of the largest frames rather than fwd_queue_us's 2. */
 static u64 fwd_pool_frames(const struct eth_iface_info *eth_info)
 {
 	return max_t(u64, ETH_PORT_HALF_FRAMES, 1);
@@ -561,6 +562,32 @@ static void destroy_fwd_tx_fqs(struct dpa_iface_info *iface_info)
 
 
 
+/* The receive pools of a port, as the port has them: in ascending order of
+ * buffer size from the base of its array, so the first pool at least a size
+ * (get_phys_port_poolinfo_bysize()) is the smallest that holds it. */
+static int get_eth_pool_info(struct eth_iface_info *eth_info,
+		const struct dpa_priv_s *priv)
+{
+	const struct dpa_bp *bp;
+	int ii;
+
+	//number of buffer pools in use by this port
+	eth_info->num_pools = (int)priv->bp_count;
+	if (eth_info->num_pools > MAX_PORT_BMAN_POOLS) {
+		DPA_ERROR("%s::invalid num pools value\n", __func__);
+		return FAILURE;
+	}
+	bp = priv->dpa_bp;
+	for (ii = 0; ii < eth_info->num_pools; ii++) {
+		eth_info->pool_info[ii].pool_id = bp->bpid ;
+		eth_info->pool_info[ii].buf_size = bp->size;
+		eth_info->pool_info[ii].count = bp->config_count;
+		eth_info->pool_info[ii].base_addr = bp->paddr;
+		bp++;
+	}
+	return SUCCESS;
+}
+
 //get interface information from OS device priv structure
 static int get_eth_iface_info(struct dpa_iface_info *iface_info,
 		char *name)
@@ -570,7 +597,6 @@ static int get_eth_iface_info(struct dpa_iface_info *iface_info,
 	struct dpa_priv_s *priv;
 	struct dpa_fq *dpa_fq;
 	struct dpa_fq *tmp;
-	struct dpa_bp *bp;
 	int ii;
 
 	device = dev_get_by_name(&init_net, name);	
@@ -655,21 +681,8 @@ static int get_eth_iface_info(struct dpa_iface_info *iface_info,
 			}
 		}
 	}
-	//get buffer pool info
-	//number of buffer pools in use by this port
-	eth_info->num_pools = (int)priv->bp_count;
-	if (eth_info->num_pools > MAX_PORT_BMAN_POOLS) {
-		DPA_ERROR("%s::invalid num pools value\n", __func__);
+	if (get_eth_pool_info(eth_info, priv))
 		return FAILURE;
-	}
-	bp = priv->dpa_bp;
-	for (ii = 0; ii < eth_info->num_pools; ii++) {
-		eth_info->pool_info[ii].pool_id = bp->bpid ;
-		eth_info->pool_info[ii].buf_size = bp->size; 
-		eth_info->pool_info[ii].count = bp->config_count;
-		eth_info->pool_info[ii].base_addr = bp->paddr;
-		bp++;
-	}
 	//get egress FQ info
 	for (ii = 0; ii < DPAA_ETH_TX_QUEUES; ii++) {
 		eth_info->eth_tx_fqinfo[ii].fq_base = priv->egress_fqs[ii]->fqid;
@@ -2661,7 +2674,7 @@ static bool port_tx_from_wire(struct eth_iface_info *eth,
  * with nothing told when an enqueue of it is refused -- a congestion group
  * full, the discard queue's tail drop -- which the port counts as a discard,
  * and when the buffer pool has nothing to take it in, which it counts apart:
- * the pool every DPAA port shares, which frames queued for a stalled port can
+ * the pools every DPAA port shares, which frames queued for a stalled port can
  * hold. */
 static bool port_bmi_read(const struct eth_iface_info *eth, e_FmPortCounters counter,
 			  u32 *count)

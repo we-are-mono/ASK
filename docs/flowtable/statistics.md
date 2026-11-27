@@ -288,7 +288,7 @@ reads is left out for a reading rather than counted twice. Measured: 32
 over-length frames into the LAN port moved its large, filter and
 `rx_dropped` counts by 32 and its bad count and `rx_missed_errors` by none;
 the punt meter's devlink drops matched the WAN port's filter count. A frame
-the port found no buffer for in the pool every DPAA port shares is a BMI
+the port found no buffer for in the pools every DPAA port shares is a BMI
 out-of-buffers discard and goes to `rx_missed_errors`, the counter Linux keeps
 for exactly that. A stalled port's queue could once hold that whole pool, and
 every port then missed everything it received; the queue's group now leaves it
@@ -310,10 +310,31 @@ size, without raising a count; tops it up while it holds less than half its
 size; and logs `receive pool N is receiving again` once it holds half. An
 episode adds at most the pool's size, so a loss that persists shows as
 repeated episodes.
+With two pools, FMan takes a frame into the smallest whose buffers hold it --
+its start margin, the frame and the 32-byte end margin -- and, when that pool
+is empty, into the jumbo one: nothing is discarded, and the standard pool,
+which only the CPU's receive of its own buffers refills, would stay empty, every
+standard frame charged a jumbo buffer again (measured on the DK: 1,000-byte
+datagrams charged 11,178 bytes after `pool_leak` drained the standard pool).
+Every receive that takes a frame from the ports' pools -- a port's own queues,
+WireGuard's steer queues, the Wi-Fi forwarder's -- counts each such frame against
+the pool it fits (`dpa_rx_spill()`),
+and the watch reads those frames as that pool's loss, as it reads a port's
+discards: two dry readings in a row with one since the first, and the same
+episode. Only a frame that reaches the CPU is counted; one forwarded in hardware
+is charged to no socket, and the first to reach the CPU in the jumbo pool
+counts.
 `ethtool -S` reports the same on every port: `bp free`, BMan's count beside
 the driver's `bp count [TOTAL]` (at idle they match, and a gap is a loss),
-`bp dry episodes` and `bp buffers reseeded`. Measured with CDX's test knob
-taking all 12,696 buffers: the DUT answered pings again 1.8 s later, after one
+`bp dry episodes` and `bp buffers reseeded`, all the receive pools together;
+and each pool on its own, `bp0` the standard one and `bp1` the jumbo one, by
+`bpid` and `size`, with its `count`, `free`, `dry episodes`, `buffers
+reseeded` and `spilled`, the frames taken into a larger pool for want of one
+of its buffers (the port's sysfs `bpids` lists them in that order). The test knob
+(`/sys/module/cdx/parameters/pool_leak`) takes `N` or `all` from every pool,
+or, after `standard ` or `jumbo `, from that one. Measured when the ports had one
+pool, the jumbo one, with the knob taking all 12,696 of its buffers: the DUT
+answered pings again 1.8 s later, after one
 episode put back 12,696, and at idle BMan held what the driver counts again,
 as it did on a second leak the same boot (`dpaa_rx_pool_recovery.py`);
 without the watch it answered none for 16 minutes, until rebooted.

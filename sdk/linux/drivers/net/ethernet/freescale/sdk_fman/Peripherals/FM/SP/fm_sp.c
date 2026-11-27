@@ -581,6 +581,24 @@ t_Error FM_VSP_ConfigBufferPrefixContent(t_Handle h_FmVsp, t_FmBufferPrefixConte
 }
 EXPORT_SYMBOL(FM_VSP_ConfigBufferPrefixContent);
 
+t_Error FM_VSP_ConfigBufEndMargin(t_Handle h_FmVsp, uint16_t endMargin)
+{
+    t_FmVspEntry *p_FmVspEntry = (t_FmVspEntry*)h_FmVsp;
+
+    SANITY_CHECK_RETURN_ERROR(p_FmVspEntry, E_INVALID_HANDLE);
+    SANITY_CHECK_RETURN_ERROR(p_FmVspEntry->p_FmVspEntryDriverParams, E_INVALID_HANDLE);
+    if ((endMargin % OFFSET_UNITS) || (endMargin > MAX_EXT_BUFFER_OFFSET))
+        RETURN_ERROR(MAJOR, E_INVALID_VALUE,
+                     ("endMargin has to be a multiple of %d up to %d",
+                      OFFSET_UNITS, MAX_EXT_BUFFER_OFFSET));
+
+    /* FM_VSP_Init() works out the start margin, and keeps this. */
+    p_FmVspEntry->bufMargins.endMargins = endMargin;
+
+    return E_OK;
+}
+EXPORT_SYMBOL(FM_VSP_ConfigBufEndMargin);
+
 uint8_t FM_VSP_GetRelativeProfileId(t_Handle h_FmVsp)
 {
     t_FmVspEntry *p_FmVspEntry = (t_FmVspEntry*)h_FmVsp;

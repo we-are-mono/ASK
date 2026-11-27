@@ -173,6 +173,25 @@ t_Error FM_VSP_Free(t_Handle h_FmVsp);
 t_Error FM_VSP_ConfigBufferPrefixContent(t_Handle                   h_FmVsp,
                                          t_FmBufferPrefixContent    *p_FmBufferPrefixContent);
 
+/**************************************************************************//**
+ @Function      FM_VSP_ConfigBufEndMargin
+
+ @Description   Calling this routine changes the external buffer end margin
+                in the internal driver data base from its default
+                configuration: none. FMan leaves that many bytes unwritten
+                at the end of every buffer it stores a frame into by this
+                profile, and reckons with them as it picks the pool whose
+                buffers hold the frame.
+
+ @Param[in]     h_FmVsp     A handle to a FM VSP module.
+ @Param[in]     endMargin   The end margin, a multiple of 16 bytes.
+
+ @Return        E_OK on success; Error code otherwise.
+
+ @Cautions      Allowed only following FM_VSP_Config() and before FM_VSP_Init().
+*//***************************************************************************/
+t_Error FM_VSP_ConfigBufEndMargin(t_Handle h_FmVsp, uint16_t endMargin);
+
 /** @} */ /* end of FM_VSP_adv_config_grp group */
 /** @} */ /* end of FM_VSP_init_grp group */
 

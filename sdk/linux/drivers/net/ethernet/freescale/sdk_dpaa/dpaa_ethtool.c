@@ -83,14 +83,37 @@ static char dpa_stats_global[][ETH_GSTRING_LEN] = {
 	"entered congestion",
 	"congested (0/1)",
 
-	/* The receive pool all private ports share, the same on each: what
-	 * BMan holds of it, beside the per-CPU "bp count" the driver keeps;
-	 * and the episodes its watch found it dry in, and the buffers they
-	 * put back (dpaa_eth_pool.c). */
+	/* The receive pools all private ports share, the same on each:
+	 * together, what BMan holds of them, beside the per-CPU "bp count" the
+	 * driver keeps, and the episodes their watch found one dry in and the
+	 * buffers they put back (dpaa_eth_pool.c); then each on its own,
+	 * smallest buffers first -- bp0 the standard class, bp1 the jumbo one,
+	 * zeros where there is one pool -- by its BMan pool ID and buffer size:
+	 * the driver's count of it on every CPU and what BMan holds (at idle
+	 * they match, and a gap is a loss), its episodes and their buffers, and
+	 * the frames FMan took into a larger pool for want of one of its
+	 * buffers (dpa_rx_spill()). */
 	"bp free",
 	"bp dry episodes",
-	"bp buffers reseeded"
+	"bp buffers reseeded",
+	"bp0 bpid",
+	"bp0 size",
+	"bp0 count",
+	"bp0 free",
+	"bp0 dry episodes",
+	"bp0 buffers reseeded",
+	"bp0 spilled",
+	"bp1 bpid",
+	"bp1 size",
+	"bp1 count",
+	"bp1 free",
+	"bp1 dry episodes",
+	"bp1 buffers reseeded",
+	"bp1 spilled"
 };
+
+/* The rows of each pool above. */
+#define DPA_STATS_POOL_LEN	7
 
 #define DPA_STATS_PERCPU_LEN ARRAY_SIZE(dpa_stats_percpu)
 #define DPA_STATS_GLOBAL_LEN ARRAY_SIZE(dpa_stats_global)
@@ -462,6 +485,8 @@ static void copy_stats(struct dpa_percpu_priv_s *percpu_priv, int num_cpus,
 static void dpa_get_ethtool_stats(struct net_device *net_dev,
 		struct ethtool_stats *stats, u64 *data)
 {
+	u64 pool_rows[DPA_PRIV_BP_MAX][DPA_STATS_POOL_LEN];
+	u64 held = 0, episodes = 0, reseeded = 0;
 	u64 bp_count, cg_time, cg_num, cg_status;
 	struct dpa_percpu_priv_s *percpu_priv;
 	struct qm_mcr_querycgr query_cgr;
@@ -470,6 +495,7 @@ static void dpa_get_ethtool_stats(struct net_device *net_dev,
 	struct dpa_priv_s *priv;
 	unsigned int num_cpus, offset;
 	int total_stats, i;
+	size_t b;
 
 	total_stats = dpa_get_sset_count(net_dev, ETH_SS_STATS);
 	priv     = netdev_priv(net_dev);
@@ -483,8 +509,11 @@ static void dpa_get_ethtool_stats(struct net_device *net_dev,
 	for_each_online_cpu(i) {
 		percpu_priv = per_cpu_ptr(priv->percpu_priv, i);
 
-		if (priv->percpu_count)
-			bp_count = *(per_cpu_ptr(priv->percpu_count, i));
+		/* The port's pools together. */
+		bp_count = 0;
+		for (b = 0; b < priv->bp_count; b++)
+			if (priv->dpa_bp[b].percpu_count)
+				bp_count += *per_cpu_ptr(priv->dpa_bp[b].percpu_count, i);
 
 		rx_errors.dme += percpu_priv->rx_errors.dme;
 		rx_errors.fpe += percpu_priv->rx_errors.fpe;
@@ -528,9 +557,35 @@ static void dpa_get_ethtool_stats(struct net_device *net_dev,
 	data[offset++] = cg_num;
 	data[offset++] = cg_status;
 
-	data[offset++] = priv->dpa_bp ? bman_query_free_buffers(priv->dpa_bp->pool) : 0;
-	dpa_pool_watch_stats(&data[offset], &data[offset + 1]);
-	offset += 2;
+	/* Each pool's rows, then the sums ahead of them; the strings name two
+	 * pools'. */
+	BUILD_BUG_ON(DPA_PRIV_BP_MAX != 2);
+	memset(pool_rows, 0, sizeof(pool_rows));
+	for (b = 0; b < DPA_PRIV_BP_MAX; b++) {
+		u64 *row = pool_rows[b];
+		const struct dpa_bp *dpa_bp;
+		int cpu;
+
+		if (!priv->dpa_bp || b >= priv->bp_count)
+			continue;
+		dpa_bp = &priv->dpa_bp[b];
+		dpa_pool_watch_stats(dpa_bp, &row[4], &row[5]);
+		episodes += row[4];
+		reseeded += row[5];
+		row[0] = dpa_bp->bpid;
+		row[1] = dpa_bp->size;
+		if (dpa_bp->percpu_count)
+			for_each_possible_cpu(cpu)
+				row[2] += *per_cpu_ptr(dpa_bp->percpu_count, cpu);
+		row[3] = bman_query_free_buffers(dpa_bp->pool);
+		held += row[3];
+		row[6] = dpa_pool_spilled(dpa_bp);
+	}
+	data[offset++] = held;
+	data[offset++] = episodes;
+	data[offset++] = reseeded;
+	memcpy(data + offset, pool_rows, sizeof(pool_rows));
+	offset += DPA_PRIV_BP_MAX * DPA_STATS_POOL_LEN;
 
 #ifdef CONFIG_CPE_FAST_PATH
 	/* Read rather than accumulated: these are hardware counters, and they

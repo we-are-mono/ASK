@@ -61,7 +61,7 @@ def test_ipsec_descriptor_drains_before_counters(tmp_path):
     (tmp_path / "ipsec_descriptor_types.inc").write_text(
         pdb[pdb.index("struct ipsec_encap_cbc {"):decap] + "\n"
         + re.search(r"^#define MAX_SHARED_DESC_SIZE\s.*$", layout, re.M).group() + "\n"
-        + layout[layout.index("struct desc_hdr {"):layout.index("/* For all Buffer pools")]
+        + layout[layout.index("struct desc_hdr {"):layout.index("#define IPSEC_BUFSIZE")]
         + re.search(r"^struct cipher_params \{.*?^\};", control, re.S | re.M).group() + "\n"
         + re.search(r"^struct auth_params \{.*?^\};", control, re.S | re.M).group() + "\n"
         + "\n".join(re.findall(r"^#define\s+(?:SA_MODE_TUNNEL|CDX_DPA_IPSEC_(?:IN|OUT)BOUND)\s.*$",

@@ -49,6 +49,7 @@ from ask_orch.counters import kernel_rx_packets  # noqa: F401 (shared helper)
 #                                        as the bridge's port; 172.29.78.0/24)
 #   flowtable_l2bridge.py  334          (ASK_FLOWTABLE_L2_PORT_VID, the same for
 #                                        bridged pairs)
+#   mcast_member_jumbo.py  335/336      (VLAN_IDS_MCAST_JUMBO, two jumbo routed oifs)
 #   flowtable_l2bridge.py  3900         (borrowed, see below; and 172.29.77.0/24
 #                                        between its two stations)
 #   flowtable_service_multicast_stacked_bridge.py 3900/3999 (borrowed on the WAN
@@ -69,6 +70,7 @@ VLAN_ID_MROUTE: int                   = 244
 VLAN_IDS_MROUTE_LIMIT: tuple[int, ...] = tuple(range(311, 320))
 VLAN_ID_MCAST_MTU: int                = 324
 VLAN_ID_JUMBO: int                    = 332
+VLAN_IDS_MCAST_JUMBO: tuple[int, ...] = (335, 336)
 VLAN_ID_PPPOE_WAN: int                = 3900
 
 # Bench wiring: the DUT's eth3 faces the LAN client VM, eth4 faces the

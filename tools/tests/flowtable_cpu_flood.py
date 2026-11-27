@@ -59,7 +59,7 @@ async def test_cpu_flood_leaves_the_pool(rig):
     share; what they cannot take is refused at the enqueue, a drop, and
     neither port loses anything for want of a buffer."""
     r = rig
-    bpid, idle = await pool_lowest(0)
+    bpid, idle = await pool_lowest(0, pool="standard")
     before = await port_drops()
     sent, (_, lowest) = await asyncio.gather(
         asyncio.to_thread(_flood, r.dut_wan_ip, 4),

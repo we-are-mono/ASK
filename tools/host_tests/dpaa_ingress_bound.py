@@ -1,10 +1,10 @@
 """The bound of a DPAA port's queues to the CPU, compiled from the kernel.
 
-A frame waiting for the CPU holds a buffer of the pool every private port
-receives into, so each port's ingress congestion groups refuse FMan's enqueue
-past a bound: a share of the port's own part of that pool, so that one port's
-flood leaves the others theirs. The pool's count is the running total of the
-ports probed so far, raised for each port after the first only once that
+A frame waiting for the CPU holds a buffer of one of the pools every private
+port receives into, so each port's ingress congestion groups refuse FMan's
+enqueue past a bound: a share of the port's own part of a pool, so that one
+port's flood leaves the others theirs. A pool's count is the running total of
+the ports probed so far, raised for each port after the first only once that
 port's groups are made: a bound taken from it grows with the port's place in
 the probe order (a half, a half, one, one and a half, two shares at the
 default ingress_quarters), not with the port.
@@ -42,12 +42,12 @@ def test_each_port_bounds_its_queues_by_its_own_share(tmp_path):
     probe = function(eth, "dpaa_eth_priv_probe")
     entry = re.search(r"\b(dpaa_eth_priv_ingress_\w+)\(priv\);", probe)
     assert entry, "the probe's ingress congestion group setup"
-    # What the pool's count is when a port makes its groups: the first port's
-    # share, as the pool is made with, and each later port's share once its
-    # probe raises the count, before its groups are made or after.
-    assert "dpa_bp->target_count = CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;" in function(
+    # What a pool's count is when a port makes its groups: the first port's
+    # share, as each pool is made with, and each later port's share once its
+    # probe raises the counts, before its groups are made or after.
+    assert "dpa_bp[i].target_count = CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;" in function(
         eth, "dpa_priv_bp_probe")
-    raise_at = probe.find("dpa_bp->config_count += CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;")
+    raise_at = probe.find("dpa_bp[b].config_count += CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;")
     # Every ingress group helper, in the order the driver defines them.
     helpers = re.findall(r"^static int (dpaa_eth_priv_ingress_\w+)\(", eth, re.M)
     assert entry[1] in helpers, helpers

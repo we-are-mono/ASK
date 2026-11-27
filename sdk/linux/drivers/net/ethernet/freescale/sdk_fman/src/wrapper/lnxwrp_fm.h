@@ -101,6 +101,7 @@ typedef struct {
     t_Handle                    h_DefNetEnv;
     t_Handle                    h_Schemes[FM_PCD_KG_NUM_OF_SCHEMES];
     t_FmBufferPrefixContent     buffPrefixContent;
+    uint16_t                    rxBufEndMargin;     /* fm_set_rx_port_params() */
     t_Handle                    h_Dev;
     t_Handle                    h_DfltVsp;
     t_Handle                    h_LnxWrpFmDev;

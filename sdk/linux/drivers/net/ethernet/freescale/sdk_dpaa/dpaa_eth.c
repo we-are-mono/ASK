@@ -105,11 +105,12 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
 
 #define DPAA_ETH_MAX_PAD (L1_CACHE_BYTES * 8)
 
-static uint8_t dpa_priv_common_bpid;
-/* The per-CPU fill of that common pool, counted once for every private port
- * (dpaa_eth_priv_probe()). Allocated with the first port and kept: private
- * ports are not removed. */
-static int __percpu *dpa_priv_common_count;
+/* The receive pools every private port shares, in ascending order of buffer
+ * size, and how many: made by the first port's probe (dpa_priv_bp_probe()),
+ * whose device memory holds their records, each with its per-CPU count, and
+ * borrowed by every later port. Private ports are not removed. */
+static struct dpa_bp *dpa_priv_common_bp;
+static size_t dpa_priv_common_bp_count;
 
 
 
@@ -433,19 +434,24 @@ static enum qman_cb_dqrr_result priv_rx_error_dqrr(struct qman_portal *portal,
 	struct net_device		*net_dev;
 	struct dpa_priv_s		*priv;
 	struct dpa_percpu_priv_s	*percpu_priv;
-	int				*count_ptr;
+	struct dpa_bp			*dpa_bp;
 
 	net_dev = ((struct dpa_fq *)fq)->net_dev;
 	priv = netdev_priv(net_dev);
 
 	percpu_priv = raw_cpu_ptr(priv->percpu_priv);
-	count_ptr = raw_cpu_ptr(priv->percpu_count);
 #ifndef CONFIG_FSL_ASK_QMAN_PORTAL_NAPI
 	if (dpaa_eth_napi_schedule(percpu_priv, portal, sched_napi))
 		return qman_cb_dqrr_stop;
 #endif
 
-	if (unlikely(dpaa_eth_refill_bpools(priv->dpa_bp, count_ptr,
+	/* The frame's own pool is refilled, as a frame on the default queue
+	 * refills its own; one in no pool of the port's is counted all the
+	 * same, and goes back where it came from (dpa_fd_release()). */
+	dpa_bp = dpa_priv_bp(priv, dq->fd.bpid);
+	if (likely(dpa_bp) &&
+	    unlikely(dpaa_eth_refill_bpools(dpa_bp,
+			raw_cpu_ptr(dpa_bp->percpu_count),
 			CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD)))
 		/* Unable to refill the buffer pool due to insufficient
 		 * system memory. Just release the frame back into the pool,
@@ -471,11 +477,9 @@ priv_rx_default_dqrr(struct qman_portal *portal, struct qman_fq *fq,
 
 	net_dev = ((struct dpa_fq *)fq)->net_dev;
 	priv = netdev_priv(net_dev);
-	dpa_bp = priv->dpa_bp;
 
 	/* IRQ handler, non-migratable; safe to use raw_cpu_ptr here */
 	percpu_priv = raw_cpu_ptr(priv->percpu_priv);
-	count_ptr = raw_cpu_ptr(priv->percpu_count);
 #ifndef CONFIG_FSL_ASK_QMAN_PORTAL_NAPI
 	if (unlikely(dpaa_eth_napi_schedule(percpu_priv, portal, sched_napi)))
 		return qman_cb_dqrr_stop;
@@ -483,6 +487,20 @@ priv_rx_default_dqrr(struct qman_portal *portal, struct qman_fq *fq,
 
 	/* Trace the Rx fd */
 	trace_dpa_rx_fd(net_dev, fq, &dq->fd);
+
+	/* The frame's own pool: FMan took its buffer from the smallest of the
+	 * port's pools whose buffers hold it whole, and that pool's count is
+	 * the one the frame moves. A frame in no pool of the port's was not
+	 * received by it, and goes back where it came from.
+	 */
+	dpa_bp = dpa_priv_bp(priv, dq->fd.bpid);
+	if (unlikely(!dpa_bp)) {
+		percpu_priv->stats.rx_dropped++;
+		dpa_fd_release(net_dev, &dq->fd);
+		return qman_cb_dqrr_consume;
+	}
+	count_ptr = raw_cpu_ptr(dpa_bp->percpu_count);
+	dpa_rx_spill(priv, dpa_bp, &dq->fd);
 
 	/* Vale of plenty: make sure we didn't run out of buffers */
 
@@ -494,8 +512,8 @@ priv_rx_default_dqrr(struct qman_portal *portal, struct qman_fq *fq,
 		 */
 		dpa_fd_release(net_dev, &dq->fd);
 	else
-		_dpa_rx(net_dev, portal, priv, percpu_priv, &dq->fd, fq->fqid,
-			count_ptr, ctx);
+		_dpa_rx(net_dev, portal, priv, percpu_priv, dpa_bp, &dq->fd,
+			fq->fqid, count_ptr, ctx);
 
 	return qman_cb_dqrr_consume;
 }
@@ -1009,21 +1027,55 @@ static int dpa_private_netdev_init(struct net_device *net_dev)
 	return dpa_netdev_init(net_dev, mac_addr, tx_timeout);
 }
 
+/* The receive pools every private port shares, smallest buffers first, as
+ * FMan is given them (dpaa_eth_init_rx_port()), and how many in *@count. FMan
+ * takes each frame into the smallest buffer that holds it whole, its start
+ * and end margins included, so a frame is always in one buffer -- which
+ * WireGuard's seal, the detour, the Wi-Fi forwarder and the fragmenter rely
+ * on at every MTU up to 9000 -- and the skb built over the buffer is charged
+ * for it. The jumbo class holds the largest frame a port takes; the standard
+ * class a frame at the standard MTU behind the port's receive headroom
+ * @headroom (dpa_bp_std_size()), so such a frame is charged ~2.5 KB, not the
+ * jumbo buffer's ~10.5 KB. With erratum A050385, or without the jumbo layout,
+ * there is the one class. Each pool keeps a per-CPU count of its own, and is
+ * kept at one port's share of buffers per CPU, to which every port probed
+ * after this one adds its own (dpaa_eth_priv_probe()). Device memory of the
+ * port probing, as every later port borrows it.
+ */
 static struct dpa_bp * __cold
-dpa_priv_bp_probe(struct device *dev)
+dpa_priv_bp_probe(struct device *dev, unsigned int headroom, size_t *count)
 {
 	struct dpa_bp *dpa_bp;
+	size_t i, n = 1;
 
-	dpa_bp = devm_kzalloc(dev, sizeof(*dpa_bp), GFP_KERNEL);
+#ifdef CONFIG_FSL_DPAA_ETH_JUMBO_FRAME
+	if (likely(!fm_has_errata_a050385()))
+		n = DPA_PRIV_BP_MAX;
+#endif
+	dpa_bp = devm_kcalloc(dev, n, sizeof(*dpa_bp), GFP_KERNEL);
 	if (unlikely(dpa_bp == NULL)) {
-		dev_err(dev, "devm_kzalloc() failed\n");
+		dev_err(dev, "devm_kcalloc() failed\n");
 		return ERR_PTR(-ENOMEM);
 	}
 
-	dpa_bp->target_count = CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;
+	/* The largest class last; of two, the standard one first. */
+	dpa_bp[n - 1].size = dpa_bp_jumbo_size();
+	if (n > 1)
+		dpa_bp[0].size = dpa_bp_std_size(headroom);
 
-	dpa_bp->free_buf_cb = _dpa_bp_free_pf;
+	for (i = 0; i < n; i++) {
+		dpa_bp[i].target_count = CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;
+		dpa_bp[i].free_buf_cb = _dpa_bp_free_pf;
+		dpa_bp[i].percpu_count = devm_alloc_percpu(dev, int);
+		dpa_bp[i].percpu_spill = devm_alloc_percpu(dev, unsigned long);
+		if (unlikely(!dpa_bp[i].percpu_count ||
+			     !dpa_bp[i].percpu_spill)) {
+			dev_err(dev, "devm_alloc_percpu() failed\n");
+			return ERR_PTR(-ENOMEM);
+		}
+	}
 
+	*count = n;
 	return dpa_bp;
 }
 
@@ -1125,39 +1177,45 @@ static int dpa_priv_bp_create(struct net_device *net_dev, struct dpa_bp *dpa_bp,
 		dev_dbg(net_dev->dev.parent,
 			"Using private BM buffer pools\n");
 
-	priv->bp_count = count;
+	/* The port's pools are the array, from its base: the smallest first. */
+	priv->dpa_bp = dpa_bp;
 
 	for (i = 0; i < count; i++) {
 		int err;
 		err = dpa_bp_alloc(&dpa_bp[i], net_dev->dev.parent);
 		if (err < 0) {
+			/* Let go of the pools held so far. */
+			priv->bp_count = i;
 			dpa_bp_free(priv);
 			priv->dpa_bp = NULL;
+			priv->bp_count = 0;
 			return err;
 		}
-
-		priv->dpa_bp = &dpa_bp[i];
 	}
 
-	dpa_priv_common_bpid = priv->dpa_bp->bpid;
+	priv->bp_count = count;
 	return 0;
 }
 
 static void dpa_priv_bp_seed(struct net_device *net_dev)
 {
 	struct dpa_priv_s *priv = netdev_priv(net_dev);
-	struct dpa_bp *dpa_bp = priv->dpa_bp;
+	size_t b;
 	int i;
 
-	/* Give each CPU an allotment of buffers */
-	for_each_possible_cpu(i) {
-		/* Although we access another CPU's counters here
-		 * we do it at boot time so it is safe
-		 */
-		int *count_ptr = per_cpu_ptr(priv->percpu_count, i);
+	/* Give each CPU an allotment of buffers of each pool */
+	for (b = 0; b < priv->bp_count; b++) {
+		struct dpa_bp *dpa_bp = &priv->dpa_bp[b];
 
-		dpaa_eth_refill_bpools(dpa_bp, count_ptr,
-			CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD);
+		for_each_possible_cpu(i) {
+			/* Although we access another CPU's counters here
+			 * we do it at boot time so it is safe
+			 */
+			int *count_ptr = per_cpu_ptr(dpa_bp->percpu_count, i);
+
+			dpaa_eth_refill_bpools(dpa_bp, count_ptr,
+				CONFIG_FSL_DPAA_ETH_REFILL_THRESHOLD);
+		}
 	}
 }
 
@@ -1171,7 +1229,10 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 	struct device *dev;
 	struct device_node *dpa_node;
 	struct dpa_bp *dpa_bp;
-	size_t count = 1;
+	size_t count, b;
+	/* Whether this port made the pools, or raised them by its share. */
+	bool made = false, raised = false;
+	unsigned int headroom;
 	struct net_device *net_dev = NULL;
 	struct dpa_priv_s *priv = NULL;
 	struct dpa_percpu_priv_s *percpu_priv;
@@ -1186,19 +1247,6 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 	if (!of_device_is_available(dpa_node))
 		return -ENODEV;
 
-	/* Get the buffer pools assigned to this interface;
-	 * run only once the default pool probing code
-	 *
-	 * The pool's record is the first port's device memory, which every
-	 * later port borrows: unbinding that port by hand would leave the
-	 * others' record, and the pool watch's, dangling. Private ports are
-	 * never removed.
-	 */
-	dpa_bp = (dpa_bpid2pool(dpa_priv_common_bpid)) ? :
-			dpa_priv_bp_probe(dev);
-	if (IS_ERR(dpa_bp))
-		return PTR_ERR(dpa_bp);
-
 	/* Allocate this early, so we can store relevant information in
 	 * the private area (needed by 1588 code in dpa_mac_probe)
 	 */
@@ -1210,7 +1258,7 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 	net_dev = alloc_etherdev_mq(sizeof(*priv), DPAA_ETH_TX_QUEUES_MAX);
 	if (!net_dev) {
 		dev_err(dev, "alloc_etherdev_mq() failed\n");
-		goto alloc_etherdev_mq_failed;
+		return -ENOMEM;
 	}
 	/* alloc_etherdev_mq() reports every allocated queue as usable. Narrow
 	 * that to the queues that actually have an egress FQ behind them, so
@@ -1235,7 +1283,7 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 
 	mac_dev = dpa_mac_probe(_of_dev);
 	if (IS_ERR(mac_dev) || !mac_dev) {
-		err = PTR_ERR(mac_dev);
+		err = mac_dev ? PTR_ERR(mac_dev) : -ENODEV;
 		goto mac_probe_failed;
 	}
 
@@ -1246,15 +1294,33 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 				  GFP_KERNEL);
 	if (!buf_layout) {
 		dev_err(dev, "devm_kzalloc() failed\n");
+		err = -ENOMEM;
 		goto alloc_failed;
 	}
 	dpa_set_buffers_layout(mac_dev, buf_layout);
+	headroom = dpa_get_headroom(&buf_layout[RX]);
 
-	/* For private ports, need to compute the size of the default
-	 * buffer pool, based on FMan port buffer layout;also update
-	 * the maximum buffer size for private ports if necessary
+	/* The receive pools every private port shares: the first port makes
+	 * them, sized for its receive headroom, and every later one borrows
+	 * them. Their records are the first port's device memory: unbinding
+	 * that port by hand would leave the others' records, and the pool
+	 * watch's, dangling. Private ports are never removed.
 	 */
-	dpa_bp->size = dpa_bp_size(&buf_layout[RX]);
+	dpa_bp = dpa_priv_common_bp;
+	count = dpa_priv_common_bp_count;
+	if (!dpa_bp) {
+		dpa_bp = dpa_priv_bp_probe(dev, headroom, &count);
+		if (IS_ERR(dpa_bp)) {
+			err = PTR_ERR(dpa_bp);
+			goto alloc_failed;
+		}
+		made = true;
+	} else if (count > 1 &&
+		   headroom + DPA_STD_FRM_LEN + DPA_BP_END_MARGIN > dpa_bp[0].size) {
+		/* Still received, into the jumbo class, and charged for it. */
+		dev_warn(dev, "a standard frame behind this port's %u-byte receive headroom does not fit the shared %zu-byte standard buffers\n",
+			 headroom, dpa_bp[0].size);
+	}
 
 #ifdef CONFIG_FSL_DPAA_ETH_JUMBO_FRAME
 	/* The jumbo buffer layout is only of use when the L2 maximum frame
@@ -1277,12 +1343,16 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 	if (err < 0)
 		goto fq_probe_failed;
 	/* bp init */
-	pr_debug("%s: bpid %d, count %d\n", __func__,
-			dpa_bp->bpid, dpa_bp->config_count);
+	pr_debug("%s: %zu pools, the first %zu bytes, count %d\n", __func__,
+			count, dpa_bp->size, dpa_bp->config_count);
 	err = dpa_priv_bp_create(net_dev, dpa_bp, count);
 
 	if (err < 0)
 		goto bp_create_failed;
+	if (made) {
+		dpa_priv_common_bp = dpa_bp;
+		dpa_priv_common_bp_count = count;
+	}
 
 	priv->mac_dev = mac_dev;
 
@@ -1341,24 +1411,18 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 		memset(percpu_priv, 0, sizeof(*percpu_priv));
 	}
 
-	/* Every private port receives into the one common pool, so its fill is
-	 * counted once. Counted per port, a frame received on one port and
-	 * sent out of another found the sender's count already full and was
-	 * confirmed and freed, while the receiver refilled with new buffers --
-	 * an allocation and a free per forwarded frame. Each port still adds
-	 * its own share to what the pool is kept at, so the pool holds what
-	 * it did. */
-	if (!dpa_priv_common_count) {
-		dpa_priv_common_count = alloc_percpu(int);
-		if (!dpa_priv_common_count) {
-			dev_err(dev, "alloc_percpu() failed\n");
-			err = -ENOMEM;
-			goto alloc_percpu_failed;
-		}
-	} else {
-		dpa_bp->config_count += CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;
+	/* Every private port receives into the same pools, so each pool's fill
+	 * is counted once, on the pool's own per-CPU count. Counted per port, a
+	 * frame received on one port and sent out of another found the
+	 * sender's count already full and was confirmed and freed, while the
+	 * receiver refilled with new buffers -- an allocation and a free per
+	 * forwarded frame. Each port still adds its own share to what each
+	 * pool is kept at, so the pools hold what one did per port. */
+	if (!made) {
+		for (b = 0; b < count; b++)
+			dpa_bp[b].config_count += CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;
+		raised = true;
 	}
-	priv->percpu_count = dpa_priv_common_count;
 
 	/* Initialize NAPI */
 	err = dpa_private_napi_add(net_dev);
@@ -1367,11 +1431,10 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 		goto napi_add_failed;
 
 	err = dpa_private_netdev_init(net_dev);
-
-	dpa_priv_bp_seed(net_dev);
-
 	if (err < 0)
 		goto netdev_init_failed;
+
+	dpa_priv_bp_seed(net_dev);
 
 	dpaa_eth_sysfs_init(&net_dev->dev);
 
@@ -1381,7 +1444,7 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 
 	priv->ifinfo = NULL;
 
-	/* Watched from here, as it receives into the shared pool. */
+	/* Watched from here, as it receives into the shared pools. */
 	dpa_pool_watch_add(priv);
 
 	pr_info("fsl_dpa: Probed interface %s\n", net_dev->name);
@@ -1391,6 +1454,9 @@ dpaa_eth_priv_probe(struct platform_device *_of_dev)
 netdev_init_failed:
 napi_add_failed:
 	dpa_private_napi_del(net_dev);
+	if (raised)
+		for (b = 0; b < count; b++)
+			dpa_bp[b].config_count -= CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT;
 alloc_percpu_failed:
 	dpa_fq_free(dev, &priv->dpa_fq_list);
 fq_alloc_failed:
@@ -1401,17 +1467,21 @@ rx_cgr_init_failed:
 tx_cgr_init_failed:
 get_channel_failed:
 	dpa_bp_free(priv);
+	if (made) {
+		/* Not made after all: the next port makes them again. */
+		dpa_priv_common_bp = NULL;
+		dpa_priv_common_bp_count = 0;
+	}
 bp_create_failed:
 fq_probe_failed:
+	/* Device memory of this port's: the pools' records and their
+	 * counts, if it made them, go with the failed probe. */
 alloc_failed:
 mac_probe_failed:
 	dev_set_drvdata(dev, NULL);
 	/* Reached before drvdata is set, so it has nothing to undo. */
 netif_set_real_num_tx_queues_failed:
 	free_netdev(net_dev);
-alloc_etherdev_mq_failed:
-	if (atomic_read(&dpa_bp->refs) == 0)
-		devm_kfree(dev, dpa_bp);
 
 	return err;
 }

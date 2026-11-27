@@ -319,8 +319,8 @@ with multiprocessing.Pool(4) as pool:
 
 
 async def test_sec_slower_than_its_input_leaves_the_pool(ipv6_rig):
-    """Frames waiting for SEC hold buffers of the pool every DPAA port receives
-    into, as frames waiting on a port do (A341). Offered more than it can
+    """Frames waiting for SEC hold buffers of the standard pool every DPAA port
+    receives into, as frames waiting on a port do (A341). Offered more than it can
     encrypt -- the LAN VM at line rate on a flow in hardware -- its input
     queues hold no more of that pool than their share, and what SEC has no
     room for is refused at the LAN port's enqueue, a drop, never lost for want
@@ -343,7 +343,7 @@ async def test_sec_slower_than_its_input_leaves_the_pool(ipv6_rig):
                      "both directions of the flow should be in hardware")
         transport.close()
         start, before = await r.state(), await port_drops()
-        bpid, idle = await pool_lowest(0)
+        bpid, idle = await pool_lowest(0, pool="standard")
         (_, lowest), flood = await asyncio.gather(
             pool_lowest(6, bpid),
             lan_run_python(r.lan, FLOOD.format(lan=LAN_IPV6, sport=STALL_SPORT, wan=WAN_IPV6,

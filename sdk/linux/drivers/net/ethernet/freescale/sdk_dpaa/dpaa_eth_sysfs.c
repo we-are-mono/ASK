@@ -148,9 +148,11 @@ static ssize_t dpaa_eth_show_bpids(struct device *dev,
 	struct dpa_bp *dpa_bp = priv->dpa_bp;
 	int i = 0;
 
+	/* One a line, smallest buffers first: a private port's standard pool,
+	 * then its jumbo pool. */
 	for (i = 0; i < priv->bp_count; i++)
-		bytes += snprintf(buf + bytes, PAGE_SIZE, "%u\n",
-				dpa_bp[i].bpid);
+		bytes += scnprintf(buf + bytes, PAGE_SIZE - bytes, "%u\n",
+				   dpa_bp[i].bpid);
 
 	return bytes;
 }

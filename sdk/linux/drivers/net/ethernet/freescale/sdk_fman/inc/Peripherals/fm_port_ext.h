@@ -581,6 +581,28 @@ t_Error FM_PORT_ConfigBufferPrefixContent(t_Handle                      h_FmPort
 t_Error FM_PORT_ConfigExtBufPools(t_Handle h_FmPort, t_FmExtPools *p_FmExtPools);
 
 /**************************************************************************//**
+ @Function      FM_PORT_ConfigBufEndMargin
+
+ @Description   Calling this routine changes the external buffer end margin
+                in the internal driver data base from its default
+                configuration: [DEFAULT_PORT_BufMargins_endMargins]. FMan
+                leaves that many bytes unwritten at the end of every buffer
+                it receives a frame into, and reckons with them as it picks
+                the pool whose buffers hold the frame. The start margin
+                follows from the buffer prefix content.
+
+                May be used for Rx ports only
+
+ @Param[in]     h_FmPort    A handle to a FM Port module.
+ @Param[in]     endMargin   The end margin, a multiple of 16 bytes.
+
+ @Return        E_OK on success; Error code otherwise.
+
+ @Cautions      Allowed only following FM_PORT_Config() and before FM_PORT_Init().
+*//***************************************************************************/
+t_Error FM_PORT_ConfigBufEndMargin(t_Handle h_FmPort, uint16_t endMargin);
+
+/**************************************************************************//**
  @Function      FM_PORT_ConfigErrorsToDiscard
 
  @Description   Calling this routine changes the behaviour on error parameter

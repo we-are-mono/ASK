@@ -19,9 +19,10 @@ Whether the UDP direction took the detour depended on an unrelated IPsec policy
 being configured (ft_mtu_refused() is skipped then), so that case runs both
 ways.
 
-The Ethernet pool's loss is read at idle as the driver's own count of what it
-seeded (`ethtool -S`'s `bp count`) less what BMan holds (its sysfs pool_count):
-the driver never learns of a buffer the hardware keeps.
+The standard receive pool's loss -- the pool every frame here lands in -- is
+read at idle as the driver's own count of what it seeded less what BMan holds,
+both from `ethtool -S` (bp0 count, bp0 free): the driver never learns of a
+buffer the hardware keeps.
 """
 import asyncio
 import json
@@ -83,26 +84,39 @@ class WanEnd:
         self.sock.close()
 
 
-async def ethernet_pool(r, bpid=None):
-    """(the pool's id, what the hardware has lost from it): the driver's
-    seeded count less BMan's, at idle. The Ethernet pool is by far the
-    largest -- cdx's own pools hold 512 or 3584 -- and stays so even after a
-    leak has taken thousands from it, which matching the driver's count
-    would not."""
-    await asyncio.sleep(1)
+# What `ethtool -S` reports of each receive pool the DPAA ports share.
+POOL_ROWS = ("bpid", "size", "count", "free", "dry episodes", "buffers reseeded", "spilled")
+
+
+async def ethernet_pools(r):
+    """Each receive pool the DPAA ports share, smallest buffers first -- the
+    standard pool, then the jumbo one -- as `ethtool -S` reports it (bp0,
+    bp1): its BMan pool ID and buffer size, the driver's count of it on
+    every CPU and what BMan holds, its dry episodes and the buffers they put
+    back, and the frames FMan took into a larger pool for want of one of its
+    buffers. A pool the ports do not have reads size 0 and is left out."""
     out = (await command(r.target, r.session, "ethtool", "-S", TARGET_LAN_IF))["stdout"]
-    seeded = int(re.search(r"bp count \[TOTAL\]:\s*(\d+)", out).group(1))
-    if bpid is None:
-        counts = {}
-        for pool in range(64):
-            try:
-                counts[pool] = int((await read(r.target, r.session, f"{POOLS}/{pool}")).strip())
-            except Exception:
-                continue
-        bpid = max(counts, key=counts.get)
-        assert counts[bpid] > 4096, ("no pool large enough to be the Ethernet pool", seeded, counts)
-    held = int((await read(r.target, r.session, f"{POOLS}/{bpid}")).strip())
-    return bpid, seeded - held
+    pools = []
+    for n in range(2):
+        row = {}
+        for name in POOL_ROWS:
+            found = re.search(rf"^\s*bp{n} {re.escape(name)}:\s*(\d+)", out, re.M)
+            assert found, (f"no bp{n} {name} in ethtool -S", out)
+            row[name] = int(found.group(1))
+        if row["size"]:
+            pools.append(row)
+    assert pools, ("ethtool -S names no receive pool", out)
+    return pools
+
+
+async def ethernet_pool(r, pool="standard"):
+    """(the pool's id, what the hardware has lost from it) of the receive
+    pool `pool` names, "standard" or "jumbo": the driver's count of it less
+    what BMan holds, at idle."""
+    assert pool in ("standard", "jumbo"), pool
+    await asyncio.sleep(1)
+    row = (await ethernet_pools(r))[0 if pool == "standard" else -1]
+    return row["bpid"], row["count"] - row["free"]
 
 
 async def sealed(r):
@@ -189,10 +203,10 @@ async def policy(request, wg_rig):
 async def test_udp_into_the_tunnel_stays_in_software(wg_rig, policy, wan_end):
     """UDP into the tunnel is never installed, whether or not an IPsec policy
     is configured: every datagram is delivered by Linux's own path, none is
-    sealed by cdx, and the Ethernet pool keeps every buffer."""
+    sealed by cdx, and the standard receive pool keeps every buffer."""
     r = wg_rig
     await offered(r)
-    bpid, lost = await ethernet_pool(r)
+    bpid, lost = await ethernet_pool(r, "standard")
     seals = await sealed(r)
     # Paced for Linux's own path on a debug kernel.
     sent = await lan_send(r, FRAMES, 200, gap=0.001)
@@ -204,7 +218,7 @@ async def test_udp_into_the_tunnel_stays_in_software(wg_rig, policy, wan_end):
     rows = udp_rows(await r.state())
     assert not rows, ("the UDP direction into the tunnel was installed", rows)
     assert await sealed(r) == seals, "cdx sealed a datagram of a direction it should not carry"
-    _, after = await ethernet_pool(r, bpid)
+    _, after = await ethernet_pool(r, "standard")
     assert after - lost < SLACK, (f"pool {bpid} lost {after - lost} buffers for {FRAMES} frames", lost, after)
 
 
