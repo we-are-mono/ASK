@@ -391,7 +391,11 @@ of any IPv4 frame whose TTL is 0 or 1 without confirming its IPv4 header
 an IPv6 hop limit, so no table keyed on an IP header is searched for it. Such
 a frame reaches the CPU through the punt meter and the bridge floods it in
 software, exactly as it does today; a TTL-1 stream spends the punt rate every
-exception shares, 195312 packets a second by default (A370).
+exception shares, 195312 packets a second by default (A370). A frame with
+IPv4 options or an IPv6 hop-by-hop header ends the parse the same way (A369),
+which a data stream rarely carries. IGMP and MLD messages carry them, a Router
+Alert, but also a TTL or hop limit of 1, so the check above already ended
+their parse.
 
 For *routed* multicast that is correct and unremarkable: TTL 1 means do not
 forward beyond this link, so a router must not replicate it. For a **bridge**

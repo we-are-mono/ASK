@@ -111,7 +111,12 @@ on the inner header and misses: those frames go to the CPU, which forwards
 them through the software flowtable. A tunnel's inner TCP SYN, FIN and RST go
 to the CPU too, as `cdx_sp.xml` sends every such segment, and so does a 6in4
 frame whose outer ECN field is CE, which the parser leaves to Linux for a
-tunnel the DUT ends (A372); forwarded, it keeps its mark.
+tunnel the DUT ends (A372); forwarded, it keeps its mark. A transit frame
+with options on either IPv4 header, or a hop-by-hop header on an IPv6 one,
+goes to the CPU too, as every such packet does (A369): Linux drops a source
+route and answers Parameter Problem for options that do not parse, where the
+three-tuple entry would forward the frame whole
+(`flowtable_ipv4_options.py::test_transit_outer_header_with_options`).
 
 ## Proof on the rig
 

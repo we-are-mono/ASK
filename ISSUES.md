@@ -750,8 +750,8 @@ result independently of those temporary files.
   mask (`fmbm_rfsem`, +0x6C) so those frames reach `priv_rx_error_dqrr` with their FD status, then tell a parse or
   KeyGen error at minimum length from an FMan resource limit.
 
-- [-] **A369 — IPv4 TCP with IP options is forwarded by its offloaded entry, unlike Linux's flowtable.** Wontfix: only
-  Record Route/Timestamp go unrecorded (routers default to accepting source routes).
+- [x] **A369 — IPv4 packets with options, and IPv6 ones with hop-by-hop options, rode entries Linux would refuse.**
+  The parser punts them, but hop-by-hop on the offline port, whose key refuses it, A473 (_:/^cdx: leave every IPv4 packet with options_).
 
 - [x] **A368 — inbound tunnel ESP behind outer IPv6 extension headers or IPv4 options was never decrypted.** The submit
   gives SEC the outer header's length; IPv4 UDP behind options goes to the CPU (_:/^ipsec: describe a tunnel frame's outer header_).

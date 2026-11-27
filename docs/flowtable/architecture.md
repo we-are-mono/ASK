@@ -362,9 +362,22 @@ endpoint closure/reset, Linux visibility of FIN/RST, hardware retirement and
 bounded native conntrack expiry; it does not require a particular intermediate
 conntrack state label. See the [TCP evidence](history/connections-and-admission.md#tcp-increment-and-validation-2026-09-14).
 
+On the receive ports the soft parser likewise ends the parse, unconfirmed, of
+any IPv4 packet with options and any IPv6 packet with a hop-by-hop header,
+whatever follows, so no routed entry matches it and Linux applies what its
+stack does with them: source routes dropped, Parameter Problem for options
+that do not parse, every hop-by-hop option acted on (A369). On the IPsec
+offline port the IPv6 check is skipped, and the key refuses such a packet
+instead: its TCP and UDP keys carry the first IP header's protocol, which
+names the hop-by-hop header (A473). A bridged pair's entry still carries such
+a frame, as the bridge would.
+
 Packet restrictions must hold for later packets with the same tuple, not just
 the admission packet. The existing parser/preemptive checks and Linux fallback
-have focused routed-UDP evidence for TTL/MTU exceptions, options and fragments.
+have focused routed-UDP evidence for TTL/MTU exceptions and fragments, and
+`flowtable_ipv4_options.py` covers options on TCP, both tunnel modes, a tagged
+LAN, transit tunnels, a PPPoE session's download (`flowtable_pppoe.py`) and
+IPv6 hop-by-hop headers, native and inside 6o4.
 Each new feature combination still needs its own exception proof; the first
 static TCP/UDP SNAT increment does not establish every NAT exception combination.
 

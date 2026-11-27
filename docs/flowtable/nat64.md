@@ -68,8 +68,8 @@ and each result verified from the raw bytes.
 | Frame length | Changes by the header difference **plus 2**: every translated frame carries 2 bytes past its IP packet ([The trailing 2 bytes](#the-trailing-2-bytes)) |
 | Template length field | Must be the header's exact size (20 or 40). With 18, 22 or 24 the frame is lost |
 | UDP checksum 0 (IPv4) | Passed through as 0, which IPv6 forbids |
-| IPv6 extension headers | Not handled. The handler drops everything up to L4 but writes the IPv4 protocol from the *first* next header, so such packets must not reach the entry |
-| IPv4 options | Dropped: the replaced header's length is the parser's |
+| IPv6 extension headers | Not handled. The handler drops everything up to L4 but writes the IPv4 protocol from the *first* next header, so such packets must not reach the entry. One with hop-by-hop options never does: the soft parser hands it to the CPU (A369) |
+| IPv4 options | Dropped: the replaced header's length is the parser's. Such a packet never reaches the entry: the soft parser hands it to the CPU (A369) |
 | TCP SYN | Never reaches the flow entry: the classifier gives it to the CPU |
 
 ### The handlers
@@ -341,10 +341,12 @@ A translated pair gets one owner shared by its two directions
 * **Expiring TTL,** and DF packets too big once translated (both measured).
 * **ICMP and ICMPv6 of every kind:** Jool rewrites types, ids and inner
   packets, and the ICMPv6 checksum depends on the length.
-* **Fragments and IPv6 extension headers.** The opcode mistranslates an
-  extension header, so the classifier's handling of them must be confirmed
-  before an entry can see one. The opcode drops IPv4 options, as Jool does,
-  but Jool answers an unexpired source route with an ICMP error.
+* **Fragments, IPv4 options and IPv6 extension headers.** The opcode
+  mistranslates an extension header, so the classifier's handling of them must
+  be confirmed before an entry can see one; a hop-by-hop header goes to the
+  CPU from the soft parser, as do IPv4 options (A369). The opcode would drop
+  options, as Jool does, but Jool answers an unexpired source route with an
+  ICMP error.
 * **IPv4 UDP with checksum 0.** Jool recomputes it (NAT64) or drops it (SIIT
   without `compute-udp-csum-zero`); hardware would send it as 0. A translator
   must not offer such a flow. A sender checksums per socket, so one flow does

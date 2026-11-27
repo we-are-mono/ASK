@@ -239,6 +239,18 @@ Measured on the wire, 2026-10-11 (`flowtable_tunnel.py`):
   neighbours can overtake it. A far end in RFC 6040's normal mode copies an
   inner CE outward too, so through such a tunnel every CE-marked download goes
   that way.
+- **Options** on a frame received for the strip, IPv4 options on either
+  header or a hop-by-hop header on either IPv6 one, are Linux's (A369): the
+  soft parser hands the frame to the CPU before the strip entry is searched,
+  through the punt meter. Linux drops a source route on the outer header
+  before `sit` sees it and on the inner one at the tunnel device, and answers
+  Parameter Problem for options that do not parse. The strip would have
+  removed or forwarded them: a 6o4 entry keys neither the outer header's
+  length nor the inner header's next header, and the 4o6 entry for frames
+  behind the encapsulation limit's destination options keys their next
+  header, not the inner header; only the plain 4o6 entry, keying the inner
+  version and length byte, refused them (`flowtable_ipv4_options.py`). The
+  destination options of ip6tnl's encapsulation limit are not punted.
 
 Two things are not reproduced. An outer ECT(1) over an ECT(0) carried packet,
 which RFC 6040 §4.2 and Linux's decapsulation make ECT(1), leaves the strip

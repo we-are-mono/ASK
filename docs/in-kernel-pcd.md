@@ -64,7 +64,8 @@ make this port disagree with the soft parser's SEC test.
 The flowtable branch added bridged multicast tables, SEC-specific classification,
 and soft-parser fixes for PPPoE and VLAN frames on the SEC path. These are now
 represented in the kernel descriptors and the regenerated soft-parser bytecode
-(670 bytes, eight labels).
+(`CDX_SP_SIZE` and eight labels in `cdx/cdx_softparse.h`; `FM_PCD_PrsLoadSw()`
+takes at most 1980 bytes at its base of 0x20).
 
 The former loader also changed FMC's model in C, after compiling the XML.
 `cdx_pcd_tunnel_key()` preserves those changes: shared TCP/UDP keys include outer
@@ -241,6 +242,30 @@ Use the patched fmlib headers, not a pristine `sources/fmlib`. The
 ASK `fmc` patch added `FM_PORT_GetEnabled` calls to `fmc_exec.c` without
 stubbing the symbol in `FMCDummyDriver.c`, so host mode needs that one stub
 added before it links.
+
+`fmc`'s soft-parser output is not reproducible as it stands. `CENode`'s
+constructor leaves `CDyadic::dir` uninitialised, and for an operation on two
+operands of equal weight that stale heap byte picks which is evaluated first,
+so the instruction order or which of `WR0` and `WR1` holds each. libxml2 2.9
+seeds its hashing from `time(NULL)`, which changes what the heap held before,
+so the same XML assembles differently from one second to the next, every
+variant computing the same thing. Value-initialise `dyadic` in that
+constructor for a stable build, and judge a change by the assembly fmc writes
+with `DEBUG_SP` set in `FMCSP.cpp`, labels stripped, against the same build's
+assembly of the XML before it. That build writes `cdx_sp.asm`, `.code`, `.ir`
+and `.parsed` beside the file `-s` names, not into the working directory, so
+give it a copy of `cdx_sp.xml` in a scratch directory rather than the
+checkout's.
+
+The committed `cdx/cdx_softparse.h` is one such order, not the value-initialised
+one: three of its equal-weight operations (the 5th, 9th and 18th fmc's
+`CENode::assignWeight()` meets, in the Ethernet, VLAN and IPv4 schemas) take
+the right operand first. To reproduce it byte for byte, have
+`assignWeight()` set `dyadic.dir` for each equal-weight, non-immediate
+operation from bit n of a mask, n counting those operations from 0, and
+build with the mask 131344 (bits 4, 8 and 17). A change that adds no such
+operation ahead of the 18th keeps the committed order with the same mask;
+one that does shifts the bits after it.
 
 ## The soft-parser `$ccbase` offset
 

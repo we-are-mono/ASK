@@ -95,15 +95,19 @@
             <action type="exit" confirm="no" nextproto="end_parse"/>
           </if-true>
         </if>
-	<!-- SEC decrypts an inbound SA's frames against the 20-byte header its
-	     PDB states, a UDP header behind it for ESP-in-UDP, and would read
-	     IPv4 options as ESP: such a frame goes to the CPU, which tells SEC
-	     the header's length per frame. The port's UDP table hands ESP-in-UDP
-	     to SEC by ports this cannot see, so all UDP with options goes, as
-	     Linux's own flowtable leaves it to the stack too (ip_has_options()).
-	     Metered as the TTL check is. On the IPsec offline port ESP is SEC's
-	     own output. -->
-        <if expr="$logicalportid != 9 and (ipv4.nextp == 0x32 or ipv4.nextp == 0x11) and ipv4.hlen != 5">
+	<!-- IPv4 options are Linux's, whatever the protocol behind them. Its
+	     flowtable never forwards such a packet (ip_has_options()); its
+	     stack drops a source route the receiving device does not accept,
+	     answers Parameter Problem for options that do not parse, and
+	     writes Record Route and Timestamp when it forwards. An entry would
+	     do none of that, and SEC would read the options of an inbound SA's
+	     frame as ESP, its PDB stating a plain header. Ended unconfirmed and
+	     metered as the TTL check is, so a bridged pair's entry still
+	     carries the frame, as the bridge would. The length is compared
+	     first, the one compare other frames pay. On the IPsec offline port
+	     (9) ESP is SEC's output for an outbound SA, which keeps a transport
+	     packet's options; decrypted packets there are checked too. -->
+        <if expr="ipv4.hlen != 5 and ($logicalportid != 9 or ipv4.nextp != 0x32)">
           <if-true>
             <assign-variable name="$hpnia" value="0x500002"/>
             <action type="exit" confirm="no" nextproto="end_parse"/>
@@ -142,6 +146,21 @@
 	<!-- As for IPv4. ESP behind extension headers is not seen here, so the
 	     driver gives SEC no such frame with a hop limit of 1 or 0. -->
 	<if expr="(ipv6.hop == 1 or ipv6.hop == 0) and ($logicalportid != 9 or ipv6.nexthdr != 0x32)">
+          <if-true>
+            <assign-variable name="$hpnia" value="0x500002"/>
+            <action type="exit" confirm="no" nextproto="end_parse"/>
+          </if-true>
+        </if>
+	<!-- A hop-by-hop header is Linux's, as IPv4 options are: its stack
+	     acts on every option of one before forwarding (ip6_rcv_core()),
+	     dropping a packet for an option it does not know whose type says
+	     so, and its flowtable takes no extension header. The parser walks
+	     past it, so an entry would match what follows. Ended the same way.
+	     Not on the IPsec offline port, where SEC's transport output keeps
+	     the packet's hop-by-hop header ahead of ESP and the fixed header
+	     names it. Destination options are not checked: ip6tnl's
+	     encapsulation limit puts them on every 4o6 frame. -->
+	<if expr="ipv6.nexthdr == 0x00 and $logicalportid != 9">
           <if-true>
             <assign-variable name="$hpnia" value="0x500002"/>
             <action type="exit" confirm="no" nextproto="end_parse"/>

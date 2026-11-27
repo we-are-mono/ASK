@@ -4,8 +4,9 @@ Neither belongs to a netdev a `tc` filter could sit on, so cdx registers both
 on the FMAN's own devlink instance as trap policers. Policer 1 meters what the
 classifier punts to the CPU: every frame that misses every entry, the frames
 the soft parser ends the parse early for among them -- a TTL or hop limit of 0
-or 1, IPv4 ESP or UDP behind options, an IKE packet on the NAT-T port, a TCP
-SYN, FIN or RST, a PPPoE LCP frame, a 6o4 or 4o6 frame under an outer CE --
+or 1, IPv4 options, an IPv6 hop-by-hop header, an IKE packet on the NAT-T
+port, a TCP SYN, FIN or RST, a PPPoE LCP frame, a 6o4 or 4o6 frame under an
+outer CE --
 unless a flow's entry or a bridged pair takes them. Policer 2
 meters what the classifier hands to the SEC engine, which a flow bound for an
 offloaded SA meets instead of the profile its own class names. Each is a rate
@@ -272,9 +273,11 @@ print(json.dumps({{'sent': sent, 'seconds': time.perf_counter() - start}}))
 # kind addressed to the DUT itself. The first five were enqueued from the
 # parser, past every lookup and the meter (A370); a SYN and an LCP frame
 # always met it; a tunnel frame under an outer CE goes to Linux for RFC 6040's
-# decapsulation (A372).
+# decapsulation (A372); IPv4 options behind any protocol and an IPv6
+# hop-by-hop header are Linux's to act on (A369).
 PARSER_PUNTS = ("ttl_one", "hop_limit_one", "ipv4_options", "nat_t_ike", "pppoe_ttl_one",
-                "tcp_syn", "pppoe_lcp", "ce_6o4", "ce_4o6", "pppoe_ce_6o4")
+                "tcp_syn", "pppoe_lcp", "ce_6o4", "ce_4o6", "pppoe_ce_6o4", "tcp_options",
+                "hop_by_hop", "pppoe_tcp_options")
 PORT_PARSER = PORT + 18
 PPPOE_SESSION = 0x1234
 # Every scheme a lookup keyed on an IP header is reached through.
@@ -282,11 +285,12 @@ IP_SCHEMES = frozenset(f"cdx_{name}_dist" for name in (
     "esp4", "esp6", "udp4", "tcp4", "udp6", "tcp6", "ipv4multicast", "ipv6multicast",
     "bridged_mcast4", "bridged_mcast6", "tup3udp4", "tup3udp6"))
 # The scheme that must classify a kind's flood, if one is known, and those
-# that must classify none of it. The parser ends the first five and the CE
-# tunnel frames without confirming the header it stops at, so no table keyed
-# on that header, an entry of which would carry the frame on, is searched: a
-# routed group's root decrements a TTL of 1 to 0, the UDP table holds
-# ESP-in-UDP SAs, and a tunnel's strip loses an outer CE.
+# that must classify none of it. The parser ends the first five, the CE
+# tunnel frames and the options without confirming the header it stops at, so
+# no table keyed on that header, an entry of which would carry the frame on,
+# is searched: a routed group's root decrements a TTL of 1 to 0, the UDP table
+# holds ESP-in-UDP SAs, a tunnel's strip loses an outer CE, and a TCP or UDP
+# entry would forward what Linux drops or answers.
 CLASSIFIED = {
     "ttl_one": ("cdx_ethernet_dist", IP_SCHEMES),
     "hop_limit_one": ("cdx_ethernet_dist", IP_SCHEMES),
@@ -298,6 +302,9 @@ CLASSIFIED = {
     "ce_6o4": ("cdx_ethernet_dist", IP_SCHEMES),
     "ce_4o6": ("cdx_ethernet_dist", IP_SCHEMES),
     "pppoe_ce_6o4": ("cdx_pppoe_dist", IP_SCHEMES),
+    "tcp_options": ("cdx_ethernet_dist", IP_SCHEMES),
+    "hop_by_hop": ("cdx_ethernet_dist", IP_SCHEMES),
+    "pppoe_tcp_options": ("cdx_pppoe_dist", IP_SCHEMES),
 }
 
 
@@ -322,8 +329,8 @@ def pppoe_session(dut_mac, host_mac, protocol, payload):
 def parser_punt(kind, dut):
     """A socket and the function that sends one frame of `kind` through it,
     from this host to the DUT's own WAN address: UDP to a closed port, a SYN
-    to one, a PPPoE session frame for a session the DUT does not have, or a
-    tunnel's frame for a tunnel it does not have."""
+    or a bare ACK to one, a PPPoE session frame for a session the DUT does not
+    have, or a tunnel's frame for a tunnel it does not have."""
     if kind == "ce_6o4":
         sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, 41)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 3)
@@ -341,9 +348,15 @@ def parser_punt(kind, dut):
         inner = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:] + udp
         target = (dut["ipv6"], 0, 0, socket.if_nametoindex(dut["host_if"]))
         return sock, lambda n: sock.sendto(inner, target)
-    if kind == "hop_limit_one":
+    if kind in ("hop_limit_one", "hop_by_hop"):
         sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, 1)
+        if kind == "hop_limit_one":
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, 1)
+        else:
+            # A hop-by-hop header holding only PadN, which Linux accepts:
+            # next header (the kernel's), length 0, PadN of four.
+            sock.setsockopt(socket.IPPROTO_IPV6, getattr(socket, "IPV6_HOPOPTS", 54),
+                            bytes([0, 0, 1, 4, 0, 0, 0, 0]))
         target = (dut["ipv6"], PORT_PARSER, 0, socket.if_nametoindex(dut["host_if"]))
         return sock, lambda n: sock.sendto(b"ASK-parser" + struct.pack("!Q", n), target)
     if kind in ("ttl_one", "ipv4_options", "nat_t_ike"):
@@ -358,18 +371,24 @@ def parser_punt(kind, dut):
             # A zero where ESP-in-UDP has its SPI: IKE's non-ESP marker.
             port, prefix = 4500, b"\0\0\0\0ASK-parser"
         return sock, lambda n: sock.sendto(prefix + struct.pack("!Q", n), (dut["ipv4"], port))
-    if kind == "tcp_syn":
+    if kind in ("tcp_syn", "tcp_options"):
         sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
         sock.bind((WAN_IP, 0))
+        # A SYN, or a bare ACK behind the same four bytes of options the UDP
+        # kind carries: no flag the TCP check punts, so only the options do.
+        flags = 0x02
+        if kind == "tcp_options":
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, b"\x01\x01\x01\x00")
+            flags = 0x10
         pseudo = socket.inet_aton(WAN_IP) + socket.inet_aton(dut["ipv4"]) + struct.pack(
             "!BBH", 0, socket.IPPROTO_TCP, 20)
 
-        def syn(n):
-            header = struct.pack("!HHIIBBHHH", PORT_PARSER, PORT_PARSER, n, 0, 5 << 4, 0x02,
+        def segment(n):
+            header = struct.pack("!HHIIBBHHH", PORT_PARSER, PORT_PARSER, n, 0, 5 << 4, flags,
                                  512, 0, 0)
             header = header[:16] + struct.pack("!H", checksum(pseudo + header)) + header[18:]
             sock.sendto(header, (dut["ipv4"], 0))
-        return sock, syn
+        return sock, segment
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
     sock.bind((dut["host_if"], 0))
     host_mac = sock.getsockname()[4]
@@ -385,6 +404,16 @@ def parser_punt(kind, dut):
                          socket.inet_aton(WAN_IP), socket.inet_aton(dut["ipv4"]))
         ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
         frame = pppoe_session(dut["mac"], host_mac, 0x0021, ip + inner)
+    elif kind == "pppoe_tcp_options":
+        # A bare ACK behind four bytes of IPv4 options, in a session.
+        ip = struct.pack("!BBHHHBBH4s4s", 0x46, 0, 24 + 20, 0, 0, 64, socket.IPPROTO_TCP, 0,
+                         socket.inet_aton(WAN_IP), socket.inet_aton(dut["ipv4"])) + b"\x01\x01\x01\x00"
+        ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
+        pseudo = socket.inet_aton(WAN_IP) + socket.inet_aton(dut["ipv4"]) + struct.pack(
+            "!BBH", 0, socket.IPPROTO_TCP, 20)
+        tcp = struct.pack("!HHIIBBHHH", PORT_PARSER, PORT_PARSER, 0, 0, 5 << 4, 0x10, 512, 0, 0)
+        tcp = tcp[:16] + struct.pack("!H", checksum(pseudo + tcp)) + tcp[18:]
+        frame = pppoe_session(dut["mac"], host_mac, 0x0021, ip + tcp)
     else:
         udp = struct.pack("!HHHH", PORT_PARSER, PORT_PARSER, 18, 0) + b"ASK-parser"
         ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 1, socket.IPPROTO_UDP,
@@ -461,9 +490,11 @@ async def test_punt_policer_meters_parser_punts(devlink, kind):
     flood of them reached the CPU whatever devlink said (A370); they now take
     the punt path every other exception takes. A TCP SYN and a PPPoE LCP frame
     always did, and are the controls. A 6o4 or 4o6 frame under an outer CE ends
-    the parse too, ahead of the tunnel's strip (A372). Each flood is addressed
-    to the DUT itself, so every frame the meter passes is one the WAN port hands
-    the CPU, and the port's receive count is what got through. The KeyGen
+    the parse too, ahead of the tunnel's strip (A372), and so do TCP behind
+    IPv4 options, bare or in a PPPoE session, and UDP behind an IPv6
+    hop-by-hop header, which no TCP or UDP entry may carry (A369). Each flood
+    is addressed to the DUT itself, so every frame the meter passes is one the
+    WAN port hands the CPU, and the port's receive count is what got through. The KeyGen
     schemes' own counters say which classified the flood (CLASSIFIED). The agent
     is not used between the set and the restore: its own traffic shares the
     meter.

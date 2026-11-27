@@ -58,6 +58,9 @@ import time
 import pytest
 
 from _flowtable_pppoe import CLONED_WAN_MAC, DPORT6, _concentrator_if, _session_pids, DUT_LOG
+from _flowtable_ip_options import (STALE, FarEnd, _assert_left_to_linux, _carried, _inject_ip,
+                                   _ipv4_segment, _probe, _source_routes_refused, _tcp_rows,
+                                   _with_options)
 from _flowtable_qos import policed
 from _gated_tcp import GatedTcp
 from _topology import LAN_IPV6, TARGET_LAN_IF, TARGET_WAN_IF, lan_run
@@ -844,6 +847,59 @@ async def test_download_ttl_one_reaches_linux(pppoe_rig):
     final = await r.state()
     moved = int(_direction(final["flows"], INNER_LOCAL, r.lan_ip)["packets"]) - carried[reverse["cookie"]]
     assert moved == 16, (after, final)
+
+
+@pytest.mark.rfc("791", section="3.1")
+@pytest.mark.rfc("2516")
+@pytest.mark.parametrize("pppoe_rig", ["tcp"], indirect=True)
+async def test_download_options_reach_linux(pppoe_rig):
+    """A download segment on the offloaded TCP tuple whose IPv4 header carries
+    LSRR or an option that does not parse is not forwarded to the LAN; one
+    without options is, by the direction's entry (A369).
+
+    It arrives inside the session, sent through the concentrator's own ppp
+    device so the session framing is pppd's. The session's TCP key holds the
+    session, the addresses and the ports, not the header's length, so only the
+    soft parser's check keeps such a segment off the entry. Linux drops the
+    source route on the ppp device's input and answers Parameter Problem for
+    the other. The injected segments lie far behind the LAN VM's window (see
+    flowtable_ipv4_options.py)."""
+    r = pppoe_rig
+    accepted = await _source_routes_refused(r, r.ppp_if)
+    await r.table()
+    server_if = await _concentrator_if(r)
+    far = FarEnd(server_if, f"tcp and src host {INNER_LOCAL} and src port {DPORT}", _ipv4_segment)
+    try:
+        await far.start()
+        async with GatedTcp(r.run_peer, source=r.lan_ip, sport=SPORT, peer=INNER_LOCAL,
+                            dport=DPORT, label="flowtable_pppoe_options") as transfer:
+            await transfer.warmed()
+            await r.wait(lambda s: len(_tcp_rows(s)) == 2)
+            state, reply_cookie, proof = await _carried(r, transfer)
+            await far.stop()
+            reply = transfer.peername
+            seq, ack = far.position(reply)
+            from scapy.all import IP, TCP, Raw
+            stale = (seq - STALE) % (1 << 32)
+
+            def build(options, marker):
+                packet = bytes(IP(src=INNER_LOCAL, dst=reply[0], ttl=64)
+                               / TCP(sport=DPORT, dport=reply[1], flags="PA", seq=stale, ack=ack,
+                                     window=1024) / Raw(marker))
+                return _with_options(packet, options)
+
+            async def inject(packets):
+                await asyncio.to_thread(_inject_ip, server_if, packets)
+
+            report = await _probe(r, build, state, reply_cookie, "pppoe-ip-options",
+                                  {"accept_source_route": accepted, "reply": list(reply),
+                                   "far_end": [seq, ack], "offload": proof,
+                                   "concentrator": server_if}, inject=inject)
+    finally:
+        await far.stop()
+        await command(r.target, r.session, "conntrack", "-D", "-p", "tcp", "--orig-src", r.lan_ip,
+                      "--orig-dst", INNER_LOCAL, "--dport", str(DPORT), check=False)
+    _assert_left_to_linux(report)
 
 
 @pytest.mark.parametrize("pppoe_rig", ["tagged"], indirect=True)

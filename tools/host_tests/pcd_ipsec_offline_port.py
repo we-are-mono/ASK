@@ -75,12 +75,26 @@ def test_soft_parser_scope():
         checks = tree.findall(f"protocol[@name='{schema}']/execute-code/before/if")
         assert checks[0].get('expr') == (f'({limit} == 1 or {limit} == 0) and '
                                          f'($logicalportid != 9 or {protocol} != 0x32)'), schema
-    # An inbound SA's PDB states a plain IPv4 header: ESP behind options goes
-    # to the CPU from every port but the offline one, whose ESP is SEC's, and
-    # so does UDP behind options, ESP-in-UDP among it.
+    # IPv4 options and an IPv6 hop-by-hop header are Linux's, whatever the
+    # protocol behind them: its flowtable forwards neither, and its stack
+    # drops source routes, answers Parameter Problem for options that do not
+    # parse and acts on every hop-by-hop option (A369). The header length is
+    # compared first, the one compare other IPv4 frames pay. On the IPsec
+    # offline port, IPv4 ESP is SEC's output, which keeps a transport
+    # packet's options, and decrypted packets are checked; IPv6 is spared
+    # there whole, SEC's transport output keeping hop-by-hop options ahead of
+    # ESP with the fixed header naming them (cdx_sec_esp6_dist).
     options = tree.findall("protocol[@name='ipv4schema']/execute-code/before/if")[1]
-    assert options.get('expr') == ('$logicalportid != 9 and (ipv4.nextp == 0x32 or ipv4.nextp == 0x11) '
-                                   'and ipv4.hlen != 5')
+    assert options.get('expr') == ('ipv4.hlen != 5 and ($logicalportid != 9 or '
+                                   'ipv4.nextp != 0x32)')
+    ipv6_checks = tree.findall("protocol[@name='ipv6schema']/execute-code/before/if")
+    hop_by_hop = ipv6_checks[1]
+    assert hop_by_hop.get('expr') == 'ipv6.nexthdr == 0x00 and $logicalportid != 9'
+    # Destination options alone are not punted: ip6tnl's encapsulation limit
+    # puts them on every 4o6 frame, which the strip carries. Only the outer CE
+    # check names them.
+    assert [check.get('expr') for check in ipv6_checks if '0x3c' in check.get('expr')] == [
+        '($FW[10:2]) == 3 and $logicalportid lt 9 and (ipv6.nexthdr == 0x04 or ipv6.nexthdr == 0x3c)']
     # Each of those, and IKE on the NAT-T port, leaves the parse unconfirmed
     # with $hpnia the BMI's enqueue and $nia as it was, so the frame meets the
     # punt meter on a lookup's miss. An enqueue in $nia goes from the parser
@@ -89,7 +103,7 @@ def test_soft_parser_scope():
                 if '0x1194' in check.get('expr')).find("if-true/if")
     assert natt.get('expr') == '($FW[64:32] bitwand 0xFFFFFFFF) == 0x00000000'
     for punt in [*(tree.findall(f"protocol[@name='{schema}']/execute-code/before/if")[0]
-                   for schema in ('ipv4schema', 'ipv6schema')), options, natt]:
+                   for schema in ('ipv4schema', 'ipv6schema')), options, hop_by_hop, natt]:
         assigned = {a.get('name'): a.get('value') for a in punt.findall("if-true/assign-variable")}
         assert assigned == {'$hpnia': '0x500002'}, (punt.get('expr'), assigned)
         assert punt.find("if-true/action").get('confirm') == 'no', punt.get('expr')

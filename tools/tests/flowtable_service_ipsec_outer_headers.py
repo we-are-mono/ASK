@@ -4,8 +4,9 @@ states.
 A tunnel SA's decap PDB states a 20- or 40-byte outer header, and a UDP header
 behind it for ESP-in-UDP. A frame that carries IPv4 options or IPv6 extension
 headers ahead of ESP reaches the stack instead of SEC: the port's IPv6 ESP
-table keys on the fixed header's next header, and the soft parser sends IPv4
-ESP or UDP behind options to the CPU. xfrm_input() hands it to the driver's
+table keys on the fixed header's next header, and the soft parser sends every
+IPv4 packet with options, and every IPv6 one with hop-by-hop options, to the
+CPU (A369). xfrm_input() hands it to the driver's
 submit, which has to tell SEC the frame's own outer header; given the PDB as it
 stands, SEC read the options as ESP and refused every such frame (A368).
 

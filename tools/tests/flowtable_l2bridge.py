@@ -464,6 +464,39 @@ async def test_l2_ttl_one_is_bridged(l2_rig):
     assert all(frames < count // 4 for frames in tx.values()), tx
 
 
+async def test_l2_ip_options_are_bridged(l2_rig):
+    """A frame with IPv4 options between the stations is bridged, as Linux
+    bridges it: options are a router's to act on.
+
+    The soft parser ends the parse of such a frame without confirming its IPv4
+    header, as it does a TTL of 1 (A369), so it is classified by its Ethernet
+    header alone and the pair carries it. Echo requests carrying Record Route,
+    whose replies the peer sends with the option echoed, have to reach the
+    peer in hardware rather than through the DUT's kernel, and every reply
+    come back the same way."""
+    r = l2_rig
+    await _exchange(r, count=4)
+    pairs = _pairs(r, await _carried(r))
+    # One reply printed in full: the option made it both ways.
+    shown = await lan_run(r.lan, f"ping -n -c 1 -W 2 -R {PEER_ADDR}", 15)
+    count = 256
+    tx_before = await software_tx(r)
+    ping = await lan_run(r.lan, f"ping -n -q -c {count} -i 0.02 -W 1 -R {PEER_ADDR}",
+                         count * 0.02 + 10)
+    # The worker reads the counters once a pass.
+    await asyncio.sleep(2.5)
+    tx_after = await software_tx(r)
+    after = _pairs(r, await r.state())
+    moved = {port: int(after[port]["packets"]) - int(pairs[port]["packets"]) for port in pairs}
+    tx = {dev: tx_after[dev] - tx_before[dev] for dev in tx_before}
+    r.record("l2-ip-options", {"shown": shown.stdout, "ping": ping.stdout, "moved": moved,
+                               "software_tx": tx})
+    assert "RR:" in shown.stdout, shown.stdout
+    assert _received(ping.stdout) == count, ping.stdout
+    assert all(frames >= count for frames in moved.values()), moved
+    assert all(frames < count // 4 for frames in tx.values()), tx
+
+
 async def _rate(r, *, upload, seconds):
     """One iperf3 run between the stations, measured as _throughput.py
     measures a routed path: the pairs' counters moving and the DUT's kernel

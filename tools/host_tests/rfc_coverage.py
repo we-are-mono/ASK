@@ -17,8 +17,9 @@ TESTS = Path(__file__).resolve().parents[1] / "tests"
 # a marker naming them is still a known RFC.
 CATALOGUE = {
     # Forwarding, fragmentation, ICMP, ARP
-    "791": ("supported", "IPv4 forwarding, TTL, fragmentation"),
-    "8200": ("supported", "IPv6 forwarding, hop limit, fragmentation"),
+    "791": ("supported", "IPv4 forwarding, TTL, options left to Linux (A369), fragmentation"),
+    "8200": ("supported", "IPv6 forwarding, hop limit, hop-by-hop options left to Linux (A369), "
+                          "fragmentation"),
     "792": ("supported", "ICMP errors through NAT, Time Exceeded"),
     "1191": ("supported", "Fragmentation Needed for DF into a smaller path, the detour's too"),
     "4443": ("supported", "ICMPv6 Packet Too Big, Time Exceeded"),

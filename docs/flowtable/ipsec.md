@@ -1137,9 +1137,10 @@ decryption.
 states a plain header naming ESP in its fixed part (40 bytes, offset 1, or
 20 for IPv4). The physical port's IPv6 ESP table keys on the fixed header's
 next header, so a frame with extension headers misses it and reaches the
-stack, and the soft parser sends IPv4 ESP behind options to the CPU as well
-(`ipv4schema`, every port but the offline one): SEC would read the options
-as ESP. `xfrm_input()` hands such a frame to `dpaa_submit_inb_pkt_to_SEC()`,
+stack, as one with hop-by-hop options does from the soft parser
+(`ipv6schema`). The soft parser sends IPv4 ESP behind options to the CPU too,
+as it does every IPv4 packet with options (`ipv4schema`; A369): SEC would
+read the options as ESP. `xfrm_input()` hands such a frame to `dpaa_submit_inb_pkt_to_SEC()`,
 which now gives SEC a DPOVRD word from the frame as the stack found it
 (`dpa_ipsec_inb_dpovrd()`): the header's length up to ESP and the byte that
 names ESP, `IP6CB()->nhoff`, which SEC overwrites with the protocol from the
@@ -1159,10 +1160,10 @@ clone may share it.
 **An inbound tunnel frame names its outer header.** A tunnel SA's decap PDB
 states a plain outer header too: 20 or 40 bytes, and a UDP header behind
 them for ESP-in-UDP. IPv6 tunnel ESP behind extension headers misses the
-port's ESP table, and the soft parser sends IPv4 ESP or UDP behind options to
-the CPU, ESP-in-UDP among it, since the port's UDP table hands that to SEC by
-ports the soft parser cannot see (`ipv4schema`, every port but the offline
-one; Linux's own flowtable leaves IPv4 options to the stack as well). The
+port's ESP table, and the soft parser sends any IPv4 packet with options to
+the CPU, ESP and ESP-in-UDP among it, whose SA the port's UDP table finds by
+ports the soft parser cannot see (`ipv4schema`; Linux's own flowtable leaves
+IPv4 options to the stack as well, A369). The
 submit used to give SEC a tunnel's frame with DPOVRD zero, the PDB as it
 stands, and SEC read the options or extension headers as ESP and refused
 every such frame (A368). `dpa_ipsec_inb_dpovrd()` now gives a tunnel frame
@@ -1189,6 +1190,14 @@ freed. The check now skips ESP that the fixed header names on logical port
 9, and still covers every decrypted packet there (A365). It cannot see ESP
 behind IPv6 extension headers, so `dpa_ipsec_dpovrd()` refuses such a frame
 with a hop limit of 1 or 0: the port's transmit drop, before SEC numbers it.
+The options check spares ESP there the same way: a transport SA's output
+keeps the packet's IPv4 options, while a decrypted packet with options goes
+to the CPU as on any port (A369). The hop-by-hop check skips the offline port
+altogether, the fixed header of SEC's IPv6 transport output naming the
+hop-by-hop header it keeps ahead of ESP. A decrypted packet with hop-by-hop
+options goes to Linux all the same: the offline port's TCP and UDP keys carry
+the first IP header's protocol, which for such a packet names the hop-by-hop
+header, so it misses every decrypted flow's entry (A473).
 
 SEC swaps only that byte, so an IPv6 frame with hop-by-hop or destination
 options leaves SEC with ESP named in the last extension header and the fixed
