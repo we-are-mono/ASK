@@ -1135,6 +1135,12 @@ async def test_route_count_across_a_bridge_bounce(
             await console_command(con, 'ip', 'link', 'set', BRIDGE, 'up')
         # Wait for the forwarding service to recover after the bridge bounce.
         await wait_service(r, timeout=30)
+        # The bounce took the bridge's IPv6 link-local address, so its first
+        # MLD query found no source and its querier counts again only at the
+        # next startup query (~31 s): until then the bridge floods, the ports
+        # (mcast_flood off) get nothing, and the group stays refused-host.
+        # Re-arm it as the fixture does at setup.
+        await arm_bridge_querier(lambda *argv: command(r.target, r.session, *argv), BRIDGE)
 
         # Carried again: the stream is learned from its frames once more.
         _, routed, sent = await _ride(r, group, source)
