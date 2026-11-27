@@ -1552,7 +1552,7 @@ frame into a fresh buffer of that profile's pool, the Ethernet pool, and never
 releases the pool-34 buffer it came in, since an offline port has no
 `BMI_EBD`: measured out of a WireGuard device, one pool-34 buffer per frame.
 Without the profile the frame would stay in pool 34 inside the CPU egress's
-queues -- WireGuard's group bounds 2048 frames, sized for the Ethernet pool --
+queues -- WireGuard's seal group bounds 1024 frames, sized for the Ethernet pool --
 and then on the port's forwarding queues rather than those for SEC's frames,
 which breaks the rule this section rests on: a pool-34 frame waits only in a
 queue bounded by a pool-34 share. Such a direction stays in software.

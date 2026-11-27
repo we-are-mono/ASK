@@ -1,0 +1,409 @@
+/* Host harness for WireGuard's receive steers (wireguard_steer_reclaim.py):
+ * the steer slots, their note from the seal, their install and delete, the
+ * worker that installs what was noted and the tick that takes out what no
+ * peer sends on any more and tries a failed install again, compiled from
+ * cdx_wg.c, over stand-ins for WireGuard's answer (wg_fastpath_owns()), the
+ * classifier's steer entries, the steer queues and the registrations. */
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint32_t __be32;
+typedef uint16_t __be16;
+
+#define HZ			100
+#define __percpu
+#define READ_ONCE(x)		(*(volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v)	(*(volatile __typeof__(x) *)&(x) = (v))
+#define smp_load_acquire(p)	__atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define smp_store_release(p, v)	__atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define cmpxchg(p, o, n)	__sync_val_compare_and_swap((p), (o), (n))
+#define rcu_dereference(p)	(p)
+#define __rcu
+#define time_before(a, b)	((long)((a) - (b)) < 0)
+#define time_after_eq(a, b)	((long)((a) - (b)) >= 0)
+#define min(a, b)		((a) < (b) ? (a) : (b))
+#define min_t(t, a, b)		((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define IS_ERR(p)		((unsigned long)(p) >= (unsigned long)-4095)
+#define PTR_ERR(p)		((long)(p))
+#define ERR_PTR(e)		((void *)(long)(e))
+
+static unsigned long jiffies = 100000;
+static unsigned int jiffies_to_msecs(unsigned long j) { return (unsigned int)(j * 1000 / HZ); }
+
+static int rcu_depth;
+static void rcu_read_lock(void) { rcu_depth++; }
+static void rcu_read_unlock(void) { assert(rcu_depth > 0); rcu_depth--; }
+
+static void pr_info(const char *fmt, ...) { (void)fmt; }
+static void pr_warn(const char *fmt, ...) { (void)fmt; }
+static void pr_warn_ratelimited(const char *fmt, ...) { (void)fmt; }
+
+/* The control mutex: the transaction. */
+static bool transaction;
+static void cdx_ft_begin(void) { assert(!transaction); transaction = true; }
+static void cdx_ft_end(void) { assert(transaction); transaction = false; }
+static void cdx_ft_assert_held(void) { assert(transaction); }
+/* A delete the datapath could not prove latched: inserts refused until the
+ * restart that settles it. */
+static bool latched;
+static bool cdx_ft_failed(void) { return latched; }
+
+/* Work. */
+struct work_struct { int unused; };
+struct delayed_work { int unused; };
+static int *system_unbound_wq;
+static unsigned int queued, ticks_armed, inlines_armed;
+static struct work_struct cdx_wg_steer_work;
+static struct delayed_work cdx_wg_steer_tick, cdx_wg_inline_work;
+static bool queue_work(int *wq, struct work_struct *w) { queued++; return true; }
+static bool queue_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
+{
+	assert(w == &cdx_wg_steer_tick && delay == HZ);
+	ticks_armed++;
+	return true;
+}
+static bool schedule_delayed_work(struct delayed_work *w, unsigned long delay)
+{
+	assert(w == &cdx_wg_inline_work);
+	inlines_armed++;
+	return true;
+}
+
+/* Devices and registrations. */
+struct net_device { int ifindex; bool running; };
+static bool netif_running(const struct net_device *dev) { return dev->running; }
+static const char *netdev_name(const struct net_device *dev) { return "dev"; }
+
+enum { CDX_WG_FREE, CDX_WG_OPEN, CDX_WG_GONE };
+#define CDX_WG_DEVS 8
+struct cdx_wg_dev {
+	struct net_device *dev;
+	unsigned int state;
+	u32 gen;
+	int rx_cpu;
+	unsigned long steers_reclaimed;
+};
+static struct cdx_wg_dev cdx_wg_devs[CDX_WG_DEVS];
+static bool cdx_wg_stopping;
+static unsigned int wg_rx_spread = 1;
+
+/* QMan and the classifier, as far as a steer uses them. */
+struct qman_fq { u32 fqid; };
+struct cpumask { int unused; };
+static const struct cpumask affine;
+static const struct cpumask *qman_affine_cpus(void) { return &affine; }
+static unsigned int cpumask_weight(const struct cpumask *m) { return 4; }
+static unsigned int cpumask_nth(unsigned int n, const struct cpumask *m) { return n; }
+
+/* WireGuard's fast path, as far as the steers read it. */
+#include "wireguard_steer_reclaim_types.inc"
+
+/* The slots, their queues and the rest from cdx_wg.c. An entry names the
+ * queue it enqueues to, and stays linked until a delete proves it out of
+ * every chain -- a queue destroyed while one still names it would take the
+ * classifier's next enqueue. */
+struct hw_ct { u32 fqid; bool linked; };
+#define HW_ENTRIES		64
+#define EN_EHASH_DELETE_UNSYNCED 7
+static int install_rc, delete_rc;
+static unsigned int entries_live, queues_live, queues_made, queues_abandoned, installs, deletes;
+static struct hw_ct hw_entries[HW_ENTRIES];
+static unsigned int cdx_wg_steer_cpu;
+
+static void cdx_wg_steer_work_fn(struct work_struct *work);
+struct cdx_wg_rxq;
+static struct cdx_wg_rxq *cdx_wg_rxq_create(struct net_device *port, struct net_device *wg,
+					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
+					    bool ordered);
+static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q);
+static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q);
+static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 daddr, __be16 sport,
+				__be16 dport, u32 fqid, struct hw_ct **out);
+static int cdx_ehash_steer_del(struct hw_ct *ct);
+
+/* WireGuard's answer: whether a current peer sends from a tuple to the
+ * listen port. */
+static __be16 listen_port;
+static __be32 peer_addr;
+static __be16 peer_port;
+static bool owns(struct net_device *wg, __be32 local, __be16 lport, __be32 remote, __be16 rport)
+{
+	assert(rcu_depth);
+	return lport == listen_port && remote == peer_addr && rport == peer_port;
+}
+struct cdx_wg_ops { bool (*owns)(struct net_device *, __be32, __be16, __be32, __be16); };
+static const struct cdx_wg_ops bound = { .owns = owns };
+static const struct cdx_wg_ops __rcu *cdx_wg_ops = &bound;
+
+#include "wireguard_steer_reclaim_production.inc"
+
+static struct cdx_wg_rxq *cdx_wg_rxq_create(struct net_device *port, struct net_device *wg,
+					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
+					    bool ordered)
+{
+	struct cdx_wg_rxq *q = calloc(1, sizeof(*q));
+
+	assert(q && transaction);
+	q->port = port;
+	q->wg = wg;
+	q->fq.fqid = 0x100 + queues_made++;
+	queues_live++;
+	return q;
+}
+static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q)
+{
+	unsigned int i;
+
+	assert(transaction && queues_live);
+	/* The entry first: nothing linked may still enqueue to it. */
+	for (i = 0; i < HW_ENTRIES; i++)
+		assert(!(hw_entries[i].linked && hw_entries[i].fqid == q->fq.fqid));
+	queues_live--;
+	free(q);
+}
+static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q)
+{
+	assert(transaction);
+	queues_abandoned++;
+	queues_live--;
+	free(q);
+}
+static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 daddr, __be16 sport,
+				__be16 dport, u32 fqid, struct hw_ct **out)
+{
+	unsigned int i;
+
+	assert(transaction);
+	installs++;
+	*out = NULL;
+	if (install_rc)
+		return install_rc;
+	for (i = 0; hw_entries[i].linked; i++)
+		assert(i + 1 < HW_ENTRIES);
+	hw_entries[i] = (struct hw_ct){ .fqid = fqid, .linked = true };
+	entries_live++;
+	*out = &hw_entries[i];
+	return 0;
+}
+static int cdx_ehash_steer_del(struct hw_ct *ct)
+{
+	assert(transaction && ct && ct->linked && entries_live);
+	deletes++;
+	entries_live--;
+	/* Unsynced is out of every chain; anything else may still be linked,
+	 * and the queue it names is abandoned to the restart. */
+	if (!delete_rc || delete_rc == EN_EHASH_DELETE_UNSYNCED)
+		ct->linked = false;
+	return delete_rc;
+}
+
+static struct net_device wg0 = { 7, true }, wg1 = { 8, true }, wan = { 2, true };
+
+/* A frame sealed for the peer: the outer pair it was sealed with. */
+static void sealed(struct net_device *wg, __be16 sport)
+{
+	const struct wg_fastpath_tx tx = {
+		.dev = &wan, .saddr = 0x0100a8c0, .daddr = peer_addr,
+		.sport = sport, .dport = peer_port,
+	};
+
+	cdx_wg_steer_note(wg, &tx);
+}
+
+static unsigned int in_state(unsigned int state)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < CDX_WG_STEERS; i++)
+		n += cdx_wg_steers[i].state == state;
+	return n;
+}
+
+static void tick(void)
+{
+	ticks_armed = 0;
+	cdx_wg_steer_tick_fn(NULL);
+	assert(!transaction && !rcu_depth);
+}
+
+int main(void)
+{
+	struct cdx_wg_steer *s;
+	unsigned long wait;
+	unsigned int i;
+
+	cdx_wg_devs[0] = (struct cdx_wg_dev){ .dev = &wg0, .state = CDX_WG_OPEN, .gen = 1, .rx_cpu = -1 };
+	cdx_wg_devs[1] = (struct cdx_wg_dev){ .dev = &wg1, .state = CDX_WG_OPEN, .gen = 1, .rx_cpu = -1 };
+	listen_port = htons(51840);
+	peer_addr = 0x09006433;
+	peer_port = htons(51840);
+
+	/* A sealed frame notes its tuple; the worker installs the steer for
+	 * the peer's reverse of it, and arms the tick. */
+	sealed(&wg0, listen_port);
+	assert(in_state(CDX_WG_STEER_PENDING) == 1 && queued == 1);
+	ticks_armed = 0;
+	cdx_wg_steer_work_fn(NULL);
+	s = &cdx_wg_steers[0];
+	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && queues_live == 1);
+	assert(s->saddr == peer_addr && s->sport == peer_port && s->dport == listen_port);
+	assert(ticks_armed == 1);
+	/* While the peer still sends from there to the listen port, the tick
+	 * leaves it, and comes again. */
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && ticks_armed == 1);
+
+	/* The listen port changes (`wg set wg0 listen-port 51999`): no peer
+	 * can send to the old one, and the next tick takes the steer out --
+	 * its entry first, then its queue -- counted against the device, and
+	 * stops ticking with nothing left. */
+	listen_port = htons(51999);
+	tick();
+	assert(s->state == CDX_WG_STEER_EMPTY && !entries_live && !queues_live && deletes == 1);
+	assert(cdx_wg_devs[0].steers_reclaimed == 1 && !ticks_armed);
+	/* A frame sealed with a header built before the change notes the old
+	 * tuple again: nothing a current peer sends, so nothing is installed. */
+	sealed(&wg0, htons(51840));
+	cdx_wg_steer_work_fn(NULL);
+	assert(in_state(CDX_WG_STEER_EMPTY) == CDX_WG_STEERS && installs == 1);
+	/* The new port's tuple is. */
+	sealed(&wg0, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && installs == 2);
+	/* The peer roams, or is removed: its endpoint is another tuple, or
+	 * none, and the steer goes at the next tick. */
+	peer_port = htons(40000);
+	tick();
+	assert(s->state == CDX_WG_STEER_EMPTY && !entries_live && !queues_live);
+	peer_port = htons(51840);
+
+	/* An install that fails -- the key's bucket full -- is tried again
+	 * after a second, then two, four, ... a minute at most; the tick only
+	 * tries one whose time has come, and the slot keeps the tuple, so the
+	 * seal does not note it again meanwhile. */
+	install_rc = -ENOSPC;
+	sealed(&wg0, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	assert(s->state == CDX_WG_STEER_FAILED && s->fails == 1 && s->retry == jiffies + HZ);
+	assert(!queues_live && !entries_live);
+	queued = 0;
+	sealed(&wg0, listen_port);
+	assert(!queued && in_state(CDX_WG_STEER_FAILED) == 1);
+	tick();
+	assert(installs == 3 && ticks_armed == 1);
+	for (i = 1, wait = HZ; i < 9; i++) {
+		jiffies = s->retry - 1;
+		tick();
+		assert(s->fails == i && s->state == CDX_WG_STEER_FAILED);
+		jiffies = s->retry;
+		tick();
+		wait = min(wait * 2, (unsigned long)CDX_WG_STEER_RETRY_MAX);
+		assert(s->fails == i + 1 && s->retry == jiffies + wait);
+	}
+	assert(wait == 64 * HZ);
+	/* It succeeds: installed, its count of failures gone. */
+	install_rc = 0;
+	jiffies = s->retry;
+	inlines_armed = 0;
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && !s->fails && entries_live == 1 && inlines_armed);
+	listen_port = htons(1);
+	tick();
+	listen_port = htons(51999);
+
+	/* A failed one no peer sends on any more is not tried again but
+	 * dropped. */
+	install_rc = -ENOMEM;
+	sealed(&wg0, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	assert(s->state == CDX_WG_STEER_FAILED);
+	install_rc = 0;
+	listen_port = htons(51840);
+	jiffies = s->retry;
+	i = installs;
+	tick();
+	assert(s->state == CDX_WG_STEER_EMPTY && installs == i);
+	listen_port = htons(51999);
+
+	/* An unproven delete latched the datapath restart: inserts are refused
+	 * until it settles, and the slot's retries carry it through. */
+	latched = true;
+	sealed(&wg0, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	assert(s->state == CDX_WG_STEER_FAILED && installs == i);
+	latched = false;
+	jiffies = s->retry;
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1);
+	/* A delete that cannot prove the entry unlinked leaves its queue in
+	 * service, abandoned, never freed under arriving frames. */
+	delete_rc = -EIO;
+	listen_port = htons(2);
+	tick();
+	assert(s->state == CDX_WG_STEER_EMPTY && queues_abandoned == 1 && !queues_live);
+	delete_rc = 0;
+	listen_port = htons(51999);
+
+	/* A registration that went, its device closed or not registered any
+	 * more: the tick drops its steers too. */
+	sealed(&wg1, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	assert(in_state(CDX_WG_STEER_INSTALLED) == 1 && entries_live == 1);
+	wg1.running = false;
+	tick();
+	assert(in_state(CDX_WG_STEER_INSTALLED) == 0 && !entries_live && !queues_live);
+	wg1.running = true;
+	cdx_wg_devs[1].state = CDX_WG_GONE;
+	install_rc = -ENOSPC;
+	sealed(&wg1, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	assert(!in_state(CDX_WG_STEER_FAILED));
+	install_rc = 0;
+	cdx_wg_devs[1].state = CDX_WG_OPEN;
+
+	/* The release of a registration drops its steers, installed or failed,
+	 * and only its own. */
+	sealed(&wg0, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	install_rc = -ENOSPC;
+	sealed(&wg1, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	install_rc = 0;
+	assert(in_state(CDX_WG_STEER_INSTALLED) == 1 && in_state(CDX_WG_STEER_FAILED) == 1);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(&wg1);
+	cdx_ft_end();
+	assert(in_state(CDX_WG_STEER_INSTALLED) == 1 && !in_state(CDX_WG_STEER_FAILED));
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+	assert(in_state(CDX_WG_STEER_EMPTY) == CDX_WG_STEERS && !entries_live && !queues_live);
+
+	/* Past exit nothing is noted, and the tick does not come again. */
+	sealed(&wg0, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	cdx_wg_stopping = true;
+	tick();
+	assert(!ticks_armed);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+	sealed(&wg0, listen_port);
+	assert(in_state(CDX_WG_STEER_EMPTY) == CDX_WG_STEERS);
+
+	assert(!rcu_depth && !transaction && !entries_live && !queues_live);
+	puts("WireGuard steers: a steer goes once no peer sends on it, and a failed install is "
+	     "tried again, backing off to a minute");
+	return 0;
+}

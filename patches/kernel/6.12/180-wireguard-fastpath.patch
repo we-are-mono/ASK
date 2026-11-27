@@ -46,6 +46,10 @@ Offload entry points (include/net/wg_fastpath.h):
   header the template writes -- devices, pair, mark -- whether it may
   send it (may_send): the ordinary send's output and postrouting hooks
   are not on the caller's path. A cookie per template is the caller's.
+- wg_fastpath_owns() says whether a datagram's tuple is one a live peer
+  sends from to the device's listen port, so a caller steering such
+  datagrams to wg_fastpath_receive() stops once the port, the peer or
+  its endpoint moves; it walks the public-key hash under RCU.
 ---
  arch/arm64/crypto/chacha-neon-glue.c  |   3 +
  arch/arm64/crypto/poly1305-glue.c     |  14 +
@@ -53,7 +57,7 @@ Offload entry points (include/net/wg_fastpath.h):
  drivers/net/wireguard/allowedips.c    |  35 ++
  drivers/net/wireguard/allowedips.h    |   5 +
  drivers/net/wireguard/device.c        |   8 +
- drivers/net/wireguard/fastpath.c      | 623 ++++++++++++++++++++++++++
+ drivers/net/wireguard/fastpath.c      | 660 ++++++++++++++++++++++++++
  drivers/net/wireguard/main.c          |   1 +
  drivers/net/wireguard/netlink.c       |   6 +-
  drivers/net/wireguard/peer.c          |  18 +-
@@ -61,15 +65,15 @@ Offload entry points (include/net/wg_fastpath.h):
  drivers/net/wireguard/peerlookup.c    |  20 +
  drivers/net/wireguard/peerlookup.h    |   4 +
  drivers/net/wireguard/queueing.h      |  40 +-
- drivers/net/wireguard/receive.c       |  52 ++-
- drivers/net/wireguard/send.c          |  52 ++-
+ drivers/net/wireguard/receive.c       |  52 +-
+ drivers/net/wireguard/send.c          |  52 +-
  drivers/net/wireguard/socket.c        |   4 +-
  include/crypto/poly1305.h             |   3 +
  include/net/netfilter/nf_flow_table.h |  22 +
- include/net/wg_fastpath.h             |  81 ++++
+ include/net/wg_fastpath.h             |  91 ++++
  net/netfilter/nf_flow_table_inet.c    |  54 +++
  net/netfilter/nf_flow_table_ip.c      |  99 ++++
- 22 files changed, 1153 insertions(+), 26 deletions(-)
+ 22 files changed, 1200 insertions(+), 26 deletions(-)
  create mode 100644 drivers/net/wireguard/fastpath.c
  create mode 100644 include/net/wg_fastpath.h
 
@@ -212,10 +216,10 @@ index 055ea38771568..8610fa9ce7c3e 100644
  	.ndo_stop		= wg_stop,
 diff --git a/drivers/net/wireguard/fastpath.c b/drivers/net/wireguard/fastpath.c
 new file mode 100644
-index 0000000000000..c0302ce5b1e0c
+index 0000000000000..0b7fc884df76f
 --- /dev/null
 +++ b/drivers/net/wireguard/fastpath.c
-@@ -0,0 +1,623 @@
+@@ -0,0 +1,660 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Seal a forwarded IPv4 packet for its peer in place, in the buffer a NIC
@@ -722,6 +726,43 @@ index 0000000000000..c0302ce5b1e0c
 +	wg_packet_receive(netdev_priv(wg_dev), skb);
 +}
 +EXPORT_SYMBOL_GPL(wg_fastpath_receive);
++
++/* The peers are walked by the public-key hash, whose buckets RCU protects, as
++ * the peer list is not; a peer being removed is marked dead first. */
++bool wg_fastpath_owns(struct net_device *wg_dev, __be32 local, __be16 lport,
++		      __be32 remote, __be16 rport)
++{
++	struct wg_device *wg = netdev_priv(wg_dev);
++	struct pubkey_hashtable *table = wg->peer_hashtable;
++	struct wg_peer *peer;
++	struct sock *sock;
++	bool owns = false;
++	unsigned int b;
++
++	rcu_read_lock_bh();
++	sock = rcu_dereference_bh(wg->sock4);
++	if (!sock || inet_sk(sock)->inet_sport != lport)
++		goto out;
++	for (b = 0; b < HASH_SIZE(table->hashtable) && !owns; b++) {
++		hlist_for_each_entry_rcu_bh(peer, &table->hashtable[b], pubkey_hash) {
++			if (READ_ONCE(peer->is_dead))
++				continue;
++			read_lock_bh(&peer->endpoint_lock);
++			owns = peer->endpoint.addr.sa_family == AF_INET &&
++			       peer->endpoint.addr4.sin_addr.s_addr == remote &&
++			       peer->endpoint.addr4.sin_port == rport &&
++			       (!peer->endpoint.src4.s_addr ||
++				peer->endpoint.src4.s_addr == local);
++			read_unlock_bh(&peer->endpoint_lock);
++			if (owns)
++				break;
++		}
++	}
++out:
++	rcu_read_unlock_bh();
++	return owns;
++}
++EXPORT_SYMBOL_GPL(wg_fastpath_owns);
 +
 +int wg_fastpath_open(struct net_device *wg_dev, const struct iphdr *oip,
 +		     const struct udphdr *oudp, int iif, u8 *msg,
@@ -1351,10 +1392,10 @@ index fcd87d204ab9b..aa1044bd76f1b 100644
  extern int nf_flow_register_bpf(void);
 diff --git a/include/net/wg_fastpath.h b/include/net/wg_fastpath.h
 new file mode 100644
-index 0000000000000..76ef935bc57cb
+index 0000000000000..4c2f937ad44b5
 --- /dev/null
 +++ b/include/net/wg_fastpath.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,91 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _NET_WG_FASTPATH_H
 +#define _NET_WG_FASTPATH_H
@@ -1410,6 +1451,16 @@ index 0000000000000..76ef935bc57cb
 + * IP header and UDP checksum already validated. Consumes @skb. The caller
 + * holds rcu_read_lock() and keeps @wg_dev registered across the call. */
 +void wg_fastpath_receive(struct net_device *wg_dev, struct sk_buff *skb);
++
++/* Whether an IPv4/UDP datagram from @remote:@rport to @local:@lport is one
++ * @wg_dev's socket takes from a peer now: the socket is bound to @lport, and
++ * a live peer's endpoint is @remote:@rport, sent to from @local or from no
++ * address chosen yet. For a caller steering such datagrams straight to the
++ * device (wg_fastpath_receive()), which has to stop once a peer, its
++ * endpoint or the listen port moves. The caller keeps @wg_dev registered
++ * across the call, in process or softirq context. */
++bool wg_fastpath_owns(struct net_device *wg_dev, __be32 local, __be16 lport,
++		      __be32 remote, __be16 rport);
 +
 +/* Decrypt every data message on the receiving CPU (true) or only small ones. */
 +void wg_fastpath_rx_inline(bool all);

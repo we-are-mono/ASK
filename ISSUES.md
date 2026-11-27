@@ -243,6 +243,9 @@ result independently of those temporary files.
 - [x] **A310 — cdx's clsact police/DSCP block callbacks could outlive the module, on a failed init or an unload.** tc
   is served only once init can no longer fail, and each bound callback pins the module (_:/^cdx: let no tc filter/_).
 
+- [x] **A474 — WireGuard receive steers outlived their peer, endpoint and listen port; a failed one never retried.** Taken
+  out within a second, retried with backoff, own congestion group; per-steer policer declined (_:/^cdx, wireguard: take a receive steer out_).
+
 - [x] **A472 — WireGuard's sealed upload and a tunnel's hardware insert skipped the router's output and postrouting.** Both
   now ask patch 148's walks of the outer packets, conntrack-aware, fail-closed (_:/^cdx, wireguard: keep outer packets_).
 
@@ -318,7 +321,7 @@ result independently of those temporary files.
   which the MTU bound exempts (`ft_mtu_carried()`); the seal queues' bound, `CDX_WG_QUEUE_FRAMES` (`cdx/cdx_wg.c`).
 
   **Why it matters:** an IPv4 segment above the device's MTU (1420 by default) without DF is fragmented by the
-  microcode into the fragmenter's 512 buffers, and the fragments wait in the seal queues under a 2048-frame bound
+  microcode into the fragmenter's 512 buffers, and the fragments wait in the seal queues under a 1024-frame bound
   sized for Ethernet-pool frames. A seal drain slower than the arrivals can hold every fragment buffer, and
   fragmentation fails for every other direction until it drains: transient, not a leak, but the same budget mismatch
   A453 refused for the offline port's entries. Rare, since TCP almost always sets DF. Found by A453's review.

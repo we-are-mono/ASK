@@ -293,7 +293,7 @@ device at its default MTU of 1420 lost one Ethernet-pool buffer per frame, and
 a router's pool ran dry after some fifteen hours (A453; that an empty pool
 stays empty is A454). Without the profile the frame would wait in the CPU egress's queues in
 its own pool -- a fragment in the fragmenter's 512 buffers, under WireGuard's
-2048-frame bound -- which that bound does not budget. So the encoder refuses
+1024-frame seal bound -- which that bound does not budget. So the encoder refuses
 any CPU egress on an offline port (`create_enque_hm()`), and UDP into a
 WireGuard device smaller than what arrives stays in software until a seal path
 budgeted per source pool exists: refused by the walk whether or not an xfrm

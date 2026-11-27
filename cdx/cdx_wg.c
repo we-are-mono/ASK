@@ -4,8 +4,8 @@
  * A WireGuard device as an egress the classifier may finish frames for, and
  * the receive path for its tunnels. It owns everything it uses -- its devices'
  * slots and logical interfaces, the queues it seals on and the steer queues it
- * receives on, one congestion group -- and shares nothing with VWD, whose
- * Wi-Fi VAPs reach the CPU the same way.
+ * receives on, a congestion group for each kind -- and shares nothing with
+ * VWD, whose Wi-Fi VAPs reach the CPU the same way.
  *
  * Upload: a flow the flowtable sends into a registered WireGuard device is
  * installed with that device's logical interface as its egress
@@ -66,13 +66,23 @@
  * use: below the transmit confirmations and the host command's answers. */
 #define CDX_WG_WQ		5
 
-/* Frames every WireGuard queue -- seal and steer -- may hold together before
- * QMan refuses the classifier's enqueue and FMan drops the frame. They are
- * Ethernet-pool frames, so this is WireGuard's share of the common private
- * pool (12720 buffers), which no other consumer's group counts.
- * ponytail: one group for every WireGuard device; a device per group if one
- * tunnel's backlog should not hold another's. */
-#define CDX_WG_QUEUE_FRAMES	2048
+/* Frames each kind of WireGuard queue may hold together before QMan refuses
+ * the classifier's enqueue and FMan drops the frame: every device's seal
+ * queues in one congestion group, every peer's steer queues in another. A
+ * steered tuple takes whatever is sent from the peer's address and port, so
+ * a flood of it -- anyone who can send from there -- fills the steer queues'
+ * group and tail-drops steered frames alone, never a seal. They are
+ * Ethernet-pool frames, held beyond the ports' own shares of that pool, so
+ * its budget counts them (fwd_pool_frames()): the two groups split the 2,048
+ * one group held for both before, which leaves the pool's over-commit where
+ * it was. Each is as deep as the ring WireGuard keeps for that direction in
+ * software (MAX_QUEUED_PACKETS, 1,024): at the seal's own rate several
+ * milliseconds of frames, and at 10 Gbit/s of arrivals 1.2 ms of full-size
+ * ones before the CPU takes them.
+ * ponytail: one group per kind for every WireGuard device; a device per group
+ * if one tunnel's backlog should not hold another's. */
+#define CDX_WG_QUEUE_FRAMES	1024
+#define CDX_WG_RX_QUEUE_FRAMES	1024
 
 /* A registered device's seal queue: on one CPU's portal channel. */
 struct cdx_wg_sealq {
@@ -125,11 +135,15 @@ struct cdx_wg_dev {
 	unsigned int nq;
 	struct cdx_wg_sealq *sq;
 	struct cdx_wg_dev_pc __percpu *pc;
+	/* Its receive steers taken out since it registered, no peer sending on
+	 * them any more (cdx_wg_steer_tick_fn()); under the control mutex. */
+	unsigned long steers_reclaimed;
 };
 
 #define CDX_WG_DEVS	8
 static struct cdx_wg_dev cdx_wg_devs[CDX_WG_DEVS];
-static struct qman_cgr cdx_wg_cgr;
+/* The seal queues' congestion group and the steer queues'. */
+static struct qman_cgr cdx_wg_cgr, cdx_wg_rx_cgr;
 static bool cdx_wg_ready;
 /* Set first at exit: no frame notes a steer after it (every note is made in a
  * dequeue's RCU read section), and no work re-arms. */
@@ -148,6 +162,7 @@ struct cdx_wg_ops {
 	typeof(wg_fastpath_open) *open;
 	typeof(wg_fastpath_receive) *receive;
 	typeof(wg_fastpath_rx_inline) *rx_inline;
+	typeof(wg_fastpath_owns) *owns;
 	typeof(nf_flow_offload_ip_raw) *ft_raw;
 	typeof(nf_flow_table_ingress) *ft_ingress;
 	typeof(nf_flow_table_ingress_chains) *ft_ingress_chains;
@@ -167,6 +182,8 @@ static void cdx_wg_put_syms(struct cdx_wg_ops *o)
 		symbol_put(wg_fastpath_receive);
 	if (o->rx_inline)
 		symbol_put(wg_fastpath_rx_inline);
+	if (o->owns)
+		symbol_put(wg_fastpath_owns);
 	if (o->ft_raw)
 		symbol_put(nf_flow_offload_ip_raw);
 	if (o->ft_ingress)
@@ -191,10 +208,11 @@ static int cdx_wg_bind(void)
 	o->open = symbol_get(wg_fastpath_open);
 	o->receive = symbol_get(wg_fastpath_receive);
 	o->rx_inline = symbol_get(wg_fastpath_rx_inline);
+	o->owns = symbol_get(wg_fastpath_owns);
 	o->ft_raw = symbol_get(nf_flow_offload_ip_raw);
 	o->ft_ingress = symbol_get(nf_flow_table_ingress);
 	o->ft_ingress_chains = symbol_get(nf_flow_table_ingress_chains);
-	if (!o->seal || !o->open || !o->receive || !o->rx_inline ||
+	if (!o->seal || !o->open || !o->receive || !o->rx_inline || !o->owns ||
 	    !o->ft_raw || !o->ft_ingress || !o->ft_ingress_chains) {
 		cdx_wg_put_syms(o);
 		return -ENOENT;
@@ -257,9 +275,11 @@ static struct cdx_wg_dev *cdx_wg_find_open(const struct net_device *dev, u32 *ge
 	return NULL;
 }
 
-/* What every queue here shares, on `channel`: WireGuard's work queue and
- * congestion group, and the stashing the classifier's own CPU queues use. */
-static void cdx_wg_fq_opts(struct qm_mcc_initfq *opts, u32 fqid, u16 channel)
+/* What every queue here shares, on `channel`: WireGuard's work queue, the
+ * stashing the classifier's own CPU queues use, and congestion group `cgr`:
+ * the seal queues' or the steer queues'. */
+static void cdx_wg_fq_opts(struct qm_mcc_initfq *opts, u32 fqid, u16 channel,
+			   const struct qman_cgr *cgr)
 {
 	memset(opts, 0, sizeof(*opts));
 	opts->fqid = fqid;
@@ -270,7 +290,7 @@ static void cdx_wg_fq_opts(struct qm_mcc_initfq *opts, u32 fqid, u16 channel)
 	opts->fqd.dest.channel = channel;
 	opts->fqd.dest.wq = CDX_WG_WQ;
 	opts->fqd.fq_ctrl = QM_FQCTRL_CGE;
-	opts->fqd.cgid = (u8)cdx_wg_cgr.cgrid;
+	opts->fqd.cgid = (u8)cgr->cgrid;
 	opts->fqd.context_a.stashing.exclusive =
 		QM_STASHING_EXCL_DATA | QM_STASHING_EXCL_ANNOTATION;
 	opts->fqd.context_a.stashing.data_cl = NUM_PKT_DATA_LINES_IN_CACHE;
@@ -843,10 +863,33 @@ EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_forget, "ASK_CDX_FLOWTABLE");
  * unregister notifier: see cdx_wg_rxq_dev(). `port` is a DPAA port, which is
  * load-once (cdx_wg_ports above).
  *
- * ponytail: 16 slots, first come; a peer past them stays on the miss path.
- * ponytail: endpoint roaming is not followed. A roamed peer's new tuple takes a
- * new slot; the old entry stays until the device's registration goes.
- * ponytail: a FAILED slot is not retried while its device lives. */
+ * A steer stands only while a current peer sends from its tuple to the
+ * device's listen port (wg_fastpath_owns()): nothing reports a changed listen
+ * port, a removed peer or a roamed endpoint, and a stale steer would keep its
+ * path past the policer and the hooks to WireGuard. So the worker installs
+ * nothing WireGuard does not own -- a frame sealed with a header built before
+ * the change notes the old tuple again -- and a tick every second while a
+ * slot holds a tuple takes out every steer it no longer owns
+ * (cdx_wg_steer_tick_fn()): within about a second, the tick's period, of the
+ * change. The same tick installs a FAILED slot again once its backoff is
+ * over, a second doubling with every failure to a minute: a full bucket, no
+ * memory or the restart latch, which a later try outlasts. A slot's entry
+ * and queue go with the slot, every way it goes, and the slot with its
+ * registration -- unregistration, the adapter's unload, exit -- so none
+ * outlives the device; an entry the delete could not prove unlinked keeps its
+ * queue for the restart that settles it (cdx_wg_rxq_abandon()), and an
+ * installed one stays valid across a restart, which does not empty the
+ * tables.
+ *
+ * A steered tuple has no rate budget of its own. Its queues have their own
+ * congestion group, so a flood of it costs steered frames alone; but the only
+ * policers an entry can name are the 63 per-flow profiles tc's flower police
+ * filters and the conntrack mark's policer field share (cdx_police.c), and a
+ * rate that leaves a tunnel's download alone -- the port's line rate -- leaves
+ * a flood the CPU that download would take. WireGuard authenticates each
+ * datagram before it decrypts it.
+ *
+ * ponytail: 16 slots, first come; a peer past them stays on the miss path. */
 enum {
 	CDX_WG_STEER_EMPTY,
 	CDX_WG_STEER_CLAIMING,
@@ -867,7 +910,7 @@ struct cdx_wg_rxq_pc {
 	unsigned long skipped, skip_fail;
 };
 
-/* An installed steer's frame queue, in WireGuard's congestion group.
+/* An installed steer's frame queue, in the steer queues' congestion group.
  * Allocated per install rather than embedded in the slot, because a delete
  * that cannot prove the entry unlinked must leave the queue standing after the
  * slot is reused (cdx_wg_rxq_abandon()).
@@ -913,6 +956,10 @@ static struct cdx_wg_steer {
 	/* When the tunnel's first sealed frame noted it, in jiffies: until its
 	 * entry is in, the peer's packets take the miss path. */
 	unsigned long noted;
+	/* A FAILED slot's installs that failed, and when it is tried again;
+	 * under the control mutex. */
+	unsigned int fails;
+	unsigned long retry;
 } cdx_wg_steers[CDX_WG_STEERS];
 /* The next CPU, round robin over the affine ones; under the control mutex. */
 static unsigned int cdx_wg_steer_cpu;
@@ -1476,8 +1523,9 @@ static void cdx_wg_hole_ern(struct qman_portal *portal, struct qman_fq *fq,
 	cdx_wg_count(q, skip_fail);
 }
 
-/* A steer's queue: WireGuard's work queue, stashing and congestion group. On
- * `cpu`'s portal channel, or `ordered` (struct cdx_wg_rxq): on the port's pool
+/* A steer's queue: WireGuard's work queue and stashing, and the steer queues'
+ * congestion group. On `cpu`'s portal channel, or `ordered` (struct
+ * cdx_wg_rxq): on the port's pool
  * channel with an order restoration point that, past its window, moves on
  * without a frame still owed (OA) and takes that frame late rather than
  * rejecting it (OLWS 3), so a CPU held up costs order, never a frame. Control
@@ -1512,7 +1560,7 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(struct net_device *port,
 		kfree(q);
 		return ERR_PTR(-ENOMEM);
 	}
-	cdx_wg_fq_opts(&opts, q->fq.fqid, qman_affine_channel(cpu));
+	cdx_wg_fq_opts(&opts, q->fq.fqid, qman_affine_channel(cpu), &cdx_wg_rx_cgr);
 	if (ordered) {
 		opts.fqd.dest.channel = ((struct dpa_priv_s *)netdev_priv(port))->channel;
 		/* Default scheduling keeps an active queue on the one portal it
@@ -1587,6 +1635,7 @@ static void cdx_wg_steer_clear(struct cdx_wg_steer *s)
 			cdx_wg_rxq_abandon(q);
 	}
 	s->ct = NULL;
+	s->fails = 0;
 	WRITE_ONCE(s->wg, NULL);
 	WRITE_ONCE(s->port, NULL);
 	smp_store_release(&s->state, CDX_WG_STEER_EMPTY);
@@ -1676,6 +1725,109 @@ static void cdx_wg_inline_fn(struct work_struct *work)
 		schedule_delayed_work(&cdx_wg_inline_work, HZ);
 }
 
+/* How long a FAILED slot waits for its next install: a second after its
+ * first failure, doubling with every one after, to a minute at most. */
+#define CDX_WG_STEER_RETRY_MAX	(64 * HZ)
+
+static unsigned long cdx_wg_steer_backoff(unsigned int fails)
+{
+	return min_t(unsigned long, (unsigned long)HZ << min(fails - 1, 6U),
+		     CDX_WG_STEER_RETRY_MAX);
+}
+
+/* Whether a current peer of registration `w`'s device still sends from slot
+ * `s`'s tuple to the device's listen port. Control mutex held. */
+static bool cdx_wg_steer_owned(const struct cdx_wg_steer *s, struct cdx_wg_dev *w,
+			       u32 gen)
+{
+	const struct cdx_wg_ops *o;
+	struct net_device *dev;
+	bool owned;
+
+	/* The open registration keeps the device until the read section
+	 * ends (cdx_wg_live()). */
+	rcu_read_lock();
+	o = rcu_dereference(cdx_wg_ops);
+	dev = cdx_wg_live(w, gen);
+	owned = dev && o && o->owns(dev, s->daddr, s->dport, s->saddr, s->sport);
+	rcu_read_unlock();
+	return owned;
+}
+
+/* An install that failed, `rc`: the slot keeps its tuple, so the seal does
+ * not note it again, and is tried again after cdx_wg_steer_backoff(). Control
+ * mutex held. */
+static void cdx_wg_steer_failed(struct cdx_wg_steer *s, int rc)
+{
+	unsigned long wait;
+
+	s->fails++;
+	wait = cdx_wg_steer_backoff(s->fails);
+	s->retry = jiffies + wait;
+	pr_warn_ratelimited("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u not installed (%d), tried again in %u ms\n",
+			    &s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport), rc,
+			    jiffies_to_msecs(wait));
+	smp_store_release(&s->state, CDX_WG_STEER_FAILED);
+}
+
+/* Every CDX_WG_STEER_TICK while a slot holds a tuple: a steer no current peer
+ * sends on any more is taken out, and a FAILED slot whose wait is over is
+ * installed again (the steer section above). On the unbound workqueue for the
+ * install worker's reason (A456). */
+#define CDX_WG_STEER_TICK	HZ
+static void cdx_wg_steer_tick_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(cdx_wg_steer_tick, cdx_wg_steer_tick_fn);
+
+static void cdx_wg_steer_tick_fn(struct work_struct *work)
+{
+	bool held = false, installed = false;
+	unsigned int i;
+
+	cdx_ft_begin();
+	for (i = 0; i < CDX_WG_STEERS; i++) {
+		struct cdx_wg_steer *s = &cdx_wg_steers[i];
+		unsigned int st = smp_load_acquire(&s->state);
+		struct cdx_wg_dev *w;
+		u32 gen = 0;
+		int rc;
+
+		/* The install worker's: it is queued for each. */
+		if (st != CDX_WG_STEER_INSTALLED && st != CDX_WG_STEER_FAILED) {
+			held |= st != CDX_WG_STEER_EMPTY;
+			continue;
+		}
+		w = cdx_wg_find_open(s->wg, &gen);
+		if (!w || !cdx_wg_steer_owned(s, w, gen)) {
+			if (w)
+				w->steers_reclaimed++;
+			pr_info("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u taken out: no peer sends from there to the listen port any more\n",
+				&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport));
+			cdx_wg_steer_clear(s);
+			continue;
+		}
+		held = true;
+		if (st != CDX_WG_STEER_FAILED || time_before(jiffies, s->retry))
+			continue;
+		rc = cdx_wg_steer_install(s, w, gen);
+		if (rc) {
+			cdx_wg_steer_failed(s, rc);
+			continue;
+		}
+		pr_info("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u installed after %u failed tries\n",
+			&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport), s->fails);
+		s->fails = 0;
+		smp_store_release(&s->state, CDX_WG_STEER_INSTALLED);
+		installed = true;
+	}
+	if (held && !READ_ONCE(cdx_wg_stopping)) {
+		queue_delayed_work(system_unbound_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);
+		/* The inline tick runs while a steer is installed. */
+		if (installed)
+			schedule_delayed_work(&cdx_wg_inline_work, HZ);
+	}
+	cdx_ft_end();
+}
+
 static void cdx_wg_steer_work_fn(struct work_struct *work)
 {
 	unsigned long late;
@@ -1709,12 +1861,15 @@ static void cdx_wg_steer_work_fn(struct work_struct *work)
 			cdx_wg_steer_clear(s);
 			continue;
 		}
+		/* Noted from a header built before the listen port, the peer or
+		 * its endpoint moved: nothing a current peer sends. */
+		if (!cdx_wg_steer_owned(s, w, gen)) {
+			cdx_wg_steer_clear(s);
+			continue;
+		}
 		rc = cdx_wg_steer_install(s, w, gen);
 		if (rc) {
-			pr_warn_ratelimited("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u not installed (%d)\n",
-					    &s->saddr, ntohs(s->sport), &s->daddr,
-					    ntohs(s->dport), rc);
-			smp_store_release(&s->state, CDX_WG_STEER_FAILED);
+			cdx_wg_steer_failed(s, rc);
 			continue;
 		}
 		smp_store_release(&s->state, CDX_WG_STEER_INSTALLED);
@@ -1726,8 +1881,10 @@ static void cdx_wg_steer_work_fn(struct work_struct *work)
 					    &s->saddr, ntohs(s->sport), &s->daddr,
 					    ntohs(s->dport), jiffies_to_msecs(late));
 	}
-	if (!READ_ONCE(cdx_wg_stopping))
+	if (!READ_ONCE(cdx_wg_stopping)) {
 		schedule_delayed_work(&cdx_wg_inline_work, HZ);
+		queue_delayed_work(system_unbound_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);
+	}
 	cdx_ft_end();
 }
 
@@ -1760,8 +1917,9 @@ static void cdx_wg_steers_exit(void)
 {
 	synchronize_net();
 	cancel_work_sync(&cdx_wg_steer_work);
-	/* After the steer worker, which arms it; it re-arms only while not
-	 * stopping. */
+	/* After the steer worker, which arms them; each re-arms only while not
+	 * stopping, the tick arming the inline one too. */
+	cancel_delayed_work_sync(&cdx_wg_steer_tick);
 	cancel_delayed_work_sync(&cdx_wg_inline_work);
 	cdx_wg_rx_inline(false);
 	cdx_ft_begin();
@@ -1769,9 +1927,10 @@ static void cdx_wg_steers_exit(void)
 	cdx_ft_end();
 }
 
-/* A WireGuard device's receive steers, summed over its installed slots. */
+/* A WireGuard device's receive steers, summed over its installed slots, and
+ * its slots waiting to install again. */
 struct cdx_wg_rx_stats {
-	unsigned int steers;
+	unsigned int steers, failed;
 	unsigned long delivered, to_stack, dropped, forwarded, opened;
 	unsigned long skipped, skip_fail;
 };
@@ -1790,10 +1949,14 @@ static void cdx_wg_steers_stats(const struct net_device *wg,
 	rcu_read_lock();
 	for (i = 0; i < CDX_WG_STEERS; i++) {
 		struct cdx_wg_steer *s = &cdx_wg_steers[i];
+		unsigned int state = smp_load_acquire(&s->state);
 		const struct cdx_wg_rxq *q;
 
-		if (smp_load_acquire(&s->state) != CDX_WG_STEER_INSTALLED ||
-		    READ_ONCE(s->wg) != wg)
+		if (READ_ONCE(s->wg) != wg)
+			continue;
+		if (state == CDX_WG_STEER_FAILED)
+			st->failed++;
+		if (state != CDX_WG_STEER_INSTALLED)
 			continue;
 		st->steers++;
 		q = READ_ONCE(s->rxq);
@@ -1987,7 +2150,7 @@ static int cdx_wg_sealqs_create(struct cdx_wg_dev *w)
 		sq->fq.cb.ern = cdx_wg_seal_ern;
 		if (qman_create_fq(0, QMAN_FQ_FLAG_DYNAMIC_FQID, &sq->fq))
 			goto err;
-		cdx_wg_fq_opts(&opts, sq->fq.fqid, qman_affine_channel(cpu));
+		cdx_wg_fq_opts(&opts, sq->fq.fqid, qman_affine_channel(cpu), &cdx_wg_cgr);
 		if (qman_init_fq(&sq->fq, QMAN_INITFQ_FLAG_SCHED, &opts)) {
 			/* Never initialised, so out of service already. */
 			qman_destroy_fq(&sq->fq, 0);
@@ -2046,6 +2209,7 @@ int cdx_wg_dev_add(struct net_device *dev, struct cdx_wg_dev **result)
 	if (rc)
 		return rc;
 	w->id = w - cdx_wg_devs;
+	w->steers_reclaimed = 0;
 	rc = -ENOMEM;
 	w->pc = alloc_percpu(struct cdx_wg_dev_pc);
 	if (!w->pc)
@@ -2208,23 +2372,46 @@ static int cdx_wg_show(struct seq_file *m, void *v)
 			t.down += READ_ONCE(p->down);
 		}
 		cdx_wg_steers_stats(w->dev, &st);
-		seq_printf(m, "%s id %u%s rx_cpu %d sealed %lu slow %lu tx_fail %lu down %lu steers %u delivered %lu to_stack %lu dropped %lu forwarded %lu opened %lu order_skipped %lu order_skip_fail %lu\n",
+		seq_printf(m, "%s id %u%s rx_cpu %d sealed %lu slow %lu tx_fail %lu down %lu steers %u delivered %lu to_stack %lu dropped %lu forwarded %lu opened %lu order_skipped %lu order_skip_fail %lu steers_failed %u steers_reclaimed %lu\n",
 			   w->ifname, w->id, w->state == CDX_WG_GONE ? " gone" : "",
 			   w->rx_cpu, t.sealed, t.slow, t.tx_fail, t.down,
 			   st.steers, st.delivered, st.to_stack, st.dropped,
-			   st.forwarded, st.opened, st.skipped, st.skip_fail);
+			   st.forwarded, st.opened, st.skipped, st.skip_fail,
+			   st.failed, w->steers_reclaimed);
 	}
 	cdx_ft_end();
 	return 0;
 }
 
-static void cdx_wg_cgr_exit(void)
+/* A congestion group of `frames`, which no portal is told about. */
+static int cdx_wg_cgr_init(struct qman_cgr *cgr, u64 frames)
+{
+	struct qm_mcc_initcgr opts;
+
+	if (qman_alloc_cgrid(&cgr->cgrid) < 0)
+		return -ENOSPC;
+	memset(&opts, 0, sizeof(opts));
+	/* No state-change notifications, so no portal owns the group; the
+	 * egress groups set theirs up the same way (devman.c). */
+	opts.we_mask = QM_CGR_WE_MODE | QM_CGR_WE_CS_THRES | QM_CGR_WE_CSTD_EN |
+		       QM_CGR_WE_CSCN_EN;
+	opts.cgr.mode = QMAN_CGR_MODE_FRAME;
+	opts.cgr.cstd_en = QM_CGR_EN;
+	qm_cgr_cs_thres_set64(&opts.cgr.cs_thres, frames, 1);
+	if (qman_modify_cgr(cgr, QMAN_CGR_FLAG_USE_INIT, &opts)) {
+		qman_release_cgrid(cgr->cgrid);
+		return -EIO;
+	}
+	return 0;
+}
+
+static void cdx_wg_cgr_exit(struct qman_cgr *cgr)
 {
 	struct qm_mcc_initcgr opts;
 
 	memset(&opts, 0, sizeof(opts));
-	qman_modify_cgr(&cdx_wg_cgr, QMAN_CGR_FLAG_USE_INIT, &opts);
-	qman_release_cgrid(cdx_wg_cgr.cgrid);
+	qman_modify_cgr(cgr, QMAN_CGR_FLAG_USE_INIT, &opts);
+	qman_release_cgrid(cgr->cgrid);
 }
 
 static void cdx_wg_exit(void)
@@ -2252,14 +2439,14 @@ static void cdx_wg_exit(void)
 	cdx_wg_outers_drop(NULL);
 	remove_proc_entry("cdx_wireguard", NULL);
 	unregister_netdevice_notifier(&cdx_wg_netdev_nb);
-	cdx_wg_cgr_exit();
+	cdx_wg_cgr_exit(&cdx_wg_rx_cgr);
+	cdx_wg_cgr_exit(&cdx_wg_cgr);
 }
 
 /* After the classifier is built (the ports' records exist). Not fatal to cdx:
  * without it no WireGuard device registers, and nothing else depends on it. */
 int cdx_wg_init(void)
 {
-	struct qm_mcc_initcgr opts;
 	unsigned int i;
 	int rc;
 
@@ -2268,28 +2455,24 @@ int cdx_wg_init(void)
 	cdx_wg_outer_asked = jiffies - CDX_WG_OUTER_ASK_GAP;
 	for (i = 0; i < CDX_WG_OUTERS; i++)
 		seqcount_init(&cdx_wg_outers[i].seq);
-	if (qman_alloc_cgrid(&cdx_wg_cgr.cgrid) < 0)
-		return -ENOSPC;
-	memset(&opts, 0, sizeof(opts));
-	/* No state-change notifications, so no portal owns the group; the
-	 * egress groups set theirs up the same way (devman.c). */
-	opts.we_mask = QM_CGR_WE_MODE | QM_CGR_WE_CS_THRES | QM_CGR_WE_CSTD_EN |
-		       QM_CGR_WE_CSCN_EN;
-	opts.cgr.mode = QMAN_CGR_MODE_FRAME;
-	opts.cgr.cstd_en = QM_CGR_EN;
-	qm_cgr_cs_thres_set64(&opts.cgr.cs_thres, CDX_WG_QUEUE_FRAMES, 1);
-	if (qman_modify_cgr(&cdx_wg_cgr, QMAN_CGR_FLAG_USE_INIT, &opts)) {
-		qman_release_cgrid(cdx_wg_cgr.cgrid);
-		return -EIO;
-	}
-	rc = register_netdevice_notifier(&cdx_wg_netdev_nb);
-	if (rc) {
-		cdx_wg_cgr_exit();
+	rc = cdx_wg_cgr_init(&cdx_wg_cgr, CDX_WG_QUEUE_FRAMES);
+	if (rc)
 		return rc;
-	}
+	rc = cdx_wg_cgr_init(&cdx_wg_rx_cgr, CDX_WG_RX_QUEUE_FRAMES);
+	if (rc)
+		goto err_cgr;
+	rc = register_netdevice_notifier(&cdx_wg_netdev_nb);
+	if (rc)
+		goto err_rx_cgr;
 	if (!proc_create_single("cdx_wireguard", 0444, NULL, cdx_wg_show))
 		pr_warn("cdx: /proc/cdx_wireguard not created\n");
 	WRITE_ONCE(cdx_wg_ready, true);
 	register_cdx_deinit_func(cdx_wg_exit);
 	return 0;
+
+err_rx_cgr:
+	cdx_wg_cgr_exit(&cdx_wg_rx_cgr);
+err_cgr:
+	cdx_wg_cgr_exit(&cdx_wg_cgr);
+	return rc;
 }

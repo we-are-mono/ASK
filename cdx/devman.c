@@ -214,12 +214,14 @@ static u64 fwd_cgr_frames(uint32_t speed, unsigned int mtu, u64 cap)
 /* What a port's forwarding queues may hold of the pool every DPAA port
  * receives into: half of what the port itself seeds it with, its count for
  * each CPU (dpa_priv_bp_seed()), so that however many ports stall, their
- * forwarding queues leave half the pool to receive into; SEC's input queues
- * take 512 frames more, all of them together (IPSEC_TO_SEC_FRAMES), and each
- * port's queues to the CPU half its seed too (the driver's ingress group). A
- * port's two halves are its own share, so one port stalled and flooded at
- * once still leaves the others theirs; every port both at once, with SEC's
- * input full as well, would ask 4% more than the pool has. A frame takes one
+ * forwarding queues leave half the pool to receive into; and each port's
+ * queues to the CPU half its seed too (the driver's ingress group). A port's
+ * two halves are its own share, so one port stalled and flooded at once still
+ * leaves the others theirs. Beyond those shares, all of them together, SEC's
+ * input queues take 512 frames (IPSEC_TO_SEC_FRAMES) and WireGuard's 2,048,
+ * 1,024 in its seal queues and 1,024 in its steer queues (cdx_wg.c): every
+ * port both at once, with those full as well, would ask 20% more than the
+ * pool has -- 12,800 buffers with five ports and four CPUs. A frame takes one
  * buffer: they are sized for the largest frame FMan accepts, or the MTU for
  * what one holds. With four CPUs that is 1,280 frames: at 10 Gbit/s and a
  * standard MTU, 1.6 ms of the largest frames rather than fwd_queue_us's 2. */

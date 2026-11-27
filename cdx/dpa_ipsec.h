@@ -168,7 +168,11 @@ struct sec_descriptor {
  * raises by its seed, so that a port's bound does not grow with its place in
  * the probe order. A port's forwarding queues hold at most this many
  * (fwd_pool_frames()), and so do its queues to the CPU (the driver's ingress
- * groups); the hardware qdisc trees share it (cdx_htb.c). */
+ * groups); the hardware qdisc trees share it (cdx_htb.c). What the ports'
+ * halves leave uncounted -- SEC's input queues (IPSEC_TO_SEC_FRAMES) and
+ * WireGuard's seal and steer queues (CDX_WG_QUEUE_FRAMES and
+ * CDX_WG_RX_QUEUE_FRAMES, cdx_wg.c) -- the pool's budget counts on top
+ * (fwd_pool_frames()). */
 #define ETH_PORT_HALF_FRAMES	((u64)CONFIG_FSL_DPAA_ETH_MAX_BUF_COUNT * num_possible_cpus() / 2)
 
 struct ipsec_info; 
