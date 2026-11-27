@@ -83,7 +83,8 @@ why every hardware case below asserts both directions separately.
 The loader appends these fields in C to the physical TCP/UDP classification
 schemes. Including the PPPoE receive identity, IPv6 keys are 55 bytes and
 IPv4 keys are 56 bytes; SEC's private
-tables keep their original keys. The module rejects a loader configuration
+tables keep their original sizes and take only the first IP header's protocol
+(`docs/in-kernel-pcd.md`). The module rejects a loader configuration
 with the old physical key sizes. Ordinary flows and inbound NAT-T roots use
 the native IP protocol and zero tunnel fields, so an encapsulated packet
 cannot borrow an ordinary flow's key.

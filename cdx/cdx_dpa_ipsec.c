@@ -2112,6 +2112,7 @@ static int fill_natt_key_info(PSAEntry sa, struct en_exthash_tbl_entry *tbl_entr
 {
 	union dpa_key *key;
 	unsigned char *saddr, *daddr;
+	unsigned int size, protocol;
 	uint32_t key_size;
 	int i;
 
@@ -2142,24 +2143,24 @@ static int fill_natt_key_info(PSAEntry sa, struct en_exthash_tbl_entry *tbl_entr
 		key->ipv6_tcpudp_key.ipv6_sport = cpu_to_be16(sa->natt.sport);
 		key->ipv6_tcpudp_key.ipv6_dport = cpu_to_be16(sa->natt.dport);
 	}
-	/* Inbound NAT-T uses the physical port's UDP table, whose key also
-	 * identifies a native first IP header. Outbound roots use SEC's own
-	 * tables and keep the original tuple. */
-	if (sa->direction == CDX_DPA_IPSEC_INBOUND) {
-		unsigned int size = sa->family == PROTO_IPV4 ?
-			CDX_UNICAST4_KEY_SIZE : CDX_UNICAST_KEY_SIZE;
-		unsigned int protocol = sa->family == PROTO_IPV4 ? 9 : 33;
-
-		/* KeyGen extracts the ports before the first-header guard. */
-		memmove(tbl_entry->hashentry.key + protocol,
-			tbl_entry->hashentry.key + protocol + 1, 4);
-		key_size--;
-		memset(tbl_entry->hashentry.key + key_size, 0,
-		       size - key_size);
-		tbl_entry->hashentry.key[key_size] = IPPROTO_UDP;
-		key_size = size;
-	}
-	return(key_size);
+	/* KeyGen extracts the ports before the first IP header's protocol in
+	 * both tables a root can be in, so that comes last, UDP for the
+	 * datagram's one IP header. An inbound root is in the physical port's
+	 * UDP table, whose key goes on to the tunnel and PPPoE fields a native
+	 * frame has none of; an outbound one is in the IPsec offline port's,
+	 * which decrypted flows share and whose key ends there
+	 * (cdx_pcd_first_header_key()). */
+	if (sa->direction == CDX_DPA_IPSEC_INBOUND)
+		size = sa->family == PROTO_IPV4 ? CDX_UNICAST4_KEY_SIZE : CDX_UNICAST_KEY_SIZE;
+	else
+		size = key_size;
+	protocol = sa->family == PROTO_IPV4 ? 9 : 33;
+	memmove(tbl_entry->hashentry.key + protocol,
+		tbl_entry->hashentry.key + protocol + 1, 4);
+	key_size--;
+	memset(tbl_entry->hashentry.key + key_size, 0, size - key_size);
+	tbl_entry->hashentry.key[key_size] = IPPROTO_UDP;
+	return size;
 }
 
 static int fill_ipsec_key_info(PSAEntry sa, struct en_exthash_tbl_entry *tbl_entry, 

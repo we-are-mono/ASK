@@ -131,10 +131,12 @@ def load(path):
 
 
 def add_receive_identity(model):
-    """The loader's post-FMC tuple/PPPoE adjustments (9b5ecd7, 59b29ea).
+    """The loader's post-FMC tuple/PPPoE adjustments (9b5ecd7, 59b29ea), and the
+    in-kernel builder's own since: the routed three-tuple session key and the
+    IPsec offline port's first-header protocol.
 
     Keep this transformation independent of the kernel descriptors: XML still
-    describes the base tuples, and this records the former loader's final model.
+    describes the base tuples, and this records the final model.
     """
     original = len(model["schemes"])
     for idx in range(original):
@@ -178,6 +180,20 @@ def add_receive_identity(model):
         for table in model["tables"]:
             if table["name"] == table_name:
                 table["key_size"] = 14 if match[1] == "4" else 38
+    # The IPsec offline port's TCP and UDP schemes key the protocol of a
+    # decrypted frame's first IP header, after their known fields, in place of
+    # the last header's: a packet whose one IP header names TCP or UDP there
+    # keys as before, and one carrying a second IP header, or an IPv6 extension
+    # header, misses (cdx_pcd_first_header_key(), A473). Same key sizes.
+    for scheme in model["schemes"]:
+        match = re.fullmatch(r"cdx_sec_(tcp|udp)([46])_dist", scheme["name"])
+        if not match:
+            continue
+        scheme["extracts"] = [e for e in scheme["extracts"]
+                              if e["field"] not in ("NET_HEADER_FIELD_IPv4_PROTO",
+                                                    "NET_HEADER_FIELD_IPv6_NEXT_HDR")]
+        scheme["generic"] = [["HEADER_TYPE_IPv4", 9, 1] if match[2] == "4"
+                             else ["HEADER_TYPE_IPv6", 6, 1]]
     model["counts"]["scheme_count"] = len(model["schemes"])
 
 

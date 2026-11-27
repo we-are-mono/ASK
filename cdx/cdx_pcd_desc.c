@@ -307,11 +307,14 @@ const struct cdx_pcd_group cdx_pcd_groups[CDX_PCD_NUM_GROUPS] = {
 		.dist_type = IPV6_TCP_DIST,
 		.num_units = 2,
 		.units = { CDX_PCD_UNIT_IPV6, CDX_PCD_UNIT_TCP },
-		.num_extracts = 5,
+		/* The last header's protocol would name the transport behind
+		 * any IP header or extension header ahead of it; the first's
+		 * names it only for a packet with just the one. */
+		.first_header = 6,
+		.num_extracts = 4,
 		.extracts = {
 			EXTRACT(IPv6, LAST, IPv6_SRC_IP),
 			EXTRACT(IPv6, LAST, IPv6_DST_IP),
-			EXTRACT(IPv6, LAST, IPv6_NEXT_HDR),
 			EXTRACT(TCP, NONE, TCP_PORT_SRC),
 			EXTRACT(TCP, NONE, TCP_PORT_DST),
 		},
@@ -326,11 +329,11 @@ const struct cdx_pcd_group cdx_pcd_groups[CDX_PCD_NUM_GROUPS] = {
 		.dist_type = IPV6_UDP_DIST,
 		.num_units = 2,
 		.units = { CDX_PCD_UNIT_IPV6, CDX_PCD_UNIT_UDP },
-		.num_extracts = 5,
+		.first_header = 6,
+		.num_extracts = 4,
 		.extracts = {
 			EXTRACT(IPv6, LAST, IPv6_SRC_IP),
 			EXTRACT(IPv6, LAST, IPv6_DST_IP),
-			EXTRACT(IPv6, LAST, IPv6_NEXT_HDR),
 			EXTRACT(UDP, NONE, UDP_PORT_SRC),
 			EXTRACT(UDP, NONE, UDP_PORT_DST),
 		},
@@ -345,11 +348,11 @@ const struct cdx_pcd_group cdx_pcd_groups[CDX_PCD_NUM_GROUPS] = {
 		.dist_type = IPV4_TCP_DIST,
 		.num_units = 2,
 		.units = { CDX_PCD_UNIT_IPV4, CDX_PCD_UNIT_TCP },
-		.num_extracts = 5,
+		.first_header = 4,
+		.num_extracts = 4,
 		.extracts = {
 			EXTRACT(IPv4, LAST, IPv4_SRC_IP),
 			EXTRACT(IPv4, LAST, IPv4_DST_IP),
-			EXTRACT(IPv4, LAST, IPv4_PROTO),
 			EXTRACT(TCP, NONE, TCP_PORT_SRC),
 			EXTRACT(TCP, NONE, TCP_PORT_DST),
 		},
@@ -364,11 +367,11 @@ const struct cdx_pcd_group cdx_pcd_groups[CDX_PCD_NUM_GROUPS] = {
 		.dist_type = IPV4_UDP_DIST,
 		.num_units = 2,
 		.units = { CDX_PCD_UNIT_IPV4, CDX_PCD_UNIT_UDP },
-		.num_extracts = 5,
+		.first_header = 4,
+		.num_extracts = 4,
 		.extracts = {
 			EXTRACT(IPv4, LAST, IPv4_SRC_IP),
 			EXTRACT(IPv4, LAST, IPv4_DST_IP),
-			EXTRACT(IPv4, LAST, IPv4_PROTO),
 			EXTRACT(UDP, NONE, UDP_PORT_SRC),
 			EXTRACT(UDP, NONE, UDP_PORT_DST),
 		},

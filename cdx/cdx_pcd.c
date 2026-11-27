@@ -171,8 +171,27 @@ static void cdx_pcd_extract_bytes(t_FmPcdKgKeyExtractAndHashParams *key,
 	e->extractByHdr.extractByHdrType.fromHdr.size = size;
 }
 
-static void cdx_pcd_tunnel_key(t_FmPcdKgKeyExtractAndHashParams *key,
-			     u8 family, bool pppoe)
+/* The protocol byte of the frame's first IP header, after the known fields,
+ * with the zero default every generic byte here falls back to. A first-header
+ * extract of @family reads the frame's first IP header only when it is of that
+ * family: a 6o4 frame keys zero for the IPv6 header and its outer header's 41
+ * for the IPv4 one, which is what the receive ports' 6o4 strips match
+ * (fill_tunnel_key_proto()).
+ *
+ * The known fields of the TCP and UDP schemes name the last IP header, the one
+ * the transport header follows. With this byte, a frame whose first IP header
+ * names TCP or UDP has no other IP header -- nor, for IPv6, an extension
+ * header -- and is keyed by the one it has. Anything else misses an entry for
+ * the tuple it carries: on the IPsec offline port, a decrypted packet whose
+ * flow's header comes behind another (A473).
+ *
+ * That holds only while nothing parses past the transport header. A soft-parser
+ * section that went on into what a UDP datagram carries -- VXLAN, GTP-U, an
+ * IP-in-UDP tunnel -- could make the last IP header an inner one behind a first
+ * header naming UDP, and this byte would no longer tell the two apart; such a
+ * change has to bind the first header's ports or the encapsulation too. */
+static void cdx_pcd_first_header_key(t_FmPcdKgKeyExtractAndHashParams *key,
+				     u8 family)
 {
 	bool v4 = family == 4;
 
@@ -182,6 +201,14 @@ static void cdx_pcd_tunnel_key(t_FmPcdKgKeyExtractAndHashParams *key,
 	key->dflts[0].dfltSelect = e_FM_PCD_KG_DFLT_PRIVATE_1;
 	cdx_pcd_extract_bytes(key, v4 ? HEADER_TYPE_IPv4 : HEADER_TYPE_IPv6,
 			      v4 ? 9 : 6, 1);
+}
+
+static void cdx_pcd_tunnel_key(t_FmPcdKgKeyExtractAndHashParams *key,
+			     u8 family, bool pppoe)
+{
+	bool v4 = family == 4;
+
+	cdx_pcd_first_header_key(key, family);
 	cdx_pcd_extract_bytes(key, v4 ? HEADER_TYPE_IPv6 : HEADER_TYPE_IPv4,
 			      v4 ? 6 : 9, 1);
 	cdx_pcd_extract_bytes(key, v4 ? HEADER_TYPE_IPv6 : HEADER_TYPE_IPv4,
@@ -253,6 +280,8 @@ static int cdx_pcd_set_scheme(struct cdx_pcd_state *state, unsigned int idx,
 	}
 	if (g->tunnel_family)
 		cdx_pcd_tunnel_key(&params.keyExtractAndHashParams, g->tunnel_family, pppoe);
+	if (g->first_header)
+		cdx_pcd_first_header_key(&params.keyExtractAndHashParams, g->first_header);
 	if (g->session_identity)
 		cdx_pcd_session_key(&params.keyExtractAndHashParams);
 	params.keyExtractAndHashParams.hashDistributionNumOfFqids = g->num_fqids;

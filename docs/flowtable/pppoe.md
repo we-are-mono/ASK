@@ -213,7 +213,8 @@ UDP select separate tables. The loader adds PPPoE schemes in C ahead of their
 native counterparts, sharing the existing tables; the XML stays unchanged.
 Native entries use eight zero bytes in place of the session identity, so a
 session frame cannot use a native entry. Physical IPv4 keys are 56 bytes and
-IPv6 keys are 55 bytes; SEC's private keys retain their original layout.
+IPv6 keys are 55 bytes; SEC's private keys retain their original sizes and have
+no session identity.
 
 The routed three-tuple tables, which hold routed multicast groups and the
 transit tunnels of [transit.md](transit.md), bind a session by its ID alone.

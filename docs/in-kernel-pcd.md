@@ -36,8 +36,8 @@ offline-port detour"):
 | 3 | `cdx_tuple3udp4_cc` | 8 | 0x00ff |
 | 4 | `cdx_bridged_mcast6_cc` | 46 | 0x00ff |
 | 5 | `cdx_bridged_mcast4_cc` | 22 | 0x00ff |
-| 6 | `cdx_multicast6_cc` | 34 | 0x00ff |
-| 7 | `cdx_multicast4_cc` | 10 | 0x00ff |
+| 6 | `cdx_multicast6_cc` | 38 | 0x00ff |
+| 7 | `cdx_multicast4_cc` | 14 | 0x00ff |
 | 8 | `cdx_tcp6_cc` | 55 | 0x7fff |
 | 9 | `cdx_udp6_cc` | 55 | 0x7fff |
 | 10 | `cdx_tcp4_cc` | 56 | 0x7fff |
@@ -47,7 +47,15 @@ offline-port detour"):
 
 The SEC offline port (`dpa-fman0-oh@2`, cell-index 1, logical port 9) has its
 own seven groups: Ethernet, TCP6, UDP6, TCP4, UDP4, ESP6 and ESP4. Its TCP/UDP
-keys retain the original sizes of 38 bytes for IPv6 and 14 for IPv4. Its network
+keys retain the original sizes of 38 bytes for IPv6 and 14 for IPv4: the port
+id, the last IP header's addresses, the ports, then the protocol of the first
+IP header (`cdx_pcd_first_header_key()`), where the XML has the last header's
+ahead of the ports. A decrypted packet whose one IP header names TCP or UDP
+matches its flow's entry as before; one that carries the flow's header behind
+a second IP header, of either family, or behind an IPv6 extension header
+misses every entry and goes to Linux, which judges the header it is addressed
+by (A473).
+The outbound NAT-T roots in the UDP tables take the same layout. Its network
 environment omits PPPoE. The builder rejects a logical-port override that would
 make this port disagree with the soft parser's SEC test.
 
@@ -62,7 +70,12 @@ The former loader also changed FMC's model in C, after compiling the XML.
 `cdx_pcd_tunnel_key()` preserves those changes: shared TCP/UDP keys include outer
 header fields to distinguish tunnel receive identities. Four extra PPPoE schemes
 use the peer MAC and session ID in the same tables. Missing generic fields use
-a zero default. Port metadata publishes these additional schemes too.
+a zero default. Port metadata publishes these additional schemes too. The
+builder has changed the model twice since, in the same way: the routed
+three-tuple tables key a frame's PPPoE session (`cdx_pcd_session_key()`), and
+the SEC TCP/UDP schemes the first IP header's protocol in place of the last's.
+`tools/gen_cdx_pcd_golden.py` applies all of them to fmc's output of the
+unchanged XML.
 
 Bridged multicast tables use CDX's distinct bridged lookup types, while their
 hardware table classes remain the IPv4/IPv6 multicast classes understood by

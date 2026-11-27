@@ -29,7 +29,7 @@
 #define CDX_PCD_TUPLE_FIRST	8
 #define CDX_PCD_TUPLE_COUNT	4
 #define CDX_PCD_NUM_SCHEMES	(CDX_PCD_NUM_GROUPS + CDX_PCD_TUPLE_COUNT)
-/* At most five full-field extracts; tunnel/PPPoE bytes are appended separately. */
+/* At most five full-field extracts; generic header bytes are appended separately. */
 #define CDX_PCD_MAX_EXTRACTS	5
 /* The PPPoE header bytes a routed three-tuple key ends with. */
 #define CDX_PCD_SESSION_KEY	4
@@ -72,6 +72,10 @@ struct cdx_pcd_group {
 	u8			table_type;	/* CDX lookup type */
 	u8			hw_table_type;	/* microcode class */
 	u8			tunnel_family;	/* 4/6 for native + PPPoE tuple schemes */
+	/* 4/6 for the IPsec offline port's TCP/UDP schemes: the protocol of the
+	 * frame's first IP header, after the known fields
+	 * (cdx_pcd_first_header_key()). */
+	u8			first_header;
 	/* The routed three-tuple tables: one scheme keys a frame's PPPoE
 	 * session in band, after the known fields (cdx_pcd_session_key()). */
 	bool			session_identity;

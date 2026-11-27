@@ -255,6 +255,9 @@ result independently of those temporary files.
 - [x] **A474 — WireGuard receive steers outlived their peer, endpoint and listen port; a failed one never retried.** Taken
   out within a second, retried with backoff, own congestion group; per-steer policer declined (_:/^cdx, wireguard: take a receive steer out_).
 
+- [x] **A473 — a decrypted packet carrying a flow's header behind another IP header reached the flow's offloaded entry.** The
+  offline port's TCP/UDP keys now end with the first IP header's protocol; such packets go to Linux (_:/^cdx: key a decrypted frame/_).
+
 - [x] **A472 — WireGuard's sealed upload and a tunnel's hardware insert skipped the router's output and postrouting.** Both
   now ask patch 148's walks of the outer packets, conntrack-aware, fail-closed (_:/^cdx, wireguard: keep outer packets_).
 

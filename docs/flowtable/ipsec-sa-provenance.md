@@ -832,6 +832,9 @@ is not itself proof of successful authentication or replay validation.
 Seven private distributions and tables belong only to the IPsec offline port.
 They keep the original tuple key widths, avoid FQID/nonheader identity extraction,
 and miss through that port's empty Ethernet table to the SA's exception queue.
+The TCP/UDP keys end with the first IP header's protocol, so a decrypted packet
+carrying a flow's header behind another IP header or an IPv6 extension header
+misses the flow's entry and reaches that queue too (A473).
 The soft parser corrects the inner/outer IP-family EtherType mismatch through the
 VLAN shim on logical port 9; the PPPoE direct-CC shortcut excludes only that
 port, preserving the shared tree used by Ethernet and Wi-Fi.

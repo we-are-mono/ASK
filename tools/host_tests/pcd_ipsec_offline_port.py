@@ -1,6 +1,7 @@
 """IPsec classifier keys match the physical and SEC port layouts."""
 
 from ask_orch.process import run_process
+import json
 import os
 from pathlib import Path
 import re
@@ -246,9 +247,213 @@ int main(void) {
                     str(source), "-o", str(binary)], check=True)
     actual = subprocess.check_output([str(binary)], text=True).splitlines()
     expected = []
-    for address_size, guard_size in ((4, 42), (16, 17)):
-        addresses = bytes(range(1, address_size + 1)) + bytes(range(17, 17 + address_size))
+    schemes = sec_tuple_schemes()
+    for family, address_size, guard_size in ((4, 4, 42), (6, 16, 17)):
+        source, destination = bytes(range(1, address_size + 1)), bytes(range(17, 17 + address_size))
         ports = struct.pack("!HH", 4500, 31000)
-        expected.extend((b"\x07" + addresses + b"\x11" + ports,
-                         b"\x07" + addresses + ports + b"\x11" + bytes(guard_size)))
+        # An outbound root matches SEC's output on the offline port, in the
+        # UDP table decrypted flows share: the ports, then the first IP
+        # header's protocol, which for that one-header packet is UDP's.
+        outbound = b"\x07" + source + destination + ports + b"\x11"
+        assert outbound == frame_key(schemes[family, 17],
+                                     [Header(family, source, destination, 17)], ports, 7)
+        expected.extend((outbound, b"\x07" + source + destination + ports + b"\x11" + bytes(guard_size)))
     assert actual == [key.hex() for key in expected]
+
+
+# The IPsec offline port's TCP and UDP schemes (cdx_pcd_model.json). Their known
+# fields take KeyGen's bits (fm_kg.h) for the header index each names: the last
+# IP header's addresses (IPSRC2, IPDST2), protocol (PTYPE2; for IPv6 IPPID, the
+# protocol its extension headers end in) and the transport ports. The key
+# carries them in descending bit order behind the port id, the generic bytes
+# after them.
+TUPLE_BITS = {"NET_HEADER_FIELD_IPv4_SRC_IP": 0x8000, "NET_HEADER_FIELD_IPv6_SRC_IP": 0x8000,
+              "NET_HEADER_FIELD_IPv4_DST_IP": 0x4000, "NET_HEADER_FIELD_IPv6_DST_IP": 0x4000,
+              "NET_HEADER_FIELD_IPv4_PROTO": 0x2000, "NET_HEADER_FIELD_IPv6_NEXT_HDR": 0x80,
+              "NET_HEADER_FIELD_TCP_PORT_SRC": 0x4, "NET_HEADER_FIELD_UDP_PORT_SRC": 0x4,
+              "NET_HEADER_FIELD_TCP_PORT_DST": 0x2, "NET_HEADER_FIELD_UDP_PORT_DST": 0x2}
+
+
+class Header:
+    """One IP header of a decrypted packet: its family, addresses, the protocol
+    its fixed header names and, for IPv6, the one its extension headers end in."""
+
+    def __init__(self, family, source, destination, protocol, carried=None):
+        self.family, self.source, self.destination = family, source, destination
+        self.protocol = protocol
+        self.carried = protocol if carried is None else carried
+
+
+def sec_tuple_schemes():
+    model = json.loads((ROOT / "tools/host_tests/golden/cdx_pcd_model.json").read_text())
+    schemes = {}
+    for scheme in model["schemes"]:
+        if match := re.fullmatch(r"cdx_sec_(tcp|udp)([46])_dist", scheme["name"]):
+            table = scheme["name"].replace("_dist", "_cc")
+            scheme = dict(scheme, key_size={t["key_size"] for t in model["tables"]
+                                            if t["name"] == table}.pop())
+            schemes[int(match[2]), 6 if match[1] == "tcp" else 17] = scheme
+    assert len(schemes) == 4, schemes
+    return schemes
+
+
+def frame_key(scheme, headers, ports, portid=9):
+    """The key the scheme builds for a packet SEC hands the offline port, as
+    `headers`, outermost first, with the transport `ports` behind the last.
+
+    A generic extract of the IPv4 or IPv6 header with index 1 reads the first
+    IP header only when it is of that family; otherwise it takes the scheme's
+    zero default. That is what the physical ports' tunnel keys rely on: a 6o4
+    or 4o6 strip entry's key has zero there and the tunnel's outer protocol in
+    the other family's byte (fill_tunnel_key_proto()), and matches."""
+    first, last = headers[0], headers[-1]
+    values = {"SRC_IP": last.source, "DST_IP": last.destination,
+              "PROTO": bytes([last.protocol]), "NEXT_HDR": bytes([last.carried]),
+              "PORT_SRC": ports[:2], "PORT_DST": ports[2:]}
+    key = bytes([portid])
+    for extract in sorted(scheme["extracts"], key=lambda e: -TUPLE_BITS[e["field"]]):
+        if extract["hdr"] in ("HEADER_TYPE_IPv4", "HEADER_TYPE_IPv6"):
+            assert extract["index"] == "e_FM_PCD_HDR_INDEX_LAST", extract
+        key += values[re.fullmatch(r"NET_HEADER_FIELD_(?:IPv4|IPv6|TCP|UDP)_(\w+)",
+                                   extract["field"])[1]]
+    for header, offset, size in scheme.get("generic", []):
+        family = {"HEADER_TYPE_IPv4": 4, "HEADER_TYPE_IPv6": 6}[header]
+        assert (offset, size) == ((9, 1) if family == 4 else (6, 1)), scheme["generic"]
+        key += bytes([first.protocol if first.family == family else 0])
+    return key
+
+
+def test_decrypted_frames_key_their_first_header(tmp_path):
+    """A decrypted flow's entry on the IPsec offline port holds the key its
+    scheme builds for the flow's own packet -- one IP header naming TCP or UDP
+    -- and no other: a packet carrying the flow's header behind a second IP
+    header (IPv4 or IPv6 in IPv4 or IPv6, GRE between) or behind an IPv6
+    extension header keys differently, so it misses the entry and goes to
+    Linux, which judges the header it is addressed by (A473). The scheme, not
+    the entry, decides that: an entry for the flow's tuple exists either way.
+
+    The entry key is the one the insert builds (fill_flow_key()): for a
+    decrypted direction the offline port's layout, for the same flow received
+    on a physical port that port's, with its tunnel and session fields."""
+    common = (ROOT / "cdx/cdx_common.h").read_text()
+    fe = (ROOT / "cdx/fe.h").read_text()
+    encoder = (ROOT / "cdx/cdx_ehash.c").read_text()
+    tables = (ROOT / "sdk/linux/drivers/net/ethernet/freescale/sdk_fman/inc/Peripherals/"
+              "fm_eh_types.h").read_text()
+    source = tmp_path / "decrypted_key.c"
+    source.write_text(r"""
+#include <arpa/inet.h>
+#include <assert.h>
+#include <netinet/in.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define DPA_PACKED __attribute__((packed))
+#define DPA_ERROR(...) fprintf(stderr, __VA_ARGS__)
+#define cpu_to_be16 htons
+#define ETHER_ADDR_LEN 6
+#define FFTYPE_IPV6 0x02
+typedef uint8_t U8;
+typedef uint16_t U16;
+typedef uint32_t U32;
+typedef uint16_t __be16;
+""" + "\n".join(re.findall(r"^#define\s+(?:IPPROTOCOL_\w+|IS_IPV6_FLOW\(pEntry\))\s.*$", fe, re.M))
+        + "\n" + common[common.index("struct ipv4_tcpudp_key{"):common.index("#define MAX_KEY_SIZE")]
+        + "\n" + re.search(r"enum \{[^}]*\};", tables).group()
+        + r"""
+typedef struct {
+    U16 Sport, Dport;
+    U8 proto;
+    union {
+        struct { U32 Saddr_v4, Daddr_v4; };
+        struct { U32 Saddr_v6[4], Daddr_v6[4]; };
+    };
+    U8 fftype;
+} CtEntry, *PCtEntry;
+struct cdx_l2_encap {
+    U8 ingress_pppoe;
+    U16 ingress_session_id;
+    U8 ingress_session_mac[ETHER_ADDR_LEN];
+    struct cdx_tunnel_encap { U8 present; U8 header[40]; } ingress_tunnel;
+};
+/* What fill_flow_key() reads of the insert's state. */
+struct ins_entry_info {
+    uint32_t tbl_type, port_id;
+    struct { uint8_t ipsec_inbound_flow:1; } l3_info;
+};
+""" + function(encoder, "fill_key_info") + function(encoder, "fill_tunnel_key_proto")
+        + function(encoder, "fill_tunnel_key") + function(encoder, "fill_tuple_tail")
+        + function(encoder, "fill_session_key") + function(encoder, "routed_tuple_table")
+        + function(encoder, "fill_flow_key")
+        + r"""
+int main(void) {
+    for (int family = 4; family <= 6; family += 2) {
+        for (int proto = 6; proto <= 17; proto += 11) {
+            CtEntry entry = {.Sport = htons(40000), .Dport = htons(443), .proto = proto,
+                             .fftype = family == 6 ? FFTYPE_IPV6 : 0};
+            for (int i = 0; i < 16; i++) {
+                ((uint8_t *)entry.Saddr_v6)[i] = i + 1;
+                ((uint8_t *)entry.Daddr_v6)[i] = i + 17;
+            }
+            if (family == 4) {
+                memcpy(&entry.Saddr_v4, "\x01\x02\x03\x04", 4);
+                memcpy(&entry.Daddr_v4, "\x11\x12\x13\x14", 4);
+            }
+            /* The decrypted direction, on the offline port (9), then the
+             * same flow received on a physical port (7), unencapsulated. */
+            for (int decrypted = 1; decrypted >= 0; decrypted--) {
+                struct ins_entry_info info = {
+                    .tbl_type = family == 4 ? (proto == 6 ? IPV4_TCP_TABLE : IPV4_UDP_TABLE)
+                                            : (proto == 6 ? IPV6_TCP_TABLE : IPV6_UDP_TABLE),
+                    .port_id = decrypted ? 9 : 7,
+                    .l3_info.ipsec_inbound_flow = decrypted,
+                };
+                uint8_t key[128];
+
+                memset(key, 0xa5, sizeof(key));
+                unsigned int size = fill_flow_key(&entry, NULL, &info, key);
+                assert(size > 0 && size < sizeof(key) && key[size] == 0xa5);
+                for (unsigned int i = 0; i < size; i++) printf("%02x", key[i]);
+                puts("");
+            }
+        }
+    }
+}
+""")
+    binary = tmp_path / "decrypted_key"
+    run_process([os.environ.get("HOSTCC", "cc"), "-Wall", "-Wextra", "-Werror",
+                 "-fsanitize=address,undefined", "-fno-pie", "-no-pie",
+                 str(source), "-o", str(binary)], check=True)
+    entries = iter(subprocess.check_output([str(binary)], text=True).splitlines())
+    schemes = sec_tuple_schemes()
+    model = json.loads((ROOT / "tools/host_tests/golden/cdx_pcd_model.json").read_text())
+    physical = {t["name"]: t["key_size"] for t in model["tables"]}
+    ports = struct.pack("!HH", 40000, 443)
+    a = {4: bytes(range(1, 5)), 6: bytes(range(1, 17))}
+    b = {4: bytes(range(17, 21)), 6: bytes(range(17, 33))}
+    # The off-selector source of the attack's own header, in each family.
+    x = {4: bytes([192, 0, 2, 7]), 6: bytes.fromhex("20010db8" + "00" * 11 + "07")}
+    for family in (4, 6):
+        for proto in (6, 17):
+            entry, received = (bytes.fromhex(next(entries)) for _ in range(2))
+            scheme = schemes[family, proto]
+            flow = Header(family, a[family], b[family], proto)
+            assert len(entry) == scheme["key_size"], (family, proto, entry.hex())
+            assert entry == frame_key(scheme, [flow], ports), (family, proto, entry.hex())
+            # On a physical port the protocol opens the tunnel fields, zero
+            # for a native frame, as do the PPPoE ones after them.
+            size = physical[f"cdx_{'tcp' if proto == 6 else 'udp'}{family}_cc"]
+            native = b"\x07" + a[family] + b[family] + ports + bytes([proto])
+            assert received == native + bytes(size - len(native)), (family, proto, received.hex())
+            aliases = {f"{family}in{outer}": [Header(outer, x[outer], b[outer],
+                                                     4 if family == 4 else 41), flow]
+                       for outer in (4, 6)}
+            aliases[f"{family}-in-gre"] = [Header(4, x[4], b[4], 47), flow]
+            if family == 6:
+                for name, extension in (("hop-by-hop", 0), ("routing", 43), ("fragment", 44),
+                                        ("destination-options", 60)):
+                    aliases[name] = [Header(6, a[6], b[6], extension, proto)]
+            for name, headers in aliases.items():
+                assert frame_key(scheme, headers, ports) != entry, (
+                    f"a decrypted {name} packet keys as the flow's entry", family, proto)

@@ -1432,7 +1432,8 @@ static int apply_l2_encap(struct ins_entry_info *info, const struct cdx_l2_encap
 }
 
 /* Mirrors cdx_pcd_tunnel_key()'s generic first-header extraction, after the known inner
- * tuple fields. SEC's private tables retain their existing keys. */
+ * tuple fields. The IPsec offline port's keys end with its first byte alone, as an
+ * unencapsulated flow has it (fill_tuple_tail()). */
 static unsigned int fill_tunnel_key_proto(bool ipv6, uint8_t proto,
 					  const struct cdx_l2_encap *encap, uint8_t *key)
 {
@@ -1464,6 +1465,28 @@ static unsigned int fill_tunnel_key(PCtEntry entry, const struct cdx_l2_encap *e
 	return fill_tunnel_key_proto(IS_IPV6_FLOW(entry), entry->proto, encap, key);
 }
 
+/* A TCP or UDP table's key, from fill_key_info()'s tuple of @size bytes at
+ * @key. Its scheme's protocol match selected the table, and KeyGen extracts the
+ * ports straight after the address pair, then the generic first-header bytes:
+ * on the IPsec offline port, where a decrypted frame is classified, the first
+ * IP header's protocol alone, which is the flow's own only for a packet whose
+ * one IP header is the flow's (cdx_pcd_first_header_key()); on every other
+ * port the tunnel and PPPoE receive identity with it (cdx_pcd_tunnel_key()).
+ * Returns the key's size. */
+static unsigned int fill_tuple_tail(PCtEntry entry, const struct cdx_l2_encap *encap,
+				    bool decrypted, uint8_t *key, unsigned int size)
+{
+	unsigned int protocol = IS_IPV6_FLOW(entry) ? 33 : 9;
+
+	memmove(key + protocol, key + protocol + 1, 4);
+	size--;
+	if (decrypted) {
+		key[size] = entry->proto;
+		return size + 1;
+	}
+	return size + fill_tunnel_key(entry, encap, key + size);
+}
+
 /* Mirrors cdx_pcd_session_key(): a routed three-tuple key ends with the first
  * four bytes of the frame's PPPoE header -- version and type, the session-data
  * code, the session ID -- or zeros for a frame with none. */
@@ -1482,6 +1505,24 @@ static unsigned int fill_session_key(const struct cdx_l2_encap *encap, uint8_t *
 static bool routed_tuple_table(uint32_t tbl_type)
 {
 	return tbl_type == IPV4_MULTICAST_TABLE || tbl_type == IPV6_MULTICAST_TABLE;
+}
+
+/* A routed flow's key at @key, for the table and port @info names: the IPsec
+ * offline port's for a decrypted direction (cdx_ipsec_fill_sec_info()). Returns
+ * its size, or 0 for a flow fill_key_info() has no key for. */
+static unsigned int fill_flow_key(PCtEntry entry, const struct cdx_l2_encap *encap,
+				  const struct ins_entry_info *info, uint8_t *key)
+{
+	unsigned int size = fill_key_info(entry, key, info->port_id);
+
+	if (!size)
+		return 0;
+	if (info->tbl_type == IPV4_TCP_TABLE || info->tbl_type == IPV4_UDP_TABLE ||
+	    info->tbl_type == IPV6_TCP_TABLE || info->tbl_type == IPV6_UDP_TABLE)
+		return fill_tuple_tail(entry, encap, info->l3_info.ipsec_inbound_flow, key, size);
+	if (routed_tuple_table(info->tbl_type))
+		size += fill_session_key(encap, key + size);
+	return size;
 }
 
 int insert_entry_in_classif_table_encap(PCtEntry entry, const struct cdx_l2_encap *encap)
@@ -1644,27 +1685,14 @@ int insert_entry_in_classif_table_encap(PCtEntry entry, const struct cdx_l2_enca
 	SET_STATS_ENABLE(flags);
 #endif
 	//fill key information from entry
-	key_size = fill_key_info(entry, &tbl_entry->hashentry.key[0], info->port_id);
+	key_size = fill_flow_key(entry, encap, info, tbl_entry->hashentry.key);
 	if (!key_size) {
 		DPA_ERROR("%s::unable to compose key\n",
 				__func__);
 		goto err_ret;
-	}	
-	if (!info->l3_info.ipsec_inbound_flow &&
-	    (tbl_type == IPV4_TCP_TABLE || tbl_type == IPV4_UDP_TABLE ||
-	     tbl_type == IPV6_TCP_TABLE || tbl_type == IPV6_UDP_TABLE)) {
-		/* The scheme's protocol match selects a TCP or UDP table. */
-		unsigned int protocol = IS_IPV6_FLOW(entry) ? 33 : 9;
-
-		memmove(tbl_entry->hashentry.key + protocol,
-			tbl_entry->hashentry.key + protocol + 1, 4);
-		key_size--;
-		key_size += fill_tunnel_key(entry, encap, tbl_entry->hashentry.key + key_size);
 	}
-	if (routed_tuple_table(tbl_type))
-		key_size += fill_session_key(encap, tbl_entry->hashentry.key + key_size);
 
-	//round off keysize to next 4 bytes boundary 
+	//round off keysize to next 4 bytes boundary
 	ptr = (uint8_t *)&tbl_entry->hashentry.key[0];          
 	ptr += ALIGN(key_size, TBLENTRY_OPC_ALIGN);
 	//set start of opcode list 

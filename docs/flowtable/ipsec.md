@@ -1449,6 +1449,21 @@ offline port's, and the entry lands where the decrypted frame is actually
 classified. That hook is the one CMM has been driving for years; only the
 description reaching it is new.
 
+What the entry matches is the decrypted packet's tuple -- the last IP header's
+addresses and the ports -- and the protocol of its first IP header, which for
+the flow's own packet is the one header there is
+(`cdx_pcd_first_header_key()`). Its forwarding action then checks the tag of
+the SA that decrypted the frame. The tuple alone was not enough: the peer of a
+tunnel-mode SA carrying an offloaded flow A->B could send, inside that SA, the
+flow's header behind an outer X->B one of its own, which the inbound policy
+refuses, and the hardware forwarded it to B by the inner header (A473). With
+the first header's protocol in the key, such a packet -- any IP-in-IP of
+either family, GRE between, or an IPv6 extension header ahead of the transport
+-- misses every entry and goes to Linux with its secpath, as a frame of no
+offloaded flow does. `tools/tests/flowtable_ipsec_ipip_alias.py` sends the four
+IP-in-IP family pairs and a hop-by-hop option into the flow's own SA and checks
+that none arrives.
+
 #### Proved on hardware, 2026-09-18
 
 `tools/tests/ipsec_inbound_flow_offload.py`, on a KASAN flowtable boot.
