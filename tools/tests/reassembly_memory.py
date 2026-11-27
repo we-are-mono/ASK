@@ -200,10 +200,23 @@ async def _received(r):
     return int((await read(r.target, r.session, path)).strip())
 
 
+# Read beside MemAvailable while the memory comes back: freed memory that has
+# not reached it yet sits either in slab (a KASAN kernel's quarantine, partly
+# used slabs: SUnreclaim) or on the per-CPU page lists (missing from MemFree
+# as well), so the trail tells which held it up.
+BREAKDOWN = ("MemAvailable", "MemFree", "SUnreclaim")
+
+
+async def _meminfo(r):
+    """BREAKDOWN's fields of /proc/meminfo, in bytes, from one read."""
+    text = await read(r.target, r.session, "/proc/meminfo")
+    return {field: int(re.search(rf"^{field}:\s+(\d+) kB$", text, re.M)[1]) * 1024
+            for field in BREAKDOWN}
+
+
 async def _available(r):
     """MemAvailable, in bytes."""
-    text = await read(r.target, r.session, "/proc/meminfo")
-    return int(re.search(r"^MemAvailable:\s+(\d+) kB$", text, re.M)[1]) * 1024
+    return (await _meminfo(r))["MemAvailable"]
 
 
 async def _gauge(r, family):
@@ -298,6 +311,7 @@ async def test_held_memory_within_limit(flood_rig, family, size):
         await asyncio.sleep(0.4)
     reference = int(statistics.median(baseline))
     noise = max(NOISE_FLOOR, 2 * (max(baseline) - min(baseline)))
+    breakdown_before = await _meminfo(r)
     gauge_before = await _gauge(r, family)
     rx_before = await _received(r)
 
@@ -327,9 +341,11 @@ async def test_held_memory_within_limit(flood_rig, family, size):
     trail, recovered = [], False
     while not recovered and time.monotonic() < deadline:
         await asyncio.sleep(1.0)
-        now, gauge = await _available(r), await _gauge(r, family)
+        memory, gauge = await _meminfo(r), await _gauge(r, family)
+        now = memory["MemAvailable"]
         seconds = time.monotonic() - flooded
-        trail.append({"seconds": round(seconds, 1), "available": now, "gauge": gauge})
+        trail.append({"seconds": round(seconds, 1), "available": now, "gauge": gauge,
+                      "free": memory["MemFree"], "sunreclaim": memory["SUnreclaim"]})
         recovered = (seconds > FRAG_SECONDS + 1 and reference - now <= allowance
                      and gauge[0] <= gauge_before[0])
 
@@ -337,6 +353,7 @@ async def test_held_memory_within_limit(flood_rig, family, size):
         "family": family, "size": size, "flood": FLOOD, "send_seconds": round(sending, 3),
         "limits": limits, "limit": limit, "factor": FACTOR,
         "baseline": baseline, "reference": reference, "noise": noise,
+        "breakdown_before": breakdown_before,
         "peak": peak, "peak_read_seconds": round(read_by, 2), "held": held,
         "held_over_limit": round(held / limit, 2),
         "gauge_before": gauge_before, "gauges": gauges,
