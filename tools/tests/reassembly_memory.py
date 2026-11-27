@@ -86,9 +86,19 @@ BASELINE_SAMPLES = 5
 PEAK_SAMPLES = 3
 # How long past the timeout the memory gets to come back.
 RECOVERY_SLACK = 20
-# The share of the peak that may still be missing once it has: freed objects
-# a KASAN kernel quarantines, and pages the per-CPU lists keep.
+# The share of the peak that may still be missing once it has: pages the
+# per-CPU lists keep, and what the slabs keep between their shrink and the
+# reading.
 RECOVERY_SHARE = 4
+# Freed slab objects reach MemAvailable late on the KASAN image: its quarantine
+# holds them, and SLUB keeps partly used slabs. A flood's queues are slab
+# objects (skb heads of copied fragments, the queues themselves), so they came
+# back at well under a megabyte a second after a long run, past the bound,
+# while SUnreclaim fell steadily. Asking every cache to shrink empties the
+# quarantine and frees empty slabs, which is what both readings are taken
+# after; an object still allocated -- a leak -- survives it.
+SHRINK_NETNS = "askreasm"
+SHRINK = "for f in /sys/kernel/slab/*/shrink; do echo 1 > \"$f\"; done"
 
 SYSCTL = "/proc/sys/net/"
 SHORTENED = ("ipv4/ipfrag_time", "ipv6/ip6frag_time", "netfilter/nf_conntrack_frag6_timeout")
@@ -120,6 +130,13 @@ async def _write(r, path, value):
     result = await r.target.fs_write(r.session, path, value)
     assert result.get("errno") == 0 and result.get("rc", -1) >= 0, (path, result)
     return {"rc": 0}
+
+
+async def _shrink_slabs(r):
+    """Ask every slab cache on the DUT to shrink (SHRINK), through a shell in
+    the fixture's own namespace, the agent's door to one."""
+    await command(r.target, r.session, "ip", "netns", "exec", SHRINK_NETNS, "sh", "-c", SHRINK,
+                  timeout_ms=60000)
 
 
 def _eui64_link_local(mac):
@@ -171,6 +188,11 @@ async def flood_rig(target_agent, aiohttp_session):
                            _eui64_link_local(r.host_mac))
         assert r.host_ipv4, ("the WAN host has no IPv4 address on the DUT's WAN segment",
                              r.inject, host, wan)
+        # The namespace _shrink_slabs() runs its shell in; one a killed run
+        # left goes first.
+        await command(r.target, r.session, "ip", "netns", "del", SHRINK_NETNS, check=False)
+        await command(r.target, r.session, "ip", "netns", "add", SHRINK_NETNS)
+        cleanup.push(lambda: command(r.target, r.session, "ip", "netns", "del", SHRINK_NETNS))
         # A table a killed run left goes first.
         await command(r.target, r.session, "nft", "delete", "table", "inet", TABLE, check=False)
         await command(r.target, r.session, "nft", CONNTRACK_TABLE)
@@ -305,6 +327,10 @@ async def test_held_memory_within_limit(flood_rig, family, size):
         assert r.dut_ipv6, (f"the DUT's {TARGET_WAN_IF} has no IPv6 link-local address", vars(r))
     limits = {name: int((await read(r.target, r.session, SYSCTL + name)).strip())
               for name in LIMITS[family]}
+    # The reference is taken with nothing held back for the allocator, as the
+    # readings it is compared with after the queues expire are.
+    await _shrink_slabs(r)
+    await asyncio.sleep(0.5)
     baseline = []
     for _ in range(BASELINE_SAMPLES):
         baseline.append(await _available(r))
@@ -335,19 +361,25 @@ async def test_held_memory_within_limit(flood_rig, family, size):
         limit += limits[LIMITS[family][1]]
 
     # Read until the queues have certainly expired and the memory is back, or
-    # the bound runs out; the trail shows how it came back either way.
+    # the bound runs out; the trail shows how it came back either way. Once
+    # the queues are gone, each reading follows a shrink of every slab cache,
+    # as the reference did.
     allowance = max(noise, held // RECOVERY_SHARE)
     deadline = flooded + FRAG_SECONDS + RECOVERY_SLACK
     trail, recovered = [], False
     while not recovered and time.monotonic() < deadline:
         await asyncio.sleep(1.0)
-        memory, gauge = await _meminfo(r), await _gauge(r, family)
-        now = memory["MemAvailable"]
+        gauge = await _gauge(r, family)
         seconds = time.monotonic() - flooded
+        expired = seconds > FRAG_SECONDS + 1 and gauge[0] <= gauge_before[0]
+        if expired:
+            await _shrink_slabs(r)
+        memory = await _meminfo(r)
+        now = memory["MemAvailable"]
         trail.append({"seconds": round(seconds, 1), "available": now, "gauge": gauge,
-                      "free": memory["MemFree"], "sunreclaim": memory["SUnreclaim"]})
-        recovered = (seconds > FRAG_SECONDS + 1 and reference - now <= allowance
-                     and gauge[0] <= gauge_before[0])
+                      "free": memory["MemFree"], "sunreclaim": memory["SUnreclaim"],
+                      "shrunk": expired})
+        recovered = expired and reference - now <= allowance
 
     report = {
         "family": family, "size": size, "flood": FLOOD, "send_seconds": round(sending, 3),
