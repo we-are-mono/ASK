@@ -475,8 +475,7 @@ static bool ft_mr_observer_followed(u8 family)
 /* Whether a netfilter BPF program runs where the family's copies pass:
  * prerouting, forward or postrouting. Like a chain it can judge a copy by its
  * ports, and neither port walk can read it, so while one is attached every
- * group of the family stays in software, and the bridged unicast learner
- * carries no pair br_netfilter hands there. Asked of the hook lists
+ * group of the family stays in software. Asked of the hook lists
  * themselves, under RCU: nothing reports a link attached or released. */
 bool ft_mr_bpf_hooked(u8 family)
 {

@@ -76,7 +76,8 @@ MIN_RATE = float(os.environ.get("ASK_FLOWTABLE_L2_MIN_GBPS", "9")) * 1e9
 # measured run outlives it: the run proves the learner keeps the FDB entries
 # of a pair it carries alive (br_fdb_refresh()).
 AGEING_CS = 1000
-BRNF_SYSCTLS = ("net.bridge.bridge-nf-call-iptables", "net.bridge.bridge-nf-call-ip6tables")
+BRNF_SYSCTLS = ("net.bridge.bridge-nf-call-iptables", "net.bridge.bridge-nf-call-ip6tables",
+                "net.bridge.bridge-nf-call-arptables")
 BRNF_VLAN = "net.bridge.bridge-nf-filter-vlan-tagged"
 # FT_BRIDGE_HOOK_*, as /proc/ask_flowtable/status reports l2_hook_kinds.
 HOOK_NFT, HOOK_BRNF, HOOK_OTHER = 1, 2, 4
@@ -329,6 +330,25 @@ async def _bind(r):
     await r.wait(lambda s: s["bindings"] == 2)
 
 
+async def _clear_filters(r):
+    """What a run killed inside a filtering case leaves behind: its tables,
+    of either family, and br_netfilter. Each decides what the learner may
+    carry, so every case starts without them. br_netfilter's sysctls are put
+    back to 0 first, so that a module something still holds hands no frame
+    on; one that will not unload fails the case here, not later."""
+    async def dut(*argv, check=True):
+        return await command(r.target, r.session, *argv, check=check)
+
+    for family in ("bridge", "inet"):
+        await dut("nft", "delete", "table", family, FILTER_TABLE, check=False)
+    for name in (*BRNF_SYSCTLS, BRNF_VLAN):
+        await dut("sysctl", "-w", f"{name}=0", check=False)
+    await dut("rmmod", "br_netfilter", check=False)
+    modules = await read(r.target, r.session, "/proc/modules")
+    assert not [line for line in modules.splitlines() if line.split(" ", 1)[0] == "br_netfilter"], \
+        "br_netfilter stayed loaded"
+
+
 @pytest_asyncio.fixture
 async def l2_rig(target_agent, aiohttp_session, lan, splat_window, request):
     """The parameter selects the shape: "access" (default), "trunk",
@@ -340,6 +360,7 @@ async def l2_rig(target_agent, aiohttp_session, lan, splat_window, request):
     r.shape = shape
     r.target, r.session, r.lan = target_agent, aiohttp_session, lan
     await stop_boot_daemon()
+    await _clear_filters(r)
     initial = await release_latch(r)
     assert initial["entries"] == initial["bindings"] == initial["invalidated"] == 0, initial
     assert initial["l2_enabled"] in (0, 1) and initial["l2_entries"] == 0, initial
@@ -586,12 +607,13 @@ async def test_l2_fdb_delete_retires(l2_rig):
 
 
 async def test_l2_bridge_chain_rules(l2_rig):
-    """A bridge-family chain can drop or mark what the bridge forwards, and an
-    entry forwards where it never runs (A387). Once one exists the pairs made
-    without it go, and come back once a frame of theirs is seen leaving after
-    it; a rule dropping their frames, added under them, takes them out again
-    and keeps them out -- its frames never reach the peer -- and once the
-    chain goes they are carried as before."""
+    """An nftables bridge chain can read anything a frame carries, and a pair's
+    entry carries every frame of the pair, so no pair is carried while one is
+    registered, whatever its rules. The pairs go within a pass of an empty
+    chain's coming; the stations' pings still pass, in software, and bring
+    them back no more; a drop rule added to the chain holds -- its frames
+    never reach the peer -- and once the chain goes the pairs are carried as
+    before."""
     r = l2_rig
     await _exchange(r, count=4)
     before = await _carried(r)
@@ -600,17 +622,24 @@ async def test_l2_bridge_chain_rules(l2_rig):
         await command(r.target, r.session, "nft",
                       f"add chain bridge {FILTER_TABLE} forward {{ type filter hook forward "
                       f"priority 0 ; policy accept ; }}")
-        confirmed = await _carried(r, timeout=15, since=before)
-        assert confirmed["l2_hook_kinds"] == HOOK_NFT, confirmed
+        gone = await _gone(r, timeout=5)
+        assert gone["l2_hook_kinds"] == HOOK_NFT and gone["l2_confirming"] == 0, gone
+        assert gone["l2_retired"] >= before["l2_retired"] + 2, (before, gone)
+        tx_before = await software_tx(r)
+        for _ in range(3):
+            assert _received(await _exchange(r, count=20)) == 20
+            await asyncio.sleep(1)
+        tx_after = await software_tx(r)
+        held = await r.state()
+        assert not _pairs(r, held), held["l2flows"]
+        # The station's requests left eth4 through the DUT's kernel.
+        assert tx_after[TARGET_WAN_IF] - tx_before[TARGET_WAN_IF] >= 60, (tx_before, tx_after)
         await command(r.target, r.session, "nft",
                       f"add rule bridge {FILTER_TABLE} forward {DROP}")
-        gone = await _gone(r, timeout=5)
         assert _received(await _exchange(r, count=20)) == 0
-        await asyncio.sleep(2.5)
-        held = await r.state()
-        r.record("l2-bridge-chain", {"confirmed": confirmed, "gone": gone, "held": held})
-        assert not _pairs(r, held), held["l2flows"]
-        assert held["l2_unconfirmed"] > gone["l2_unconfirmed"], (gone, held)
+        dropped = await r.state()
+        r.record("l2-bridge-chain", {"gone": gone, "held": held, "dropped": dropped})
+        assert not _pairs(r, dropped), dropped["l2flows"]
     finally:
         await command(r.target, r.session, "nft", "delete", "table", "bridge", FILTER_TABLE,
                       check=False)
@@ -635,19 +664,21 @@ async def test_l2_idle_ages_out(l2_rig):
         await r.target.fs_write(r.session, param, saved)
 
 
-def _frame(dst, src, vid, marker):
-    """A UDP datagram between the stations' addresses, as raw Ethernet: tagged
-    with `vid`, or untagged when it is None, its payload `marker`."""
+def _frame(dst, src, vid, marker, saddr=PEER_ADDR, daddr=STATION_ADDR, dport=50999):
+    """A UDP datagram to `dport` between the stations' addresses -- the
+    peer's to the station's unless `saddr` and `daddr` say otherwise -- as raw
+    Ethernet: tagged with `vid` (0 a priority tag), or untagged when it is
+    None, its payload `marker`."""
     import socket
     import struct
     payload = marker * 4
     header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 28 + len(payload), 0, 0, 64, 17, 0,
-                         socket.inet_aton(PEER_ADDR), socket.inet_aton(STATION_ADDR))
+                         socket.inet_aton(saddr), socket.inet_aton(daddr))
     total = sum(struct.unpack("!10H", header))
     while total >> 16:
         total = (total & 0xffff) + (total >> 16)
     header = header[:10] + struct.pack("!H", ~total & 0xffff) + header[12:]
-    udp = struct.pack("!HHHH", 50998, 50999, 8 + len(payload), 0)
+    udp = struct.pack("!HHHH", 50998, dport, 8 + len(payload), 0)
     tag = struct.pack("!HH", 0x8100, vid) if vid is not None else b""
     return (bytes.fromhex(dst.replace(":", "")) + bytes.fromhex(src.replace(":", "")) + tag +
             b"\x08\x00" + header + udp + payload)
@@ -897,20 +928,16 @@ async def _br_netfilter(r, call, vlan_tagged=True):
 
 
 @pytest.mark.parametrize("l2_rig", ["access", "vlanport"], indirect=True)
-@pytest.mark.parametrize("vlan_tagged", [True, False], ids=["filter-tagged", "prerouting-only"])
-async def test_l2_br_netfilter_carried(l2_rig, vlan_tagged):
-    """With br_netfilter handing bridged frames to the IP hooks, as on a box
-    running Docker, a pair is carried once a frame of it is seen leaving after
-    every one of them (A387) -- and at line rate, as auto_bridge carried it in
-    1.0.7. The pairs made before br_netfilter came were judged by no IP rule:
-    they go, and come back confirmed. "prerouting-only" leaves
-    bridge-nf-filter-vlan-tagged off: the station's frames, tagged on their
-    way out, meet only prerouting, and their connection is never confirmed in
-    conntrack, which must not keep them in software."""
+async def test_l2_br_netfilter_carried(l2_rig):
+    """br_netfilter loaded with every bridge-nf-call-* at 0, as OpenWrt loads
+    it wherever it is installed, hands no bridged frame to the IP hooks, so no
+    IP rule sees a pair's frames: the pairs made before it came go, come back
+    once a frame of theirs is seen leaving untouched by it, and run at line
+    rate."""
     r = l2_rig
     await _exchange(r, count=4)
     before = await _carried(r)
-    async with _br_netfilter(r, call=1, vlan_tagged=vlan_tagged):
+    async with _br_netfilter(r, call=0, vlan_tagged=False):
         state = await _carried(r, timeout=15, since=before)
         r.record("l2-brnf-carried", state)
         assert state["l2_hook_kinds"] == HOOK_BRNF and state["l2_confirming"] == 1, state
@@ -920,34 +947,44 @@ async def test_l2_br_netfilter_carried(l2_rig, vlan_tagged):
 
 
 async def test_l2_br_netfilter_rules(l2_rig):
-    """Under br_netfilter the IP rules decide a pair as they decide its frames
-    in software (A387): a rule added under a carried pair takes it back within
-    a pass, so the rule applies -- the frames it drops never reach the peer --
-    and the pair is not carried again while the rule stands; once the rule
-    goes, it is."""
+    """With br_netfilter handing bridged frames to the IP hooks, as Docker
+    sets it, every frame of a pair meets the IP rules, which could treat any
+    of them apart from the rest: no pair is carried -- those made before go
+    within a pass, and none comes back -- the stations' frames are forwarded
+    in software, and a drop rule in an inet forward chain holds. Once
+    br_netfilter goes, the pairs are carried again."""
     r = l2_rig
+    await _exchange(r, count=4)
+    before = await _carried(r)
     async with _br_netfilter(r, call=1) as dut:
-        await _exchange(r, count=4)
-        carried = await _carried(r, timeout=15)
-        await dut("nft", f"add rule inet {FILTER_TABLE} forward {DROP}")
         gone = await _gone(r, timeout=5)
-        assert gone["l2_ruleset_changes"] > carried["l2_ruleset_changes"], (carried, gone)
-        assert _received(await _exchange(r, count=20)) == 0
-        await asyncio.sleep(2.5)
+        assert gone["l2_hook_kinds"] == HOOK_BRNF, gone
+        assert gone["l2_retired"] >= before["l2_retired"] + 2, (before, gone)
+        tx_before = await software_tx(r)
+        for _ in range(3):
+            assert _received(await _exchange(r, count=20)) == 20
+            await asyncio.sleep(1)
+        tx_after = await software_tx(r)
         held = await r.state()
-        r.record("l2-brnf-rules", {"carried": carried, "gone": gone, "held": held})
         assert not _pairs(r, held), held["l2flows"]
-        assert held["l2_unconfirmed"] > gone["l2_unconfirmed"], (gone, held)
-        await dut("nft", "flush", "chain", "inet", FILTER_TABLE, "forward")
-        await _carried(r, timeout=15)
+        # Observed handed over, and never asked about.
+        assert held["l2_handed"] > gone["l2_handed"], (gone, held)
+        # The station's requests left eth4 through the DUT's kernel.
+        assert tx_after[TARGET_WAN_IF] - tx_before[TARGET_WAN_IF] >= 60, (tx_before, tx_after)
+        await dut("nft", f"add rule inet {FILTER_TABLE} forward {DROP}")
+        assert _received(await _exchange(r, count=20)) == 0
+        dropped = await r.state()
+        r.record("l2-brnf-rules", {"gone": gone, "held": held, "dropped": dropped})
+        assert not _pairs(r, dropped), dropped["l2flows"]
+    await _carried(r)
 
 
 async def test_l2_br_netfilter_turned_on(l2_rig):
     """OpenWrt boots with bridge-nf-call-iptables at 0, and Docker sets it to
     1. A pair carried while its frames met no IP rule is taken back once they
-    do (patch 172 counts the change, which nothing else reports), so a rule
-    that applies to them from then on -- here, one dropping them -- applies
-    to the pair too."""
+    do (patch 172 counts the change, which nothing else reports) and stays in
+    software, so a rule that applies to them from then on -- here, one
+    dropping them -- applies to the pair too."""
     r = l2_rig
     async with _br_netfilter(r, call=0) as dut:
         await dut("nft", f"add rule inet {FILTER_TABLE} forward {DROP}")
@@ -981,12 +1018,14 @@ async def _reload_adapter(r):
 async def test_l2_br_netfilter_loaded_first(l2_rig):
     """br_netfilter loaded before the adapter, as a box that loads every
     module at boot may order them: its POST_ROUTING hook then runs after the
-    bridge confirmation hook, which leaves it the frames it takes to the IP
-    hooks, and the IP confirmation hooks confirm them there. A drop at IP
-    postrouting, which such a frame meets only after the bridge hook, proves
-    the bridge hook left them: the pairs go and stay out."""
+    confirmation hook. It passes untouched every frame it did not take, so it
+    does not count as a hook after the confirmation, and with every
+    bridge-nf-call-* at 0 the pairs are carried all the same. Once it hands
+    their frames to the IP hooks -- call-iptables and filter-vlan-tagged on,
+    for frames the bridge tags on their way out -- they go and stay out, and
+    a drop rule at IP postrouting holds."""
     r = l2_rig
-    async with _br_netfilter(r, call=1) as dut:
+    async with _br_netfilter(r, call=0, vlan_tagged=False) as dut:
         await _reload_adapter(r)
         await _exchange(r, count=4)
         state = await _carried(r, timeout=15)
@@ -994,6 +1033,8 @@ async def test_l2_br_netfilter_loaded_first(l2_rig):
         await dut("nft", f"add chain inet {FILTER_TABLE} post {{ type filter hook postrouting "
                          f"priority 0 ; policy accept ; }}")
         await dut("nft", f"add rule inet {FILTER_TABLE} post {DROP}")
+        await dut("sysctl", "-w", f"{BRNF_VLAN}=1")
+        await dut("sysctl", "-w", f"{BRNF_SYSCTLS[0]}=1")
         gone = await _gone(r, timeout=5)
         assert _received(await _exchange(r, count=20)) == 0
         await asyncio.sleep(2.5)
@@ -1005,8 +1046,9 @@ async def test_l2_br_netfilter_loaded_first(l2_rig):
 async def test_l2_hook_after_confirmation(l2_rig):
     """A bridge chain that runs after the confirmation hook -- registered
     before the adapter at the last priority, which netfilter then runs after
-    it -- could drop or mark a frame already confirmed: while it exists, no
-    pair is carried; once it goes, they are."""
+    it -- could drop or mark a frame already confirmed: where it runs makes
+    no difference, an nftables chain anywhere keeps every pair in software
+    while it exists; once it goes, they are carried."""
     r = l2_rig
     await command(r.target, r.session, "nft", f"add table bridge {FILTER_TABLE}")
     try:
@@ -1019,7 +1061,7 @@ async def test_l2_hook_after_confirmation(l2_rig):
         await _exchange(r, count=20)
         state = await r.state()
         r.record("l2-hook-after", state)
-        assert state["l2_hook_kinds"] == HOOK_NFT | HOOK_OTHER, state
+        assert state["l2_hook_kinds"] == HOOK_NFT, state
         assert not _pairs(r, state), state["l2flows"]
     finally:
         await command(r.target, r.session, "nft", "delete", "table", "bridge", FILTER_TABLE,
@@ -1083,6 +1125,226 @@ async def test_l2_br_netfilter_flow_add(l2_rig):
             await dut("ip", "link", "set", BRIDGE, "promisc", "off", check=False)
             await dut("ip", "route", "del", subnet, "dev", BRIDGE, check=False)
             await dut("nft", "delete", "chain", "inet", TABLE, "fw4", check=False)
+
+
+# ---- a rule on part of a pair's traffic ------------------------------------
+#
+# A pair's entry keys on its ingress port, its stations and its EtherType
+# (insert_l2_entry_in_classif_table()), and every IP table's miss falls
+# through to it, so it carries every IPv4 frame between the two stations from
+# that port, whatever its addresses, protocol, ports or connection. A rule that
+# treats some of those frames differently from the rest -- here, one dropping
+# the station's UDP to port 50999 while its pings pass -- holds in hardware
+# only if the pair is never installed.
+
+PARTIAL_COUNT = 300
+PARTIAL_RULE = f"ip saddr {STATION_ADDR} udp dport 50999 drop"
+
+
+async def _peer_segment():
+    """The WAN host's device under wan3900, where the peer's frames pass."""
+    return json.loads((await _local("ip", "-j", "-d", "link", "show",
+                                    "wan3900"))["stdout"])[0]["link"]
+
+
+def _seen(out):
+    return int(out.split("seen", 1)[1].split()[0])
+
+
+async def _station_udp(r, label, count=PARTIAL_COUNT, seconds=7):
+    """`count` UDP datagrams to port 50999 from the station's address to the
+    peer's, injected at the LAN VM in the station's own wire form, and where
+    they went: how many the peer's segment on the WAN host received, how many
+    the DUT's kernel received on the station's port, and what it sent."""
+    parent = await _peer_segment()
+    vid = {"access": None, "trunk": VID, "vlanport": PORT_VID}[r.shape]
+    marker = f"askl2-{label}".encode()
+    frame = _frame(PEER_MAC, r.station_mac, vid, marker, saddr=STATION_ADDR, daddr=PEER_ADDR)
+    received = await kernel_rx_packets(r.target, r.session, TARGET_LAN_IF)
+    sent = await software_tx(r)
+    capture = asyncio.create_task(_python_here(_capture_script(parent, marker, seconds),
+                                               seconds + 20))
+    try:
+        await asyncio.sleep(1)
+        injected = await lan_run_python(r.lan, _inject_script(LAN_NIC, frame, count),
+                                        label="l2_inject", timeout=30)
+    finally:
+        out = await capture
+    assert injected.rc == 0 and "sent" in injected.stdout, injected.stdout
+    tx = await software_tx(r)
+    return {"delivered": _seen(out),
+            "punted": await kernel_rx_packets(r.target, r.session, TARGET_LAN_IF) - received,
+            "software_tx": {dev: tx[dev] - sent[dev] for dev in sent}}
+
+
+@contextlib.asynccontextmanager
+async def _partial_rule(r, firewall):
+    """PARTIAL_RULE where a bridged frame meets it: in a bridge-family forward
+    chain ("nft-bridge"), or in the inet forward chain br_netfilter hands the
+    bridged frames to ("br-netfilter": call-iptables 1, as Docker sets it, and
+    the frames the bridge tags on their way out included). Both go after."""
+    if firewall == "br-netfilter":
+        async with _br_netfilter(r, call=1) as dut:
+            await dut("nft", f"add rule inet {FILTER_TABLE} forward {PARTIAL_RULE}")
+            yield
+        return
+
+    async def dut(*argv, check=True):
+        return await command(r.target, r.session, *argv, check=check)
+
+    await dut("nft", f"add table bridge {FILTER_TABLE}")
+    try:
+        await dut("nft", f"add chain bridge {FILTER_TABLE} forward {{ type filter hook forward "
+                         f"priority 0 ; policy accept ; }}")
+        await dut("nft", f"add rule bridge {FILTER_TABLE} forward {PARTIAL_RULE}")
+        yield
+    finally:
+        await dut("nft", "delete", "table", "bridge", FILTER_TABLE, check=False)
+
+
+async def test_l2_udp_carried_without_rules(l2_rig):
+    """The control for the case below: with no rule anywhere, the station's
+    UDP to port 50999 rides its pair -- the peer's segment receives it, the
+    entry's counter accounts for it, and the DUT's kernel neither receives it
+    on the ingress nor sends it. Without it, the case below, which requires
+    none of those datagrams at the far end, could pass on frames that never
+    left the LAN VM."""
+    r = l2_rig
+    await _exchange(r, count=4)
+    pairs = _pairs(r, await _carried(r))
+    seen = await _station_udp(r, "control")
+    # The worker reads the counters once a pass.
+    await asyncio.sleep(2.5)
+    after = _pairs(r, await r.state())
+    r.record("l2-udp-control", {"seen": seen, "before": pairs, "after": after})
+    assert r.lan_port in after, after
+    moved = int(after[r.lan_port]["packets"]) - int(pairs[r.lan_port]["packets"])
+    assert seen["delivered"] >= PARTIAL_COUNT * 9 // 10, seen
+    assert moved >= PARTIAL_COUNT, (moved, seen)
+    assert seen["punted"] < PARTIAL_COUNT // 4, seen
+    assert all(frames < PARTIAL_COUNT // 4 for frames in seen["software_tx"].values()), seen
+
+
+@pytest.mark.parametrize("firewall", ["nft-bridge", "br-netfilter"])
+async def test_l2_rule_on_part_of_a_pair(l2_rig, firewall):
+    """With PARTIAL_RULE in force, the station pings the peer for as long as a
+    pair takes to be confirmed and installed under a followed hook, if
+    anything installs it; then 300 of the datagrams the rule drops are
+    injected at the LAN VM. Not one may reach the peer's segment, as none does
+    through software, and the pings must still go through: the rule drops
+    part of what passes between the two stations, so neither pair may be in
+    hardware while it stands."""
+    r = l2_rig
+    async with _partial_rule(r, firewall):
+        deadline = time.monotonic() + 15
+        before = await r.state()
+        while r.lan_port not in _pairs(r, before) and time.monotonic() < deadline:
+            await _exchange(r, count=4)
+            before = await r.state()
+        seen = await _station_udp(r, f"partial-{firewall}")
+        allowed = _received(await _exchange(r, count=20))
+        held = await r.state()
+        r.record(f"l2-partial-rule-{firewall}",
+                 {"installed": sorted(_pairs(r, before)), "before": before, "seen": seen,
+                  "allowed": allowed, "held": held})
+    assert seen["delivered"] == 0, \
+        (f"the pair's entry forwarded {seen['delivered']} datagrams the rule drops", seen)
+    # They reached the DUT, whose kernel took them in: a lost injection or
+    # capture would read as a rule holding.
+    assert seen["punted"] >= PARTIAL_COUNT * 9 // 10, seen
+    assert allowed == 20, allowed
+    assert not _pairs(r, held), held["l2flows"]
+
+
+async def _priority_tagged(r, seconds, label):
+    """The station's priority-tagged frames (VID 0, which the access port
+    takes as its PVID), every 20 ms for `seconds`, from the LAN VM: UDP to
+    another port than PARTIAL_RULE's."""
+    frame = _frame(PEER_MAC, r.station_mac, 0, f"askl2-{label}".encode(),
+                   saddr=STATION_ADDR, daddr=PEER_ADDR, dport=50997)
+    script = f"""
+import socket, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind(({LAN_NIC!r}, 0))
+frame = bytes.fromhex({frame.hex()!r})
+end = time.monotonic() + {seconds}
+while time.monotonic() < end:
+    s.send(frame)
+    time.sleep(0.02)
+print('sent')
+"""
+    return await lan_run_python(r.lan, script, label="l2_priority_tagged", timeout=seconds + 30)
+
+
+async def test_l2_br_netfilter_arrival_form(l2_rig):
+    """br_netfilter hands a frame to the IP hooks by how it arrived, and the
+    forms of a pair leave the bridge alike. With bridge-nf-call-iptables on
+    and bridge-nf-filter-vlan-tagged off, the station's priority-tagged
+    frames pass br_netfilter untouched -- and confirm the station's pair,
+    though the learner never records them -- while its untagged ones are
+    handed over, and PARTIAL_RULE judges them. The untagged form, which the
+    entry would carry, must stay in software: with the tagged frames running
+    and the station pinging, 300 untagged datagrams the rule drops are
+    injected, and none may reach the peer's segment. (The peer's frames
+    arrive tagged on eth4, which br_netfilter leaves alone here, so its pair
+    may be carried.)
+
+    The rules sit in a prerouting chain, the one hook br_netfilter runs the
+    untagged form through here: the bridge puts the port's PVID on an
+    untagged frame after its PRE_ROUTING hooks (br_allowed_ingress()), so by
+    FORWARD the frame is tagged, and with filter-vlan-tagged off br_netfilter
+    passes it without the IP forward hook -- Linux itself forwards it past a
+    forward-chain rule.
+
+    The premise is proven first, so the case cannot pass on tagged frames
+    that never confirmed anything: they reach the peer's segment, the IP
+    prerouting hook never counts one -- br_netfilter left them alone -- and
+    frames confirm pairs (l2_confirming) while they run."""
+    r = l2_rig
+    seconds = 25
+    parent = await _peer_segment()
+    async with _br_netfilter(r, call=1, vlan_tagged=False) as dut:
+        await dut("nft", f"add chain inet {FILTER_TABLE} prerouting {{ type filter hook "
+                         "prerouting priority 0; policy accept; }")
+        await dut("nft", f"add rule inet {FILTER_TABLE} prerouting udp dport 50997 counter")
+        await dut("nft", f"add rule inet {FILTER_TABLE} prerouting {PARTIAL_RULE}")
+        before = await r.state()
+        tagged = asyncio.create_task(_priority_tagged(r, seconds, "prio"))
+        far = asyncio.create_task(_python_here(_capture_script(parent, b"askl2-prio", 8), 30))
+        try:
+            deadline = time.monotonic() + 10
+            state = await r.state()
+            while r.lan_port not in _pairs(r, state) and time.monotonic() < deadline:
+                await _exchange(r, count=4)
+                state = await r.state()
+            seen = await _station_udp(r, "arrival-form")
+            allowed = _received(await _exchange(r, count=20))
+            held = await r.state()
+            chain = json.loads((await dut("nft", "-j", "list", "chain", "inet", FILTER_TABLE,
+                                          "prerouting"))["stdout"])
+        except BaseException:
+            # The body's failure is the one reported: the helpers are only
+            # waited out.
+            for task in (tagged, far):
+                task.cancel()
+            await asyncio.gather(tagged, far, return_exceptions=True)
+            raise
+        sent, prio = await tagged, _seen(await far)
+        judged = sum(e["counter"]["packets"] for item in chain["nftables"]
+                     for e in item.get("rule", {}).get("expr", []) if "counter" in e)
+        r.record("l2-brnf-arrival-form", {"before": before, "state": state, "seen": seen,
+                                          "allowed": allowed, "held": held, "prio": prio,
+                                          "judged": judged})
+    assert sent.rc == 0 and "sent" in sent.stdout, sent.stdout
+    assert prio >= 100, ("the priority-tagged frames did not cross the bridge", prio)
+    assert judged == 0, ("br_netfilter handed priority-tagged frames to the IP hooks", judged)
+    assert state["l2_confirming"] == 1, state
+    assert seen["delivered"] == 0, \
+        (f"the untagged pair's entry forwarded {seen['delivered']} datagrams the rule drops", seen)
+    assert seen["punted"] >= PARTIAL_COUNT * 9 // 10, seen
+    assert allowed == 20, allowed
+    assert r.lan_port not in _pairs(r, held), held["l2flows"]
+    assert held["l2_handed"] > before["l2_handed"], (before, held)
 
 
 # ---- the pairs at packet rate (A392) ---------------------------------------

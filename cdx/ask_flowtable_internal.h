@@ -1222,8 +1222,7 @@ unsigned int ft_bridge_hook_kinds(unsigned int hooks);
 bool ft_bridge_hooked(unsigned int hooks);
 bool ft_bridge_hooked_routed(unsigned int hooks);
 /* Whether a netfilter BPF program runs at the family's prerouting, forward or
- * postrouting hook (ask_flowtable_mr_probe.c); the bridged unicast learner
- * asks it too, of the frames br_netfilter hands there. */
+ * postrouting hook (ask_flowtable_mr_probe.c). */
 bool ft_mr_bpf_hooked(u8 family);
 /* The VLAN a bridge forwards what is sent through it in, given the tags it
  * already carries (ask_flowtable_mr.c); the bridged learner asks it of a

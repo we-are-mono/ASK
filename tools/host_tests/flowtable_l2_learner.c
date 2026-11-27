@@ -13,7 +13,14 @@
  * - the worker retires, for an event, the pairs the event's own walk of them
  *   used to mark: those naming the station, either way, unless the event is
  *   an add restating the port the pair knows the station by, and never one
- *   made after the event.
+ *   made after the event;
+ * - no pair is carried while an nftables bridge chain is registered, however
+ *   its frames leave, and one carried before goes at the next pass;
+ * - under br_netfilter a pair is carried once a frame of it leaves untouched
+ *   by br_netfilter, never on one br_netfilter handed to the IP hooks, and
+ *   goes when br_netfilter's settings change; a form of the pair br_netfilter
+ *   hands over is never observed, whatever another form confirms, and an
+ *   observation made before the settings changed is forgotten.
  *
  * Node visits are counted by the list and hash-table iterators below, so a
  * walk the event path gains anywhere is counted with it. */
@@ -45,9 +52,12 @@ typedef struct { s64 counter; } atomic64_t;
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_load_acquire(p) (*(p))
 #define smp_store_release(p, v) (*(p) = (v))
-/* Every optional subsystem off: the learner's #if branches for nftables,
- * br_netfilter and the netdev egress hook take their stand-ins. */
-#define IS_ENABLED(option) 0
+/* The bridge's netfilter hooks and br_netfilter on, every other optional
+ * subsystem off: the learner's #if branches for nftables and the netdev
+ * egress hook take their stand-ins. */
+#define IS_ENABLED(option) ENABLED_##option
+#define ENABLED_CONFIG_NETFILTER_FAMILY_BRIDGE 1
+#define ENABLED_CONFIG_BRIDGE_NETFILTER 1
 #define __percpu
 #define __rcu
 #define fallthrough __attribute__((__fallthrough__))
@@ -67,6 +77,7 @@ typedef struct { s64 counter; } atomic64_t;
 #define module_param_named(name, value, type, perm) _Static_assert(1, #name)
 #define MODULE_PARM_DESC(name, text) _Static_assert(1, text)
 #define pr_warn(...) fprintf(stderr, __VA_ARGS__)
+#define pr_info(...) fprintf(stderr, __VA_ARGS__)
 
 static inline u16 htons(u16 v) { return __builtin_bswap16(v); }
 static inline u16 ntohs(u16 v) { return __builtin_bswap16(v); }
@@ -110,11 +121,20 @@ static inline void synchronize_rcu(void) { }
 static inline void synchronize_net(void) { }
 static inline void cond_resched(void) { }
 
-static bool transaction, rtnl;
+/* `rtnl_busy`: someone else holds RTNL, which admission takes without
+ * waiting. */
+static bool transaction, rtnl, rtnl_busy;
 static inline void cdx_ft_begin(void) { assert(!transaction && !locks_held); transaction = true; }
 static inline void cdx_ft_end(void) { assert(transaction && !rtnl && !locks_held); transaction = false; }
 static inline void cdx_ft_assert_held(void) { assert(transaction); }
-static inline int cdx_ft_admission_begin(void) { assert(transaction && !rtnl); rtnl = true; return 0; }
+static inline int cdx_ft_admission_begin(void)
+{
+    assert(transaction && !rtnl);
+    if (rtnl_busy)
+        return -EBUSY;
+    rtnl = true;
+    return 0;
+}
 static inline void cdx_ft_admission_end(void) { assert(rtnl); rtnl = false; }
 
 /* ---- memory ----------------------------------------------------------------
@@ -292,6 +312,7 @@ struct net {
     struct {
         struct nf_hook_entries __rcu *hooks_ipv4[5];
         struct nf_hook_entries __rcu *hooks_ipv6[5];
+        struct nf_hook_entries __rcu *hooks_bridge[5];
     } nf;
 };
 static struct net init_net;
@@ -388,13 +409,21 @@ enum switchdev_notifier_type {
     SWITCHDEV_FDB_DEL_TO_DEVICE,
 };
 
-/* ---- frames and hooks, compiled but never run here ------------------------ */
+/* ---- frames and hooks ---------------------------------------------------------
+ *
+ * Untagged IPv4 frames, run through the learner's own hooks: the observation
+ * hook as a frame arrives (arrive()), the confirmation hook as it leaves
+ * (leave()). Most cases hand the worker what the observation hook records
+ * instead (observe()). */
 
 struct ethhdr { u8 h_dest[ETH_ALEN]; u8 h_source[ETH_ALEN]; __be16 h_proto; };
 struct vlan_hdr { __be16 h_vlan_TCI; __be16 h_vlan_encapsulated_proto; };
 struct in6_addr { u8 s6_addr[16]; };
 struct iphdr { u8 ttl; __be32 daddr; };
 struct ipv6hdr { u8 hop_limit; struct in6_addr daddr; };
+/* br_netfilter's state on a frame it took to the IP hooks: what the learner
+ * reads of it is that it is there. */
+struct nf_bridge_info { int unused; };
 struct sk_buff {
     __be16 protocol, vlan_proto;
     u16 vlan_tci;
@@ -403,17 +432,25 @@ struct sk_buff {
     int skb_iif;
     u8 *data;
     struct ethhdr *mac;
+    struct nf_bridge_info *nf_bridge;
 };
 static inline struct ethhdr *eth_hdr(const struct sk_buff *skb) { return skb->mac; }
 static inline bool skb_vlan_tag_present(const struct sk_buff *skb) { return skb->vlan_present; }
 static inline u16 skb_vlan_tag_get_id(const struct sk_buff *skb) { return skb->vlan_tci & VLAN_VID_MASK; }
-static inline bool pskb_may_pull(struct sk_buff *skb, unsigned int len) { return false; }
+static inline bool pskb_may_pull(struct sk_buff *skb, unsigned int len) { return skb->data; }
 static inline bool skb_mac_header_was_set(const struct sk_buff *skb) { return skb->mac; }
 static inline int skb_network_offset(const struct sk_buff *skb) { return 0; }
 static inline void *skb_header_pointer(const struct sk_buff *skb, int offset, int len, void *buffer)
 {
-    return NULL;
+    return skb->data ? skb->data + offset : NULL;
 }
+static inline struct nf_bridge_info *nf_bridge_info_get(const struct sk_buff *skb)
+{
+    return skb->nf_bridge;
+}
+/* br_netfilter's count of changes to its settings (patch 172). */
+static unsigned int brnf_seq;
+static inline unsigned int br_nf_seq(const struct net *net) { return brnf_seq; }
 static inline bool ipv4_is_multicast(__be32 addr) { return false; }
 static inline bool ipv4_is_lbcast(__be32 addr) { return false; }
 static inline bool ipv6_addr_is_multicast(const struct in6_addr *addr) { return false; }
@@ -427,7 +464,6 @@ static inline struct nf_conn *nf_ct_get(const struct sk_buff *skb, enum ip_connt
     return NULL;
 }
 static inline bool nf_ct_ext_exist(const struct nf_conn *ct, int id) { return false; }
-struct nf_bridge_info;
 
 struct nf_hook_state { struct net_device *in, *out; };
 typedef unsigned int nf_hookfn(void *priv, struct sk_buff *skb, const struct nf_hook_state *state);
@@ -517,7 +553,9 @@ static inline bool ft_dev_nf_ingress_hooked(const struct net_device *dev) { retu
 static inline u32 ft_port_arriving(const struct net_device *port) { return port->mtu; }
 static inline u32 ft_qos_class(u32 mark) { return mark; }
 static inline bool ft_qos_class_valid(unsigned int class) { return true; }
-static inline unsigned int ft_bridge_hook_kinds(unsigned int hooks) { return 0; }
+/* The other bridge hooks registered (FT_BRIDGE_HOOK_*), as a case sets them. */
+static unsigned int bridge_kinds;
+static inline unsigned int ft_bridge_hook_kinds(unsigned int hooks) { return bridge_kinds; }
 static inline bool ft_mr_bpf_hooked(u8 family) { return false; }
 static inline void ft_invalidate(void) { abort(); }
 static inline int ft_settle(void) { assert(transaction && !locks_held); return 0; }
@@ -992,6 +1030,219 @@ static void case_no_memory(void)
     retire_all();
 }
 
+/* ---- the bridge's netfilter hooks ------------------------------------------- */
+
+static u64 status_of(const char *key)
+{
+    kv_count = 0;
+    ft_l2_status(NULL);
+    for (unsigned int i = 0; i < kv_count; i++)
+        if (!strcmp(kv[i].key, key))
+            return kv[i].value;
+    return 0;
+}
+
+/* The worker caught up with the hooks and br_netfilter's settings as they
+ * are now, and with them standing still past the settle time and every
+ * per-CPU memory of a frame: confirming, if it ever will. */
+static void settle(void)
+{
+    pass();
+    jiffies += FT_L2_RULESET_SETTLE + FT_L2_PASS;
+    pass();
+}
+
+/* What the observation hook records of a frame from `src` to `dst`, arriving
+ * where the FDB puts `src`, handed to the worker, which runs. */
+static void observe(const u8 *dst, const u8 *src)
+{
+    struct ft_l2_seen s = { .bridge_ifindex = br.ifindex, .ethertype = ETH_P_IP, .vid = VID };
+
+    s.in_ifindex = fdb_port(src, VID)->ifindex;
+    ether_addr_copy(s.dst, dst);
+    ether_addr_copy(s.src, src);
+    spin_lock_bh(&ft_l2_lock);
+    assert(ft_l2_head - ft_l2_tail < FT_L2_RING);
+    ft_l2_ring[ft_l2_head++ % FT_L2_RING] = s;
+    spin_unlock_bh(&ft_l2_lock);
+    pass();
+}
+
+/* A frame from `src` to `dst`, at the learner's bridge hook `hooknum`:
+ * arriving where the FDB puts `src`, or leaving by the port it puts `dst` on.
+ * `took`: br_netfilter took it to the IP hooks at its own PRE_ROUTING hook,
+ * which runs before either of the learner's, and its state is on the frame. */
+static void frame_at(unsigned int hooknum, const u8 *dst, const u8 *src, bool took)
+{
+    struct iphdr iph = { .ttl = 64 };
+    struct ethhdr eth = { .h_proto = htons(ETH_P_IP) };
+    struct nf_bridge_info nf_bridge = { 0 };
+    struct sk_buff skb = {
+        .protocol = htons(ETH_P_IP),
+        .skb_iif = fdb_port(src, VID)->ifindex,
+        .data = (u8 *)&iph,
+        .mac = &eth,
+        .nf_bridge = took ? &nf_bridge : NULL,
+    };
+    struct nf_hook_state state = { .in = fdb_port(src, VID), .out = fdb_port(dst, VID) };
+    unsigned int i;
+
+    ether_addr_copy(eth.h_dest, dst);
+    ether_addr_copy(eth.h_source, src);
+    for (i = 0; i < ARRAY_SIZE(ft_l2_hook_ops); i++)
+        if (ft_l2_hook_ops[i].pf == NFPROTO_BRIDGE && ft_l2_hook_ops[i].hooknum == hooknum)
+            break;
+    assert(i < ARRAY_SIZE(ft_l2_hook_ops));
+    if (hooknum == NF_BR_PRE_ROUTING)
+        state.out = NULL;
+    ft_l2_hook_ops[i].hook(NULL, &skb, &state);
+}
+
+/* Through the observation hook. */
+static void arrive(const u8 *dst, const u8 *src, bool took)
+{
+    frame_at(NF_BR_PRE_ROUTING, dst, src, took);
+}
+
+/* Through the confirmation hook. */
+static void leave(const u8 *dst, const u8 *src, bool took)
+{
+    frame_at(NF_BR_POST_ROUTING, dst, src, took);
+}
+
+/* Out of hardware, and past every confirmation's freshness, so a sub-case
+ * stands on its own frames alone. */
+static void forget(void)
+{
+    retire_all();
+    jiffies += FT_L2_CONFIRM_FRESH + FT_L2_PASS;
+}
+
+/* An nftables bridge chain can read anything a frame carries, and an entry
+ * carries every frame of a pair: while one is registered no pair is carried,
+ * however its frames leave, and one carried before goes at the next pass. */
+static void case_bridge_chain(void)
+{
+    bridge_kinds = 0;
+    settle();
+    observe(B, A);
+    assert(installed(B, A));
+
+    bridge_kinds = FT_BRIDGE_HOOK_NFT;
+    settle();
+    expect(!installed(B, A), "a pair stayed in hardware once an nftables bridge chain came");
+    expect(status_of("l2_hook_kinds") == FT_BRIDGE_HOOK_NFT,
+           "l2_hook_kinds %llu under an nftables bridge chain",
+           (unsigned long long)status_of("l2_hook_kinds"));
+    expect(!status_of("l2_confirming"), "frames confirm pairs under an nftables bridge chain");
+    leave(B, A, false);
+    observe(B, A);
+    expect(!installed(B, A), "a pair whose frame left after an nftables bridge chain went in");
+    forget();
+
+    /* And with br_netfilter beside it, leaving its frames alone. */
+    bridge_kinds = FT_BRIDGE_HOOK_NFT | FT_BRIDGE_HOOK_BRNF;
+    settle();
+    leave(B, A, false);
+    observe(B, A);
+    expect(!installed(B, A), "a pair went in under an nftables bridge chain and br_netfilter");
+    forget();
+
+    /* The chain gone, a pair goes in on sight again. */
+    bridge_kinds = 0;
+    settle();
+    observe(B, A);
+    expect(installed(B, A), "a pair stayed out once the last bridge chain went");
+    retire_all();
+}
+
+/* br_netfilter loaded: a pair is carried once a frame of it leaves the bridge
+ * untouched by br_netfilter, as OpenWrt's settings leave every one; never on
+ * a frame br_netfilter took to the IP hooks, whose rules would judge every
+ * frame of the pair; and a change to its settings -- bridge-nf-call-iptables
+ * set to 1, a bridge's nf_call_iptables -- takes it back at the next pass. */
+static void case_br_netfilter(void)
+{
+    u64 unconfirmed;
+
+    bridge_kinds = FT_BRIDGE_HOOK_BRNF;
+    settle();
+    expect(status_of("l2_confirming") == 1, "nothing confirms pairs under br_netfilter");
+    leave(B, A, false);
+    observe(B, A);
+    expect(installed(B, A), "a pair br_netfilter leaves alone stayed in software");
+
+    brnf_seq++;
+    pass();
+    expect(!installed(B, A), "a pair stayed in hardware once br_netfilter's settings changed");
+    forget();
+
+    settle();
+    unconfirmed = stat_of("l2_unconfirmed");
+    leave(B, A, true);
+    observe(B, A);
+    expect(!installed(B, A), "a frame br_netfilter took to the IP hooks confirmed its pair");
+    expect(stat_of("l2_unconfirmed") > unconfirmed,
+           "an observation with no confirmation but a taken frame's was not counted unconfirmed");
+    forget();
+
+    bridge_kinds = 0;
+    settle();
+}
+
+/* br_netfilter hands frames over by how they arrive, and both forms of a pair
+ * leave the bridge alike: with bridge-nf-filter-vlan-tagged off, a station's
+ * priority-tagged frames pass it untouched and confirm the pair, while its
+ * untagged ones are handed to the IP hooks. The observation hook sees the
+ * form the entry would carry: one br_netfilter took is never asked about,
+ * whatever confirms the pair, and the form it leaves alone goes in. */
+static void case_br_netfilter_form(void)
+{
+    u64 handed = stat_of("l2_handed");
+
+    bridge_kinds = FT_BRIDGE_HOOK_BRNF;
+    settle();
+    leave(B, A, false);
+    arrive(B, A, true);
+    pass();
+    expect(!installed(B, A), "a form br_netfilter hands over went in on another form's confirmation");
+    expect(stat_of("l2_handed") > handed,
+           "an observation of a frame br_netfilter took was not counted in l2_handed");
+    jiffies += FT_L2_PASS;
+    arrive(B, A, false);
+    pass();
+    expect(installed(B, A), "a form br_netfilter leaves alone stayed in software");
+    forget();
+
+    bridge_kinds = 0;
+    settle();
+}
+
+/* An observation made before br_netfilter's settings changed says nothing of
+ * the frames after: one held over for RTNL across the change is forgotten,
+ * not admitted on a confirmation made since -- which another form of the
+ * pair's frames, still left alone under the new settings, can give. */
+static void case_br_netfilter_change_forgets(void)
+{
+    bridge_kinds = FT_BRIDGE_HOOK_BRNF;
+    settle();
+    rtnl_busy = true;
+    arrive(B, A, false);
+    pass();
+    brnf_seq++;
+    pass();
+    jiffies += FT_L2_RULESET_SETTLE + FT_L2_PASS;
+    pass();
+    leave(B, A, false);
+    rtnl_busy = false;
+    pass();
+    expect(!installed(B, A), "an observation made before br_netfilter's settings changed went in after");
+    forget();
+
+    bridge_kinds = 0;
+    settle();
+}
+
 int main(void)
 {
     station(A, 1, 0xA);
@@ -1014,6 +1265,10 @@ int main(void)
     case_port_share();
     case_verdicts();
     case_no_memory();
+    case_bridge_chain();
+    case_br_netfilter();
+    case_br_netfilter_form();
+    case_br_netfilter_change_forgets();
 
     ft_l2_exit();
     assert(!hooks_registered && !kz_live && !hw_live && !locks_held);

@@ -419,10 +419,14 @@ struct cdx_ft_l2_rule {
 	u8 out_vlans;
 	struct cdx_ft_vlan in_vlan[CDX_FT_VLAN_MAX];
 	struct cdx_ft_vlan out_vlan[CDX_FT_VLAN_MAX];
-	/* The class the pair's frames are queued in, decoded and validated
-	 * whole as a flow's is (cdx_ft_rule.qos). The entry queues by its
-	 * channel and class queue alone: a bridged pair gets the default ingress
-	 * profile whatever the policer field names, and nothing remarks it. */
+	/* The class the pair's frames are queued in: none (0). A carried
+	 * pair's frames meet no rule and belong to no connection, so in
+	 * software cdx's transmit path names no class for them and the DSCP
+	 * map or the unclassified leaf chooses (cdx_htb_select_queue()); an
+	 * entry naming none is resolved the same way (cdx_htb_resolve_class(),
+	 * cdx_get_tx_dscp_fq_map()). The entry queues by its channel and class
+	 * queue alone: a bridged pair gets the default ingress profile, and
+	 * nothing remarks it. */
 	u32 qos;
 };
 

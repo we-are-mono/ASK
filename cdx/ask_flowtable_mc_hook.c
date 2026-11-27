@@ -377,13 +377,15 @@ static struct nf_hook_ops ft_mc_hook_ops = {
 
 /* The kinds of bridge hook registered in init_net at any of `hooks`, a mask
  * of NF_BR_* bits, as FT_BRIDGE_HOOK_* bits. The bridged learners' own are not
- * counted: they only observe. An nftables chain and br_netfilter are kinds
- * whose rules the adapter can follow -- an nftables commit moves its
- * generation, and br_netfilter hands frames to the IP hooks, whose rules move
- * that generation or the x_tables count (patch 172 labels its ops). Any other
- * -- an ebtables table, a module of unknown purpose -- is not. Asked of the
- * hook lists themselves, which cost a few loads under RCU: no event says a
- * hook was registered. */
+ * counted: they only observe. An nftables chain, br_netfilter (patch 172
+ * labels its ops) and anything else -- an ebtables table, a module of unknown
+ * purpose -- are told apart: the bridged learners carry nothing while an
+ * nftables chain or anything else sees what the bridge forwards, and under
+ * br_netfilter each asks what it hands their frames to, the multicast learner
+ * by the IP rules (ft_mc_brnf_dependent()) and the unicast one by whether it
+ * hands them over at all (ft_l2_brnf_took()). Asked of the hook lists
+ * themselves, which cost a few loads under RCU: no event says a hook was
+ * registered. */
 unsigned int ft_bridge_hook_kinds(unsigned int hooks)
 {
 	unsigned int kinds = 0;

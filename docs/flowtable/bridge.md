@@ -389,68 +389,82 @@ software. The rig runs pairs through a VLAN-device port alone ("vlanport") and
 tagged for the bridge's VLAN as well ("vlanport-trunk", two tags each way).
 
 **Bridge hooks.** A bridge-family hook can drop, mark or translate a
-forwarded frame, and an entry forwards where none of them runs. With none
-registered but the learners' own, a pair is carried on sight. With hooks whose
-rules the adapter can follow -- an nftables bridge chain, and br_netfilter
-handing bridged frames to the IP hooks, as on a box running Docker -- a pair is
-carried only once one of its frames has been seen leaving after every one of
-them, as auto_bridge learned only from frames that had passed the filters
-(A387). The confirmation is taken at the bridge's last `POST_ROUTING` hook; a
-frame br_netfilter takes to the IP hooks never comes back to the bridge's, so
-for those it is taken at IP `POST_ROUTING`, last, by hooks registered only while
-br_netfilter is; anything registered to run after either one keeps every pair
-in software. The frame must belong to no connection, or to one nothing
-translates (its NAT is decided by then), no helper reads and no sequence
-adjustment rewrites, as for a routed flow. It must leave by the port the bridge
-forwards the pair to when it is admitted, tagged as the entry will tag it, so a
-frame of the same stations in another VLAN confirms nothing. A group's frame
-confirms nothing either, including the unicast copy `multicast_to_unicast`
-makes of it, and neither does a PPPoE session's payload that br_netfilter hands
-on as IP.
+forwarded frame, and an entry forwards where none of them runs. The entry's
+key stops at the port, the stations and the EtherType, so it carries every
+IPv4 or IPv6 frame between the two stations from that port -- any address,
+protocol, port or connection -- and a rule that treats some of those frames
+apart from the rest, one dropping a station's UDP to one port while its pings
+pass, would hold only for the frames that still reach Linux. auto_bridge
+carried a pair once one of its frames had passed the filters, and so did the
+learner under an nftables bridge chain or br_netfilter handing frames to the IP
+hooks (A387), which let one accepted frame carry the pair's forbidden traffic
+(A476). Bridge rules now always apply: a pair is carried only where no rule
+sees its frames at all.
 
-It must also have been judged by the rules in force. Every confirmation reads
-the nftables generation, the x_tables change count (patch 148) and
-br_netfilter's own change count: its `bridge-nf-*` sysctls and each bridge's
-`nf_call_*` options decide which bridged frames meet the IP rules at all, and
-nothing else reports them changing (patch 172). Any change, or a hook coming or
-going, stops confirmations, forgets them, and takes back at the next pass every
-pair made under the old rules; confirmations resume once the rules have stood
-still for half a second. So a rule added under a carried pair applies within a
-pass, and OpenWrt's boot setting (`bridge-nf-call-iptables` 0), turned on by
-Docker, takes back the pairs no IP rule had judged. A netfilter BPF program at
-the IP hooks, whose changes nothing counts, keeps every pair in software while
-br_netfilter hands frames there. A pair is queued in the
-class its connection's mark gives, as a routed flow is and as the software path
-queues its frames (auto_bridge copied the packet's mark). As with auto_bridge,
-one entry carries every frame of a pair: what the rules decide about one
-conversation between two stations, the entry applies to all of them.
+With no bridge hook registered but the learners' own, a pair is carried on
+sight. An nftables bridge chain at `PRE_ROUTING`, `FORWARD` or `POST_ROUTING`
+keeps every pair in software while it is registered, whatever its rules, as a
+bridge hook keeps bridged multicast (`ft_mc_bridge_filtered()`); so does any
+hook the adapter cannot see into -- an ebtables table, whose changes nothing
+reports, bridge conntrack, any other module -- and anything registered to run
+after the confirmation hook below other than br_netfilter's own. A pair carried
+when one comes goes at the next pass, and the pairs return once the last one
+goes; the kernel log says so once each way.
 
-br_netfilter also hands those frames to whatever the IP forward hook runs,
-and fw4's forward chain offers every TCP and UDP connection it sees to its
-flowtable (`flow add`). A bridged frame's route there is br_netfilter's
+br_netfilter is registered wherever it is loaded, and OpenWrt loads it wherever
+`kmod-br-netfilter` is installed, with every `bridge-nf-call-*` sysctl at 0
+(`/etc/sysctl.d/11-br-netfilter.conf`), so that it hands nothing to the IP
+hooks. Whether it hands a bridged frame over is decided at its `PRE_ROUTING`
+hook (`br_nf_pre_routing()`, the same in 6.12 and 6.18) by the frame's family,
+whether it arrived tagged, and `bridge-nf-call-iptables` or `-ip6tables`, the
+bridge's `nf_call_iptables` or `nf_call_ip6tables` option and
+`bridge-nf-filter-vlan-tagged`: alike for every frame of one form of a pair,
+its EtherType and its tag on the wire, but not for its tagged and untagged
+forms alike, which leave the bridge alike. `bridge-nf-filter-pppoe-tagged` and
+`bridge-nf-call-arptables` decide for PPPoE session and ARP frames, EtherTypes
+no pair carries. A frame it hands over carries its state (`nf_bridge_info`)
+from that hook on, and it resumes the bridge's later `PRE_ROUTING` hooks with
+it; one it leaves alone crosses its `FORWARD` and `POST_ROUTING` hooks
+untouched. The learner's observation hook runs after br_netfilter's and sees
+each pair in the form its entry would carry: it records no frame that carries
+br_netfilter's state (counted in `l2_handed`), so a form br_netfilter hands
+over is never asked about. A recorded pair is carried once one of its frames
+has also been seen leaving at the bridge's last `POST_ROUTING` hook without
+that state, by the port the bridge forwards the pair to when it is admitted
+and tagged as the entry will tag it, so a frame of the same stations in
+another VLAN confirms nothing. A group's frame confirms nothing either,
+including the unicast copy `multicast_to_unicast` makes of it. So with
+`bridge-nf-filter-vlan-tagged` off, a station whose priority-tagged frames
+pass br_netfilter and confirm its pair still has its untagged frames judged
+by the IP rules, in software. A pair whose frames br_netfilter hands to the
+IP hooks, as Docker has it with `bridge-nf-call-iptables` at 1, is never
+carried. A carried pair's frames belong to no connection and name no class,
+in software as in its entry, so the DSCP map or the unclassified leaf queues
+them either way.
+
+br_netfilter's settings are followed through its own change count: its
+`bridge-nf-*` sysctls and each bridge's `nf_call_*` options decide which
+bridged frames meet the IP rules, and nothing else reports them changing
+(patch 172). A change, or a hook coming or going, stops confirmations, forgets
+them and every observation not yet asked about, and takes back at the next
+pass every pair made under the old settings; confirmations resume once the
+settings have stood still for half a second. So
+OpenWrt's boot setting, turned on by Docker, takes back every pair carried
+under it. Rule changes take nothing back: no rule sees a carried pair's frames.
+
+br_netfilter also hands the frames it takes to whatever the IP forward hook
+runs, and fw4's forward chain offers every TCP and UDP connection it sees to
+its flowtable (`flow add`). A bridged frame's route there is br_netfilter's
 placeholder for the bridge, so the flow built on it is never matched, but it
 marked the conntrack offloaded, handed its timeout to the flowtable and turned
 its TCP window checks off. Patch 173 has `flow add` skip such a frame (A388).
 
-A hook the adapter cannot follow -- an ebtables table, whose changes nothing
-reports, bridge conntrack, any other module, or anything registered to run
-after a confirmation hook -- keeps every pair in software. `/proc` reports
-`l2_hook_kinds` (1 nftables, 2 br_netfilter, 4 other), `l2_confirming`,
-`l2_unconfirmed` (observations that waited for a confirmation) and
-`l2_ruleset_changes`.
-
-What the confirmation cannot follow is any rule whose verdict changes while
-the ruleset stands still: an ipset, a `time`, `limit`, `quota` or `recent`
-match, an nftables meter. Their verdict on the confirmed frame holds for the
-pair until it idles or the ruleset changes. A rule that rewrites the frame --
-DSCP, TTL, TCP MSS -- rewrites the frames that reach Linux, never the pair's
-in hardware, and a frame queued to userspace (`NFQUEUE`, nftables `queue`)
-confirms the pair once accepted, so an inspector there sees only the first
-frames: auto_bridge behaved the same on all three counts. A frame br_netfilter
-hands only to prerouting -- one the bridge tags on its way out, unless
-`bridge-nf-filter-vlan-tagged` is on -- is judged by prerouting alone, in
-software as in hardware, and its connection is never confirmed in conntrack;
-it confirms its pair all the same, as the forward rules never see it either.
+`/proc` reports `l2_hook_kinds` (1 nftables, 2 br_netfilter, 4 other),
+`l2_confirming` (1 only under br_netfilter alone), `l2_handed` (observations
+of frames br_netfilter handed over, never asked about), `l2_unconfirmed`
+(observations under br_netfilter that found no confirmation) and
+`l2_ruleset_changes` (hook and br_netfilter setting changes that took pairs
+back).
 
 The learner publishes a pair where events can mark it before it asks the
 bridge the last time and builds the entry, so nothing the bridge does in
@@ -526,28 +540,30 @@ counted at the far end: none arrives, every one reaches Linux on the ingress.
 The entry's counters are no evidence there: they count a key's matches,
 including the frames its check then hands up.
 
-With br_netfilter loaded and an inet `forward` chain, as Docker has them, the
-pairs come back confirmed and run at 9.39 Gbit/s in both the access and the
-VLAN-device shapes, the DUT 4-5% busy (`test_l2_br_netfilter_carried`). A drop
-rule added under carried pairs takes them out within a pass and the frames it
-drops never reach the peer, and the pairs return once it goes
-(`test_l2_br_netfilter_rules`); pairs carried with `bridge-nf-call-iptables` at
-0 go the moment it is set to 1 under such a rule
-(`test_l2_br_netfilter_turned_on`). Every pair on the rig leaves one port
-tagged, which br_netfilter hands to the IP forward and postrouting hooks only
-with `bridge-nf-filter-vlan-tagged` on, so the cases whose rules must see every
-frame set it; `test_l2_br_netfilter_carried[prerouting-only]` leaves it off, as
-an OpenWrt LAN with a tagged trunk to an access point has it. br_netfilter
-loaded before the adapter, so that its `POST_ROUTING` hook runs after the
-bridge confirmation hook, is confirmed through the IP hooks all the same
-(`test_l2_br_netfilter_loaded_first`); a bridge chain at the last priority
-registered before the adapter, which runs after the confirmation, keeps every
-pair in software until it goes (`test_l2_hook_after_confirmation`). An
-nftables bridge chain alone is followed as br_netfilter is: the pairs come back
-confirmed, a drop rule added under them takes them out
-(`test_l2_bridge_chain_rules`). With fw4's `flow add` in the forward chain and
-the CPU forwarding every frame, no bridged conntrack is marked offloaded
-(`test_l2_br_netfilter_flow_add`).
+With br_netfilter loaded and every `bridge-nf-call-*` at 0, as OpenWrt loads
+it, the pairs must come back confirmed and run at line rate in both the access
+and the VLAN-device shapes (`test_l2_br_netfilter_carried`), also with
+br_netfilter loaded before the adapter, so that its `POST_ROUTING` hook runs
+after the confirmation hook (`test_l2_br_netfilter_loaded_first`). With
+`bridge-nf-call-iptables` at 1, as Docker sets it, the pairs must go within a
+pass and stay out, the stations' frames forwarded in software and a drop rule in
+an inet `forward` chain holding (`test_l2_br_netfilter_rules`); pairs carried
+at 0 must go the moment it is set to 1 under such a rule
+(`test_l2_br_netfilter_turned_on`). With `bridge-nf-filter-vlan-tagged` off
+and the station sending priority-tagged frames, which pass br_netfilter, the
+untagged frames a rule drops must not reach the peer either
+(`test_l2_br_netfilter_arrival_form`). An nftables bridge chain, empty or not,
+must take the pairs out within a pass and keep them out, its drop rule holding,
+and they must return once it goes (`test_l2_bridge_chain_rules`); so must one
+at the last priority registered before the adapter, which runs after the
+confirmation (`test_l2_hook_after_confirmation`). A rule dropping part of a
+pair's traffic -- the station's UDP to one port, its pings allowed -- must hold
+under either: of 300 such datagrams injected after the pings, every one must
+reach the DUT and none the far end (`test_l2_rule_on_part_of_a_pair`), while
+with no rule the same datagrams ride the pair, counted by its entry and unseen
+by the DUT's kernel (`test_l2_udp_carried_without_rules`). With fw4's `flow add` in the forward
+chain and the CPU forwarding every frame, no bridged conntrack is marked
+offloaded (`test_l2_br_netfilter_flow_add`).
 
 ## What this does not carry
 

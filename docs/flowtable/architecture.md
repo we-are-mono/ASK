@@ -349,7 +349,9 @@ retain their existing behaviour.
 TCP admission depends on the deployed [soft parser](../../config/pcd/cdx_sp.xml):
 `tcpschema` marks packets with `tcp.flags & 7` for the CPU (`$hpnia`), so a
 SYN, FIN or RST that matches an installed flow entry is handed to Linux rather
-than carried (a bridged pair carries it, as the bridge would), and one that
+than carried (a bridged pair carries it, as the bridge would: a pair is carried
+only where no bridge or IP rule sees its frames, so none could tell such a
+segment apart; see [bridge.md](bridge.md#switching-between-two-ports)), and one that
 misses meets the punt meter like any other exception. CDX adds no
 independent TCP sequence/window tracker. Parser or firmware changes require
 revalidation of this behaviour.

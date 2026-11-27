@@ -29,18 +29,28 @@
  *   pairs.
  *
  * A bridge-family netfilter hook can drop, mark or translate a forwarded
- * frame, and an installed entry forwards where none of them runs. With none
- * registered but the learners' own, a pair is admitted on sight. With hooks
- * whose rules the adapter can follow -- an nftables bridge chain, br_netfilter
- * handing bridged frames to iptables as Docker has it -- a pair is admitted
- * only once a frame of it has been seen leaving the bridge after all of them
- * (the confirmation hooks), untranslated, its connection's mark the class; and
- * every ruleset change takes the pairs and confirmations back, so a rule added
- * later applies within a pass. One entry carries every frame of a pair, as
- * auto_bridge's did: what the rules decide about one conversation between two
- * stations, the entry applies to all of them. Any other hook -- an ebtables
- * table, whose changes nothing reports, a module of unknown purpose -- keeps
- * every pair in software (ft_bridge_hook_kinds()).
+ * frame, and an installed entry forwards where none of them runs. The entry's
+ * key stops at the stations and the EtherType, so it carries every frame
+ * between the two -- any address, protocol, port or connection -- and a rule
+ * that treats some of them apart from the rest would hold only for those that
+ * still reach Linux. So bridge rules always apply: a pair is carried only
+ * where no rule sees its frames at all. With no hook registered but the
+ * learners' own, a pair is admitted on sight. An nftables bridge chain, an
+ * ebtables table or a module of unknown purpose keeps every pair in software
+ * while it is registered, as a bridge hook keeps bridged multicast
+ * (ft_mc_bridge_filtered()). br_netfilter is registered wherever it is loaded
+ * -- OpenWrt loads it wherever it is installed, with its bridge-nf-call-*
+ * sysctls at 0 -- and hands a bridged frame to the IP hooks only as those
+ * sysctls, the bridge's nf_call_* options and bridge-nf-filter-vlan-tagged
+ * say, alike for every frame of a pair: its family and its tag on the wire
+ * are the pair's own (br_nf_pre_routing()). The observation hook, which runs
+ * after br_netfilter's and sees the pair in the very form the entry will
+ * carry, records no frame br_netfilter took; a pair is admitted only once one
+ * of its frames has also been seen leaving the bridge untouched by it (the
+ * confirmation hook); and every change to those settings takes the pairs,
+ * the confirmations and the observations not yet asked about back (patch
+ * 172). A pair whose frames br_netfilter hands to the IP rules is never
+ * carried, whatever another form of the pair's frames does.
  */
 #include "ask_flowtable_internal.h"
 
@@ -91,8 +101,8 @@ MODULE_PARM_DESC(l2_idle_ms, "Milliseconds a bridged pair no frame hits stays in
 #define FT_L2_REFUSE_HOLD	(10 * HZ)
 #define FT_L2_REFUSALS	256
 /* How recent a confirmation admits its pair, how many are kept, and how long
- * a ruleset stands still, its commit applied whole, before frames confirm
- * under it. */
+ * br_netfilter's settings and the bridge hooks stand still before frames
+ * confirm under them. */
 #define FT_L2_CONFIRM_FRESH	(2 * HZ)
 #define FT_L2_CONFIRMS	1024
 #define FT_L2_RULESET_SETTLE	(HZ / 2)
@@ -110,24 +120,25 @@ struct ft_l2_seen {
 	bool tagged;
 };
 
-/* The rules a confirmation was made under: nftables' commit counter and the
- * cursor its packet path reads rules through, the count of x_tables table
- * changes (patch 148), the count of changes to which bridged frames
- * br_netfilter hands to the IP hooks (patch 172) -- all four read on the
- * packet path -- and the other bridge hooks there were (FT_BRIDGE_HOOK_*),
- * which only the worker reads. */
+/* What a confirmation was made under: the count of changes to which bridged
+ * frames br_netfilter hands to the IP hooks (patch 172), read on the packet
+ * path, and the other bridge hooks there were (FT_BRIDGE_HOOK_*), which only
+ * the worker reads. Nothing else decides whether a rule sees a pair's frames:
+ * a rule anywhere else is one no frame br_netfilter leaves alone meets. */
 struct ft_l2_ruleset {
-	unsigned int seq;
-	unsigned int xt;
 	unsigned int brnf;
 	unsigned int kinds;
-	u8 cursor;
 };
 
-/* A frame of a pair seen leaving the bridge after every bridge and IP hook it
- * crosses, untranslated: the bridge ports it came in and went out by, the
- * stations, the EtherType, the tag the bridge sends it with (FT_L2_TAGGED and
- * the VID, or none), its connection's mark as the rules left it, and when. */
+/* The other bridge hooks under which no pair is carried: an nftables bridge
+ * chain, whose rules can read anything a frame carries, and any hook whose
+ * rules the learner cannot see. */
+#define FT_L2_REFUSING	(FT_BRIDGE_HOOK_NFT | FT_BRIDGE_HOOK_OTHER)
+
+/* A frame of a pair seen leaving the bridge after every bridge hook, with
+ * br_netfilter's having left it alone: the bridge ports it came in and went
+ * out by, the stations, the EtherType, the tag the bridge sends it with
+ * (FT_L2_TAGGED and the VID, or none), and when. */
 struct ft_l2_confirm {
 	int in_ifindex;
 	int out_ifindex;
@@ -135,7 +146,6 @@ struct ft_l2_confirm {
 	u8 src[ETH_ALEN];
 	u16 ethertype;
 	u16 tag;
-	u32 mark;
 	unsigned long at;
 };
 #define FT_L2_TAGGED	BIT(15)
@@ -219,7 +229,7 @@ struct ft_l2_pair {
 	/* The generation of each walk that last visited the pair
 	 * (ft_l2_walk_batch()). */
 	unsigned int walked[2];
-	/* Admitted on a confirmation, under the ruleset it was made under. */
+	/* Admitted on a confirmation, under the settings it was made under. */
 	bool confirmed;
 	struct ft_l2_ruleset ruleset;
 	bool dead;
@@ -267,15 +277,14 @@ static struct ft_l2_recent __percpu *ft_l2_recent;
 static struct ft_l2_confirm __percpu *ft_l2_confirm_recent;
 /* Under ft_l2_lock. */
 static struct ft_l2_confirm ft_l2_confirms[FT_L2_CONFIRMS];
-/* The ruleset confirmations are made under, written by the worker while the
- * hooks may not confirm; whether they may; when the ruleset was first seen;
- * and whether the IP confirmation hooks are registered, which they are while
- * br_netfilter is. */
+/* The settings confirmations are made under, written by the worker while the
+ * hook may not confirm; whether it may; and when the settings were first
+ * seen. */
 static struct ft_l2_ruleset ft_l2_ruleset;
-static bool ft_l2_confirming, ft_l2_ruleset_armed, ft_l2_ip_hooked;
+static bool ft_l2_confirming, ft_l2_ruleset_armed;
 static unsigned long ft_l2_ruleset_since;
-/* Bit 0: a confirmation hook found the rules moved and asked the worker to
- * catch up, which it clears when it does: once, not once a frame. */
+/* Bit 0: the confirmation hook found the settings moved and asked the worker
+ * to catch up, which it clears when it does: once, not once a frame. */
 static unsigned long ft_l2_kicked;
 static u64 ft_l2_unconfirmed, ft_l2_ruleset_changes;
 static bool ft_l2_hooked, ft_l2_stopping;
@@ -285,10 +294,8 @@ static unsigned int ft_l2_walk_gen[2];
 static bool ft_l2_rechecking;
 static void ft_l2_workfn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ft_l2_work, ft_l2_workfn);
-/* The learner, the bridge confirmation hook, and the IPv4 and IPv6 ones
- * (FT_L2_IP_CONFIRM on) for the frames br_netfilter takes from the bridge. */
-#define FT_L2_IP_CONFIRM	2
-static struct nf_hook_ops ft_l2_hook_ops[4];
+/* The learner and the confirmation hook. */
+static struct nf_hook_ops ft_l2_hook_ops[2];
 
 /* Counters for /proc. */
 static u64 ft_l2_installs, ft_l2_refused, ft_l2_retired, ft_l2_dropped, ft_l2_deferred;
@@ -296,6 +303,9 @@ static u64 ft_l2_installs, ft_l2_refused, ft_l2_retired, ft_l2_dropped, ft_l2_de
 static u64 ft_l2_held;
 /* Observations refused because their ingress port held its share. */
 static u64 ft_l2_port_full;
+/* Observations of frames br_netfilter handed to the IP hooks, never asked
+ * about. */
+static u64 ft_l2_handed;
 
 /* The pairs refused lately, one slot per hash, a later refusal taking the
  * slot of an earlier one it collides with; and a count of the events that
@@ -550,6 +560,26 @@ void ft_l2_refusals_reset(void)
 
 /* ------------------------------------------------------------------ hook */
 
+/* Whether br_netfilter took a frame the bridge forwards to the IP hooks. It
+ * gives every frame it takes its own state at PRE_ROUTING, before any IP hook
+ * and before the bridge's later PRE_ROUTING hooks, which it resumes with the
+ * state attached (br_nf_pre_routing(), br_nf_hook_thresh()), and passes every
+ * other one untouched through FORWARD and POST_ROUTING. Which frames it
+ * takes, its sysctls and the bridge's nf_call_* options decide by the frame's
+ * family and whether it arrived tagged (bridge-nf-filter-vlan-tagged): alike
+ * for every frame of one form of a pair, its EtherType and its tag on the
+ * wire, but not for its tagged and untagged forms alike. A PPPoE session's
+ * frames (bridge-nf-filter-pppoe-tagged) and ARP (bridge-nf-call-arptables)
+ * have EtherTypes of their own, which no pair carries. */
+static bool ft_l2_brnf_took(const struct sk_buff *skb)
+{
+#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+	return nf_bridge_info_get(skb) != NULL;
+#else
+	return false;
+#endif
+}
+
 static unsigned int ft_l2_hook(void *priv, struct sk_buff *skb,
 			       const struct nf_hook_state *state)
 {
@@ -641,6 +671,17 @@ static unsigned int ft_l2_hook(void *priv, struct sk_buff *skb,
 	recent->at = jiffies;
 	put_cpu_ptr(ft_l2_recent);
 	spin_lock_bh(&ft_l2_lock);
+	/* A frame br_netfilter took: the IP rules judge every frame of this
+	 * form of the pair, which an entry for it would carry past them. Not
+	 * asked about at all, however another form of the pair's frames is
+	 * confirmed -- with bridge-nf-filter-vlan-tagged off, a station's
+	 * priority-tagged frames pass br_netfilter while its untagged ones are
+	 * handed over, and both leave the bridge alike. */
+	if (ft_l2_brnf_took(skb)) {
+		ft_l2_handed++;
+		spin_unlock_bh(&ft_l2_lock);
+		return NF_ACCEPT;
+	}
 	if (ft_l2_refused_lately(&seen)) {
 		ft_l2_held++;
 		spin_unlock_bh(&ft_l2_lock);
@@ -661,29 +702,19 @@ static unsigned int ft_l2_hook(void *priv, struct sk_buff *skb,
 
 static void ft_l2_ruleset_read(struct ft_l2_ruleset *r)
 {
-#if IS_ENABLED(CONFIG_NF_TABLES)
-	/* The commit stores its counter before it moves the cursor, and pairs
-	 * that store with this acquire. */
-	r->seq = smp_load_acquire(&init_net.nft.base_seq);
-	r->cursor = READ_ONCE(init_net.nft.gencursor);
-#else
-	r->seq = 0;
-	r->cursor = 0;
-#endif
-	r->xt = nf_xt_seq(&init_net);
 #if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+	/* Moved with a release once the new setting is in place. */
 	r->brnf = br_nf_seq(&init_net);
 #else
 	r->brnf = 0;
 #endif
 }
 
-/* Whether the rules the packet path reads are the same: the hook kinds are
- * the worker's to compare. */
+/* Whether br_netfilter's settings the packet path reads are the same: the
+ * hook kinds are the worker's to compare. */
 static bool ft_l2_ruleset_same(const struct ft_l2_ruleset *a, const struct ft_l2_ruleset *b)
 {
-	return a->seq == READ_ONCE(b->seq) && a->cursor == READ_ONCE(b->cursor) &&
-	       a->xt == READ_ONCE(b->xt) && a->brnf == READ_ONCE(b->brnf);
+	return a->brnf == READ_ONCE(b->brnf);
 }
 
 static u32 ft_l2_confirm_hash(int in_ifindex, const u8 *dst, const u8 *src, u16 ethertype)
@@ -698,7 +729,7 @@ static u32 ft_l2_confirm_hash(int in_ifindex, const u8 *dst, const u8 *src, u16 
 static bool ft_l2_confirm_same(const struct ft_l2_confirm *a, const struct ft_l2_confirm *b)
 {
 	return a->in_ifindex == b->in_ifindex && a->out_ifindex == b->out_ifindex &&
-	       a->ethertype == b->ethertype && a->tag == b->tag && a->mark == b->mark &&
+	       a->ethertype == b->ethertype && a->tag == b->tag &&
 	       ether_addr_equal(a->dst, b->dst) && ether_addr_equal(a->src, b->src);
 }
 
@@ -729,14 +760,14 @@ static bool ft_l2_group_frame(const struct sk_buff *skb, u16 ethertype)
 
 /* Records a frame of a pair as confirmed, at most once a second per pair
  * and CPU: `in` and `out` are the bridge ports it came in and leaves by,
- * `ethertype` its own inside any tag. */
+ * `ethertype` its own inside any tag. The frame crossed no IP hook, so no
+ * rule judged it and nothing translated or marked it: it belongs to no
+ * connection. */
 static void ft_l2_confirm_record(struct sk_buff *skb, int in_ifindex, int out_ifindex,
 				 u16 ethertype)
 {
 	struct ft_l2_confirm c = {}, *recent;
-	enum ip_conntrack_info ctinfo;
 	struct ft_l2_ruleset now;
-	const struct nf_conn *ct;
 	unsigned int slot;
 
 	if (!skb_mac_header_was_set(skb) || ft_l2_group_frame(skb, ethertype))
@@ -753,22 +784,7 @@ static void ft_l2_confirm_record(struct sk_buff *skb, int in_ifindex, int out_if
 			return;
 		c.tag = FT_L2_TAGGED | skb_vlan_tag_get_id(skb);
 	}
-	/* Translated on its way through -- iptables NAT on a bridged frame --
-	 * which an entry forwarding it untouched would not be; or a connection
-	 * a helper reads or whose sequence numbers are adjusted, which needs
-	 * every frame in software, as a routed flow does. Whatever translates
-	 * a frame these hooks see has done so before them: the bridge's last
-	 * one sees only what crosses no IP POST_ROUTING hook, and the IP one
-	 * is last there, anything after it counted (ft_l2_confirm_followed()).
-	 * So a connection not yet confirmed in conntrack -- the first frame,
-	 * or one br_netfilter took only through PRE_ROUTING, which a frame the
-	 * bridge tags on egress is unless bridge-nf-filter-vlan-tagged is on --
-	 * has its translation decided as well. */
-	ct = nf_ct_get(skb, &ctinfo);
-	if (ct && ((READ_ONCE(ct->status) & (IPS_NAT_MASK | IPS_SEQ_ADJUST)) ||
-		   nf_ct_ext_exist(ct, NF_CT_EXT_HELPER)))
-		return;
-	/* Judged by rules the worker has not caught up with. */
+	/* Left alone under settings the worker has not caught up with. */
 	ft_l2_ruleset_read(&now);
 	if (!ft_l2_ruleset_same(&now, &ft_l2_ruleset)) {
 		if (!READ_ONCE(ft_l2_stopping) && !test_bit(0, &ft_l2_kicked) &&
@@ -779,10 +795,6 @@ static void ft_l2_confirm_record(struct sk_buff *skb, int in_ifindex, int out_if
 	c.in_ifindex = in_ifindex;
 	c.out_ifindex = out_ifindex;
 	c.ethertype = ethertype;
-	/* The mark a class is decoded from, for a routed flow and for this
-	 * frame on the software path alike (ft_qos_flow_class()): its
-	 * connection's, and none without one. */
-	c.mark = ct ? READ_ONCE(ct->mark) : 0;
 	slot = ft_l2_confirm_hash(c.in_ifindex, c.dst, c.src, c.ethertype);
 	recent = get_cpu_ptr(ft_l2_confirm_recent) + slot % FT_L2_SEEN;
 	if (ft_l2_confirm_same(recent, &c) && time_before(jiffies, recent->at + FT_L2_PASS)) {
@@ -797,23 +809,11 @@ static void ft_l2_confirm_record(struct sk_buff *skb, int in_ifindex, int out_if
 	spin_unlock_bh(&ft_l2_lock);
 }
 
-/* Whether br_netfilter has a frame the bridge forwards between its ports,
- * and so hands it to the IP POST_ROUTING hooks from its own bridge
- * POST_ROUTING hook -- which never returns it to the bridge hooks after. */
-static const struct nf_bridge_info *ft_l2_brnf(const struct sk_buff *skb)
-{
-#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
-	const struct nf_bridge_info *nf_bridge = nf_bridge_info_get(skb);
-
-	if (nf_bridge && nf_bridge->physoutdev)
-		return nf_bridge;
-#endif
-	return NULL;
-}
-
-/* The last word on a frame the bridge forwards before it is transmitted,
- * unless br_netfilter takes it to the IP hooks: every bridge hook has had
- * it. Never diverts. */
+/* The last word on a frame the bridge forwards before it is transmitted:
+ * every bridge hook has had it. One br_netfilter took never confirms: either
+ * its POST_ROUTING hook took it to the IP hooks first and it never comes
+ * back, or it carries the state that says the IP rules have judged it, and
+ * would judge every frame of its pair. Never diverts. */
 static unsigned int ft_l2_confirm_hook(void *priv, struct sk_buff *skb,
 				       const struct nf_hook_state *state)
 {
@@ -821,35 +821,11 @@ static unsigned int ft_l2_confirm_hook(void *priv, struct sk_buff *skb,
 
 	if (!smp_load_acquire(&ft_l2_confirming) || !out || !netif_is_bridge_port(out) ||
 	    (skb->protocol != htons(ETH_P_IP) && skb->protocol != htons(ETH_P_IPV6)) ||
-	    ft_l2_brnf(skb))
+	    ft_l2_brnf_took(skb))
 		return NF_ACCEPT;
 	/* The bridge port the frame came in by: the receive path sets it on
 	 * every round, a VLAN device's included. */
 	ft_l2_confirm_record(skb, skb->skb_iif, out->ifindex, ntohs(skb->protocol));
-	return NF_ACCEPT;	/* always: this observes, it never diverts */
-}
-
-/* The last word on a frame br_netfilter took from the bridge: every bridge
- * hook before its own POST_ROUTING one, and every IP hook, have had it. It
- * names the bridge ports in its own record, and the frame's EtherType is
- * the one it set. Never diverts. */
-static unsigned int ft_l2_confirm_ip_hook(void *priv, struct sk_buff *skb,
-					  const struct nf_hook_state *state)
-{
-#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
-	const struct nf_bridge_info *nf_bridge;
-
-	if (!smp_load_acquire(&ft_l2_confirming))
-		return NF_ACCEPT;
-	nf_bridge = ft_l2_brnf(skb);
-	/* Only a frame br_netfilter took as it came: the receive path has
-	 * already moved an 802.1Q tag out of it, so one whose payload it pulled
-	 * a PPPoE session header (bridge-nf-filter-pppoe-tagged) or a second
-	 * tag from is no IP frame of the pair's on the wire. */
-	if (nf_bridge && nf_bridge->orig_proto == BRNF_PROTO_UNCHANGED)
-		ft_l2_confirm_record(skb, nf_bridge->physinif, nf_bridge->physoutdev->ifindex,
-				     ntohs(skb->protocol));
-#endif
 	return NF_ACCEPT;	/* always: this observes, it never diverts */
 }
 
@@ -868,81 +844,24 @@ static bool ft_l2_confirmed(const struct ft_l2_seen *s, struct ft_l2_confirm *c)
 	       ether_addr_equal(c->dst, s->dst) && ether_addr_equal(c->src, s->src);
 }
 
-/* Whether a hook of someone else's runs after a confirmation hook, where it
- * could drop, mark or rewrite a frame the hook has already confirmed: after
- * the bridge one, anything but br_netfilter's own, which takes on only the
- * frames that hook leaves to the IP ones; after an IP one, a chain or a
- * program -- conntrack's confirmation, x_tables and NAT have their places
- * well before LAST, as the routed multicast learner has it
- * (ft_mr_observer_followed()). */
-static bool ft_l2_followed(struct nf_hook_entries __rcu *const *head,
-			   const struct nf_hook_ops *mine, bool ip)
-{
-	const struct nf_hook_entries *e;
-	struct nf_hook_ops **ops;
-	bool followed = false, after = false;
-	unsigned int j;
-
-	rcu_read_lock();
-	e = rcu_dereference(*head);
-	if (e) {
-		ops = nf_hook_entries_get_hook_ops(e);
-		for (j = 0; j < e->num_hook_entries && !followed; j++) {
-			if (ops[j] == mine)
-				after = true;
-			else if (after && ip)
-				followed = ops[j]->hook_ops_type != NF_HOOK_OP_UNDEFINED;
-			else if (after)
-				followed = ops[j]->hook_ops_type != NF_HOOK_OP_BR_NETFILTER;
-		}
-	}
-	rcu_read_unlock();
-	return followed;
-}
-
-static bool ft_l2_confirm_followed(void)
-{
-	bool followed = false;
-
-#if IS_ENABLED(CONFIG_NETFILTER_FAMILY_BRIDGE)
-	followed = ft_l2_followed(&init_net.nf.hooks_bridge[NF_BR_POST_ROUTING],
-				  &ft_l2_hook_ops[1], false);
-#endif
-	if (READ_ONCE(ft_l2_ip_hooked))
-		followed = followed ||
-			   ft_l2_followed(&init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING],
-					  &ft_l2_hook_ops[FT_L2_IP_CONFIRM], true) ||
-			   ft_l2_followed(&init_net.nf.hooks_ipv6[NF_INET_POST_ROUTING],
-					  &ft_l2_hook_ops[FT_L2_IP_CONFIRM + 1], true);
-	return followed;
-}
-
 /* The other bridge hooks a frame the learner would take from the bridge
- * crosses (FT_BRIDGE_HOOK_*), anything that runs after the confirmation hook
- * counting as one this does not follow. */
+ * crosses (FT_BRIDGE_HOOK_*). Where one runs beside the learner's own -- even
+ * after the confirmation hook -- does not matter: every one but br_netfilter's
+ * keeps every pair in software, and br_netfilter's pass untouched the frames
+ * it did not take, the only ones observed or confirmed. */
 static unsigned int ft_l2_hook_kinds_now(void)
 {
-	unsigned int kinds = ft_bridge_hook_kinds(BIT(NF_BR_PRE_ROUTING) | BIT(NF_BR_FORWARD) |
-						  BIT(NF_BR_POST_ROUTING));
-
-	if (kinds && ft_l2_confirm_followed())
-		kinds |= FT_BRIDGE_HOOK_OTHER;
-	/* br_netfilter's frames with no IP hook to confirm them; or crossing
-	 * a netfilter BPF program at the IP hooks, whose changes, and its maps',
-	 * nothing counts. */
-	if ((kinds & FT_BRIDGE_HOOK_BRNF) &&
-	    (!READ_ONCE(ft_l2_ip_hooked) || ft_mr_bpf_hooked(AF_INET) ||
-	     ft_mr_bpf_hooked(AF_INET6)))
-		kinds |= FT_BRIDGE_HOOK_OTHER;
-	return kinds;
+	return ft_bridge_hook_kinds(BIT(NF_BR_PRE_ROUTING) | BIT(NF_BR_FORWARD) |
+				    BIT(NF_BR_POST_ROUTING));
 }
 
-/* Follow the ruleset and the other bridge hooks, once a pass, with no lock
- * held: when the rules change, confirmations stop, every one is forgotten
- * once no frame judged by the old rules can still be recording one, and the
- * pairs made under them go at the sweep; they start again once the rules have
- * stood still for FT_L2_RULESET_SETTLE with the commit behind them applied
- * whole, as the routed multicast learner's do (ft_mr_ruleset_sync()). */
+/* Follow br_netfilter's settings and the other bridge hooks, once a pass and
+ * before the pass takes its observations, with no lock held: when either
+ * changes, confirmations stop, every one -- and every observation not yet
+ * asked about, some held over for RTNL -- is forgotten once no frame passed
+ * under the old ones can still be recording one, and the pairs made under
+ * them go at the sweep; they start again once the settings have stood still
+ * for FT_L2_RULESET_SETTLE, and only under br_netfilter alone. */
 static void ft_l2_ruleset_sync(void)
 {
 	struct ft_l2_ruleset now;
@@ -950,37 +869,28 @@ static void ft_l2_ruleset_sync(void)
 
 	clear_bit(0, &ft_l2_kicked);
 	kinds = ft_l2_hook_kinds_now();
-	/* The IP confirmation hooks, for as long as br_netfilter takes frames
-	 * from the bridge to the IP hooks: registration sleeps, and only this
-	 * pass and unload touch them -- unload once this pass is done, so none
-	 * is registered once it has begun. One that will not register confirms
-	 * nothing br_netfilter takes, so nothing is confirmed. */
-	if (!!(kinds & FT_BRIDGE_HOOK_BRNF) != READ_ONCE(ft_l2_ip_hooked) &&
-	    !READ_ONCE(ft_l2_stopping)) {
-		if (READ_ONCE(ft_l2_ip_hooked)) {
-			nf_unregister_net_hooks(&init_net, &ft_l2_hook_ops[FT_L2_IP_CONFIRM], 2);
-			WRITE_ONCE(ft_l2_ip_hooked, false);
-		} else if (!nf_register_net_hooks(&init_net, &ft_l2_hook_ops[FT_L2_IP_CONFIRM],
-						  2)) {
-			WRITE_ONCE(ft_l2_ip_hooked, true);
-		}
-		kinds = ft_l2_hook_kinds_now();
-	}
 	ft_l2_ruleset_read(&now);
 	if (!ft_l2_ruleset_same(&now, &ft_l2_ruleset) || kinds != ft_l2_ruleset.kinds) {
-		/* With no hook to follow before or after, nothing confirmed
-		 * under the old rules or will under these: no frame to wait
-		 * out, which every commit would otherwise cost a pass. */
+		/* Said once per change, as the bridged multicast learner says
+		 * it: a hook that is never unregistered -- an ebtables table
+		 * once used -- keeps every pair in software for the boot, and
+		 * without this only /proc would say why. */
+		if (!(kinds & FT_L2_REFUSING) != !(ft_l2_ruleset.kinds & FT_L2_REFUSING)) {
+			if (kinds & FT_L2_REFUSING)
+				pr_info("cdx flowtable: a bridge netfilter hook is registered; bridged pairs stay in software while it is\n");
+			else
+				pr_info("cdx flowtable: no bridge netfilter hook keeps bridged pairs in software now; their offload resumes\n");
+		}
+		/* With no hook before or after, nothing confirmed under the old
+		 * settings or will under these: no frame to wait out. */
 		if (kinds || ft_l2_ruleset.kinds || READ_ONCE(ft_l2_confirming)) {
 			smp_store_release(&ft_l2_confirming, false);
 			synchronize_rcu();
 			spin_lock_bh(&ft_l2_lock);
 			memset(ft_l2_confirms, 0, sizeof(ft_l2_confirms));
+			ft_l2_tail = ft_l2_head;
 			spin_unlock_bh(&ft_l2_lock);
 		}
-		WRITE_ONCE(ft_l2_ruleset.seq, now.seq);
-		WRITE_ONCE(ft_l2_ruleset.cursor, now.cursor);
-		WRITE_ONCE(ft_l2_ruleset.xt, now.xt);
 		WRITE_ONCE(ft_l2_ruleset.brnf, now.brnf);
 		WRITE_ONCE(ft_l2_ruleset.kinds, kinds);
 		ft_l2_ruleset_since = jiffies;
@@ -989,28 +899,24 @@ static void ft_l2_ruleset_sync(void)
 		ft_l2_ruleset_armed = true;
 		return;
 	}
-	/* Only hooks whose rules this follows need confirming at all, and
-	 * only a confirmation nothing follows means what it says. */
-	if (!kinds || (kinds & FT_BRIDGE_HOOK_OTHER)) {
+	/* Only br_netfilter needs confirming at all, and only while nothing
+	 * the learner cannot follow, and no nftables bridge chain, is there. */
+	if (!kinds || (kinds & FT_L2_REFUSING)) {
 		smp_store_release(&ft_l2_confirming, false);
 		return;
 	}
 	if (READ_ONCE(ft_l2_confirming) ||
 	    time_before(jiffies, ft_l2_ruleset_since + FT_L2_RULESET_SETTLE))
 		return;
-#if IS_ENABLED(CONFIG_NF_TABLES)
-	if (nft_commit_in_progress(&init_net))
-		return;
-#endif
-	/* A frame already past the rules may have been judged by the commit
-	 * half applied: every such one finishes first. */
+	/* A frame already past br_netfilter's PRE_ROUTING hook may have been
+	 * passed under the old settings: every such one finishes first. */
 	synchronize_rcu();
 	ft_l2_ruleset_read(&now);
 	if (ft_l2_ruleset_same(&now, &ft_l2_ruleset))
 		smp_store_release(&ft_l2_confirming, true);
 }
 
-static struct nf_hook_ops ft_l2_hook_ops[4] = {
+static struct nf_hook_ops ft_l2_hook_ops[2] = {
 	{
 		.hook = ft_l2_hook,
 		.pf = NFPROTO_BRIDGE,
@@ -1026,26 +932,10 @@ static struct nf_hook_ops ft_l2_hook_ops[4] = {
 		/* Last. At one priority netfilter runs a later registration
 		 * first, so br_netfilter's own POST_ROUTING hook, loaded when
 		 * Docker starts, may run on either side of this one. Either
-		 * way the frames it takes to the IP hooks, and never returns,
-		 * are the IP confirmation hooks' (ft_l2_brnf()), and the rest
-		 * it passes untouched. ft_l2_confirm_followed() keeps
-		 * confirmations off while anything else runs after. */
+		 * way a frame it took confirms nothing (ft_l2_brnf_took()),
+		 * and the rest it passes untouched; any other hook keeps every
+		 * pair in software wherever it runs (ft_l2_hook_kinds_now()). */
 		.priority = NF_BR_PRI_LAST,
-	},
-	[FT_L2_IP_CONFIRM] = {
-		.hook = ft_l2_confirm_ip_hook,
-		.pf = NFPROTO_IPV4,
-		.hooknum = NF_INET_POST_ROUTING,
-		/* Last. Conntrack confirms at this priority too, and runs
-		 * after this hook if it registered first, which changes
-		 * nothing a frame here is judged by: its NAT ran well before. */
-		.priority = NF_IP_PRI_LAST,
-	},
-	[FT_L2_IP_CONFIRM + 1] = {
-		.hook = ft_l2_confirm_ip_hook,
-		.pf = NFPROTO_IPV6,
-		.hooknum = NF_INET_POST_ROUTING,
-		.priority = NF_IP6_PRI_LAST,
 	},
 };
 
@@ -1243,7 +1133,12 @@ static bool ft_l2_resolve(const struct ft_l2_seen *s, struct ft_l2_pair *p)
 	ether_addr_copy(p->rule.src_mac, s->src);
 	p->rule.ethertype = s->ethertype;
 	p->rule.mtu = out->mtu;
-	p->rule.qos = ft_qos_class(0);
+	/* No class: a bridged frame forwarded in software carries no
+	 * connection, so cdx's transmit path names none for it and the DSCP map
+	 * or the unclassified leaf chooses (cdx_htb_select_queue()), and the
+	 * hardware resolves class 0 the same way. Not qos_default_class, which
+	 * is for flows whose mark is zero. */
+	p->rule.qos = 0;
 	/* The bridge's own tag is innermost. A frame tagged on the wire and
 	 * leaving tagged in the same VLAN is still stripped and tagged again:
 	 * the strip is what checks the VID, which the key does not carry, and
@@ -1344,8 +1239,8 @@ static int ft_l2_admit(const struct ft_l2_seen *s, unsigned int kinds)
 	}
 	events = ft_l2_events;
 	spin_unlock_bh(&ft_l2_lock);
-	/* Under bridge hooks this follows, only a pair a frame of which was
-	 * seen leaving after them, under the rules in force: the next
+	/* Under br_netfilter, only a pair a frame of which was seen leaving
+	 * the bridge untouched by it, under its settings in force: the next
 	 * observation asks again, whatever this one lacked. */
 	if (kinds && (kinds != READ_ONCE(ft_l2_ruleset.kinds) ||
 		      !smp_load_acquire(&ft_l2_confirming) || !ft_l2_confirmed(s, &conf))) {
@@ -1384,22 +1279,10 @@ static int ft_l2_admit(const struct ft_l2_seen *s, unsigned int kinds)
 	}
 	if (kinds) {
 		/* Confirmed leaving by the port the bridge forwards the pair
-		 * to now, and queued in the class its connection's mark gives:
-		 * one the hardware cannot express keeps it in software, as it
-		 * does a routed flow. */
+		 * to now, tagged as the entry will tag it. */
 		if (conf.out_ifindex != p->out->ifindex || conf.tag != p->out_tag) {
 			kfree(p);
 			ft_l2_unconfirmed++;
-			return 0;
-		}
-		/* The whole class, every field the mark carries, as a flow's;
-		 * the pair's entry queues by its channel and class queue alone
-		 * (cdx_ft_l2_rule.qos). */
-		p->rule.qos = ft_qos_class(conf.mark);
-		if (!ft_qos_class_valid(p->rule.qos)) {
-			kfree(p);
-			ft_l2_refused++;
-			ft_l2_refusal(s, events);
 			return 0;
 		}
 		p->confirmed = true;
@@ -1460,8 +1343,8 @@ static int ft_l2_admit(const struct ft_l2_seen *s, unsigned int kinds)
 		ft_l2_refused++;
 		return 0;
 	}
-	/* A rule committed during this pass: the next confirmation is made
-	 * under it. */
+	/* br_netfilter's settings changed during this pass: the next
+	 * confirmation is made under them. */
 	if (kinds) {
 		struct ft_l2_ruleset now;
 
@@ -1511,9 +1394,6 @@ static bool ft_l2_current(const struct ft_l2_pair *p)
 
 	if (!ft_l2_resolve(&p->key, &now))
 		return false;
-	/* A confirmed pair's class is its confirmation's mark's, which the
-	 * bridge has no say in. */
-	now.rule.qos = p->rule.qos;
 	return now.in == p->in && now.out == p->out &&
 	       !memcmp(&now.rule, &p->rule, sizeof(now.rule));
 }
@@ -1603,10 +1483,10 @@ struct ft_l2_sweeping {
 	unsigned int kinds;
 };
 
-/* Dead, idle, or under a bridge hook this does not follow: out of hardware;
- * and under one it does, a pair not confirmed under the rules in force. Otherwise the
- * pair's counters are read, and a pair they moved for keeps its source
- * station's FDB entry fresh. */
+/* Dead, idle, or under an nftables bridge chain or a hook this does not
+ * follow: out of hardware; and under br_netfilter, a pair not confirmed under
+ * its settings in force. Otherwise the pair's counters are read, and a pair
+ * they moved for keeps its source station's FDB entry fresh. */
 static bool ft_l2_sweep_one(struct ft_l2_pair *p, const void *arg)
 {
 	const struct ft_l2_sweeping *sweep = arg;
@@ -1616,11 +1496,11 @@ static bool ft_l2_sweep_one(struct ft_l2_pair *p, const void *arg)
 	spin_lock_bh(&ft_l2_lock);
 	dead = p->dead;
 	spin_unlock_bh(&ft_l2_lock);
-	if (dead || (sweep->kinds & FT_BRIDGE_HOOK_OTHER) || READ_ONCE(ft_l2_stopping) ||
+	if (dead || (sweep->kinds & FT_L2_REFUSING) || READ_ONCE(ft_l2_stopping) ||
 	    atomic_read(&ft_invalid))
 		return true;
-	/* A pair made before the hooks came, or under rules since changed:
-	 * what it carries never passed them as they are. */
+	/* A pair made before br_netfilter came, or under settings since
+	 * changed: nothing showed that its frames meet no IP rule now. */
 	if (sweep->kinds && (!p->confirmed || p->ruleset.kinds != sweep->kinds ||
 			     !ft_l2_ruleset_same(&p->ruleset, &ft_l2_ruleset)))
 		return true;
@@ -1640,7 +1520,7 @@ static bool ft_l2_sweep_one(struct ft_l2_pair *p, const void *arg)
  * invalidation, a hook appear, or unload begin. */
 static bool ft_l2_live(unsigned int kinds)
 {
-	return !(kinds & FT_BRIDGE_HOOK_OTHER) && !READ_ONCE(ft_l2_stopping) &&
+	return !(kinds & FT_L2_REFUSING) && !READ_ONCE(ft_l2_stopping) &&
 	       !atomic_read(&ft_invalid) && READ_ONCE(ft_l2_enabled);
 }
 
@@ -1759,13 +1639,14 @@ static void ft_l2_workfn(struct work_struct *work)
 	unsigned int n = 0, i, retry = 0, kinds;
 	bool rtnl = false, again, live;
 
+	/* First: a change it finds forgets the observations made before it. */
+	ft_l2_ruleset_sync();
 	spin_lock_bh(&ft_l2_lock);
 	while (ft_l2_tail != ft_l2_head && n < ARRAY_SIZE(batch))
 		batch[n++] = ft_l2_ring[ft_l2_tail++ % FT_L2_RING];
 	again = ft_l2_tail != ft_l2_head;
 	spin_unlock_bh(&ft_l2_lock);
 
-	ft_l2_ruleset_sync();
 	cdx_ft_begin();
 	/* Before the sweep, which retires what the events marked. */
 	ft_l2_fdb_apply();
@@ -1973,13 +1854,15 @@ void ft_l2_status(struct seq_file *seq)
 }
 
 /* What the pairs have been through since load, among it how many
- * observations waited for a confirmation and how many ruleset changes took
- * pairs back: /proc/ask_flowtable/stats, without the transaction. */
+ * observations waited for a confirmation and how many changes to the bridge
+ * hooks or br_netfilter's settings took pairs back: /proc/ask_flowtable/stats,
+ * without the transaction. */
 void ft_l2_stats(struct seq_file *seq)
 {
 	ft_kv(seq, "l2_installs", READ_ONCE(ft_l2_installs));
 	ft_kv(seq, "l2_refused", READ_ONCE(ft_l2_refused));
 	ft_kv(seq, "l2_port_full", READ_ONCE(ft_l2_port_full));
+	ft_kv(seq, "l2_handed", READ_ONCE(ft_l2_handed));
 	ft_kv(seq, "l2_held", READ_ONCE(ft_l2_held));
 	ft_kv(seq, "l2_retired", READ_ONCE(ft_l2_retired));
 	ft_kv(seq, "l2_dropped", READ_ONCE(ft_l2_dropped));
@@ -2050,7 +1933,7 @@ int ft_l2_init(void)
 	ft_l2_confirm_recent = __alloc_percpu(FT_L2_SEEN * sizeof(*ft_l2_confirm_recent),
 					      __alignof__(*ft_l2_confirm_recent));
 	rc = ft_l2_recent && ft_l2_confirm_recent ?
-	     nf_register_net_hooks(&init_net, ft_l2_hook_ops, FT_L2_IP_CONFIRM) :
+	     nf_register_net_hooks(&init_net, ft_l2_hook_ops, ARRAY_SIZE(ft_l2_hook_ops)) :
 	     -ENOMEM;
 	if (rc) {
 		pr_warn("cdx flowtable: bridged unicast learner could not register its hooks (%d); bridged pairs stay in software\n",
@@ -2072,20 +1955,13 @@ void ft_l2_exit(void)
 	WRITE_ONCE(ft_l2_stopping, true);
 	if (READ_ONCE(ft_l2_hooked)) {
 		WRITE_ONCE(ft_l2_hooked, false);
-		nf_unregister_net_hooks(&init_net, ft_l2_hook_ops, FT_L2_IP_CONFIRM);
+		nf_unregister_net_hooks(&init_net, ft_l2_hook_ops, ARRAY_SIZE(ft_l2_hook_ops));
 	}
 	/* Unregistering waits for no frame inside a hook: every one that read
 	 * ft_l2_stopping clear, and so may queue the worker, is done after
 	 * this, and the cancel below is the last word. */
 	synchronize_net();
 	cancel_delayed_work_sync(&ft_l2_work);
-	/* The worker registers the IP ones, and registers none once
-	 * ft_l2_stopping is set; it is done. */
-	if (READ_ONCE(ft_l2_ip_hooked)) {
-		WRITE_ONCE(ft_l2_ip_hooked, false);
-		nf_unregister_net_hooks(&init_net, &ft_l2_hook_ops[FT_L2_IP_CONFIRM], 2);
-		synchronize_net();
-	}
 	free_percpu(ft_l2_recent);
 	free_percpu(ft_l2_confirm_recent);
 	ft_l2_recent = NULL;
