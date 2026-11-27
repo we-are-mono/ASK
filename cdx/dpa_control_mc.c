@@ -87,7 +87,7 @@ uint16_t  max_mc4grp_ids, max_mc6grp_ids;
  * members[] or list linkage -- helpers like ExternalHashTableFmPcdHcSync
  * sleep on FmPcdLock and can't be held under spinlock. Without an outer
  * lock, two mutators of the same group could TOCTOU each other's
- * pMcastGrpInfo pointer (ISSUES.md M10, M11). The flowtable transaction
+ * pMcastGrpInfo pointer (issues/M10.md, M11.md). The flowtable transaction
  * happens to serialize every current caller; this mutex makes the invariant
  * explicit and survives any future caller that runs from a kthread or
  * workqueue. */
@@ -151,7 +151,7 @@ static int mc_hcsync(void *td)
 }
 
 /* The pending-free quarantine this file used to own now lives in
- * cdx_ehash.c (ISSUES.md A80, generalized by A95) - every classifier
+ * cdx_ehash.c (issues/A80.md, generalized by A95) - every classifier
  * path needs the same backlog, and one successful sync on the single
  * LS1046A PCD is a barrier for all of them, so a per-file backlog would
  * be strictly worse. cdx_ehash_quarantine_entry() / _free_all() /
@@ -674,7 +674,7 @@ static void cdx_mcast_group_destroy(struct mcast_group_info *pMcastGrpInfo)
 		 * The classifier's own table entry is in the same
 		 * unlinked-but-unsynced state as the members; parking it, and
 		 * releasing its hw_ct wrapper, is cdx_ehash_delete_entry()'s
-		 * job (ISSUES.md A95). */
+		 * job (issues/A95.md). */
 		FreeMcastGrpID(pMcastGrpInfo->mctype, pMcastGrpInfo->grpid);
 		mc_quarantine_members(pMcastGrpInfo, td);
 	}

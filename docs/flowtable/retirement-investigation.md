@@ -5,9 +5,9 @@ conntrack that a newer flow on the same tuple already owns. The surviving flow
 then runs on a conntrack nothing can refresh, and it dies ninety seconds later,
 retiring the live flow. This is an upstream defect in `flow_offload_teardown`;
 no adapter code participates. See the [measured cause](#root-cause--2026-09-16)
-below and **A140** in [ISSUES.md](../../ISSUES.md).
+below and [**A140**](../../issues/A140.md).
 
-Tracked as **A140** in [ISSUES.md](../../ISSUES.md). This document records the
+Tracked as [**A140**](../../issues/A140.md). This document records the
 instrumentation, the measurements and — deliberately — the explanations that
 were eliminated, so the next person does not re-derive them.
 

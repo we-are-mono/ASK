@@ -269,7 +269,7 @@ def _netlink_send_failslab(
             # and the syscall consume counts via fail_page_alloc, and the
             # burn varies with the (COW-inherited) memory layout — which is
             # what made whole sweeps land short of the target allocator
-            # (ISSUES.md A70). Pin everything now so the interpreter takes
+            # (issues/A70.md). Pin everything now so the interpreter takes
             # no page faults after arming, and pre-resolve the bound
             # methods so the armed window is exactly send+recv.
             import ctypes
@@ -303,7 +303,7 @@ def _netlink_send_failslab(
             # (the injection tested nothing), residue == 0 means the fault
             # fired, anything between counts the eligible allocations seen.
             # This is the discriminator for the "sweep never reached the
-            # allocator" flake (ISSUES.md A70).
+            # allocator" flake (issues/A70.md).
             try:
                 fail_nth_residue = int(
                     Path("/proc/self/fail-nth").read_text().strip())

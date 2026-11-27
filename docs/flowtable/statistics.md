@@ -207,7 +207,7 @@ overhead exceeds it.
 Two things the driver counts were wrong or blind in ways this work had to
 settle before the folded numbers could mean anything.
 
-**A frame the software flowtable forwards was never counted** (ISSUES A159).
+**A frame the software flowtable forwards was never counted** (issue A159).
 `_dpa_rx()` in `drivers/net/ethernet/freescale/sdk_dpaa/dpaa_eth_sg.c` counted
 `rx_packets` and `rx_bytes` only when `netif_receive_skb()` returned something
 other than `NET_RX_DROP`. That return is not a drop report:

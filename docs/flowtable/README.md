@@ -222,7 +222,7 @@ contract that cannot express their behaviour, and all three are now delivered
 on that basis — each with its own control plane (the bridge's snooping and
 `ipmr`'s MFC, `xfrmdev_ops`, `ndo_fill_forward_path` on the tunnel netdevs),
 its own eligibility contract and its own hardware proof. MACVLAN remains
-out of scope because CMM never offloaded it either; `ISSUES.md` A38 is the
+out of scope because CMM never offloaded it either; A38 (`issues/A38.md`) is the
 record of that deferral.
 
 The durable direction is Linux ownership of networking state with a maintained

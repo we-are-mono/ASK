@@ -1320,7 +1320,7 @@ router-only delivery with no MDB, and the flood decision when no querier exists.
 Host regressions execute the snapshot with IPv6 enabled and disabled and run
 the routed worker through unchanged refreshes, listener changes, replacement
 failure, retry exhaustion/recovery and teardown with a timer rearm. The full
-host suite and KASAN image build are recorded in `ISSUES.md`.
+host suite and KASAN image build are recorded in `issues/A189.md`.
 
 DUT validation of the bridge/router semantics remains pending. The image was
 rebuilt, staged and booted for A158 below, but those plain VLAN-oif cases do not

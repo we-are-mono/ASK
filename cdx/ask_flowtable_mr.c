@@ -452,7 +452,7 @@ static int ft_mr_listener(struct net_device *port,
 	 * with carrier and every group's other port is its ingress, so two
 	 * tagged oifs on that port are the only way replication to several
 	 * listeners and the chain swap a join performs can be exercised there
-	 * at all (ISSUES.md A158). Two oifs with one framing and different
+	 * at all (issues/A158.md). Two oifs with one framing and different
 	 * addresses -- the port itself and a bridge over it given an address
 	 * of its own -- are two frames on the wire in Linux, and two here. */
 	*mtu = min(*mtu, path_mtu);

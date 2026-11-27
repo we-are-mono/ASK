@@ -28,7 +28,7 @@ EXTRA_OEMAKE += "CONFIG_ASK_XLAT_TEST=m"
 #   CDX_DEBUG_KEY_ZEROING    - cdx_dpa_ipsec.c freed-key snapshot;
 #                              see tools/tests/ipsec_key_zeroing.py
 #   CDX_DEBUG_MC_HCSYNC_FAIL - dpa_control_mc.c HC-sync fault injection;
-#                              no flowtable-mode driver yet (ISSUES.md A193)
+#                              no flowtable-mode driver yet (issues/A193.md)
 #   CDX_DEBUG_DPA_INIT      - startup acquisition fault injection;
 #                              see tools/startup_tests/dpa_init.py
 #   CDX_DEBUG_SPLIT_KEY_FAIL - cdx_dpa_ipsec.c split-key job fault
@@ -41,7 +41,7 @@ EXTRA_OEMAKE += "CFG_FLAGS='-DCDX_DEBUG_KEY_ZEROING=1 -DCDX_DEBUG_MC_HCSYNC_FAIL
 # Silence the [buildpaths] QA warning on the split kernel-module sub-packages.
 # Under KASAN, cdx.ko and ask_flowtable.ko embed TMPDIR-prefixed header paths
 # in their .rodata: GCC's ASan global metadata records each instrumented
-# global's source file raw, and no -f*-prefix-map reaches it (ISSUES.md A326).
+# global's source file raw, and no -f*-prefix-map reaches it (issues/A326.md).
 # The paths only appear in KASAN reports; no runtime or ABI impact.
 #
 # Package name format comes from kernel-module-split.bbclass:

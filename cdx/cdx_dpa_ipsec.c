@@ -724,8 +724,8 @@ int cdx_ipsec_delete_fp_entry(PSAEntry pSA)
 		/* The table entry and its hw_ct belong to
 		 * cdx_ehash_delete_entry() on every arm of the DeleteKey
 		 * contract, so the teardown below runs unconditionally instead
-		 * of bailing out with the entry still owned by nobody (ISSUES.md
-		 * A95), and the SA lets go of both: after a failed delete the
+		 * of bailing out with the entry still owned by nobody
+		 * (issues/A95.md), and the SA lets go of both: after a failed delete the
 		 * hw_ct is CDX's record of the key, which this SA no longer
 		 * owns.
 		 *
@@ -1168,7 +1168,7 @@ static inline void save_sa_state_in_external_mem(PSAEntry sa)
 	 * both in one store. Applies to every cipher: the legacy stats-only
 	 * store left CBC/CCM/CTR refetches unordered, measured as ~840 TCP
 	 * retransmits per 10 s at 2.37 Gbit/s on CBC+HMAC where GCM with
-	 * this store shows ~20 (ISSUES.md N19). */
+	 * this store shows ~20 (issues/N19.md). */
 	off_w = 1;
 	len_w = stats_offset / 4 - 1 + CDX_DPA_IPSEC_STATS_LEN;
 
@@ -1832,7 +1832,7 @@ int  cdx_ipsec_create_shareddescriptor(PSAEntry sa, uint32_t bytes_to_copy)
 	/* The KEY commands embedded above reference these bus addresses on
 	 * every SEC job — keep the mappings alive for the SA lifetime
 	 * instead of unmapping here (DMA-API use-after-unmap otherwise;
-	 * ISSUES.md N18). Released in cdx_ipsec_sec_sa_context_free(). */
+	 * issues/N18.md). Released in cdx_ipsec_sec_sa_context_free(). */
 	psec_sa_context->crypto_key_dma = crypto_key_dma;
 	psec_sa_context->auth_key_dma = auth_key_dma;
 	/* Flush the CPU-cached writes to sec_desc (preheader, PDB,

@@ -119,8 +119,8 @@ not substitute for a long-duration soak or capacity proofs for future features.
 An unpaced simultaneous restart after full route retirement loses UDP during
 readmission; see the [development evidence](history/capacity.md#development-failures-and-link-observations).
 Lossless recovery under that burst is outside the accepted paced workload, and
-the loss is the software path's capacity rather than admission's (**A139** in
-[ISSUES.md](../../ISSUES.md)). Measured on the KASAN image with the CPU's
+the loss is the software path's capacity rather than admission's
+([**A139**](../../issues/A139.md)). Measured on the KASAN image with the CPU's
 receive queues at half the port's pool share: restarting all 16,384
 connections at once lost about 7% of UDP exchanges with offload, mostly in the
 first two seconds, and 14% with it off; 32,768 directions were back in

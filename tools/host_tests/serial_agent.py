@@ -72,7 +72,7 @@ def test_corruption_and_lost_final_ack_do_not_repeat_an_operation():
 def test_a_peer_stalled_for_several_retransmits_still_gets_the_message():
     """A peer that stops acknowledging for a while is retransmitted to, not
     given up on: a full-table route drain stalls the DUT's agent for ~14 s
-    (ISSUES.md A327), and a sender that gave up there took the agent, and
+    (issues/A327.md), and a sender that gave up there took the agent, and
     every test after it, down with it. Ten retransmit intervals here."""
     left, right = socket.socketpair()
     for sock in (left, right):

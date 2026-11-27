@@ -93,7 +93,7 @@ MODULES_MODULE_SYMVERS_LOCATION = "."
 SSTATE_SKIP_CREATION = "1"
 
 # Under KASAN, GCC's ASan global metadata records each instrumented global's
-# source file raw, TMPDIR-prefixed, past any -f*-prefix-map (ISSUES.md A326);
+# source file raw, TMPDIR-prefixed, past any -f*-prefix-map (issues/A326.md);
 # as for cdx, the paths only appear in KASAN reports.
 INSANE_SKIP:kernel-module-mlan-${KERNEL_VERSION} += "buildpaths"
 INSANE_SKIP:kernel-module-moal-${KERNEL_VERSION} += "buildpaths"

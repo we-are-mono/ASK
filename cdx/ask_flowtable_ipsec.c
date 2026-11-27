@@ -1364,7 +1364,7 @@ static int ft_ipsec_next_hop(struct xfrm_state *x,
  * route is also the one strict reverse-path filtering asks of the peer's
  * frames. An uplink reached only by a mark is therefore refused here, and a
  * source rule for the local address (`ip rule from <address> lookup <table>`)
- * is what lets this lookup see it (docs/flowtable/ipsec.md; ISSUES.md A235).
+ * is what lets this lookup see it (docs/flowtable/ipsec.md; issues/A235.md).
  */
 static int ft_ipsec_peer_on_port(struct xfrm_state *x,
 				 struct netlink_ext_ack *extack)

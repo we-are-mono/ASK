@@ -304,7 +304,7 @@ static void dpa_ipsec_fd_drop(const struct qm_fd *fd)
  *
  * QMan rejects a software enqueue -- the to-SEC group full, or the FQ retired
  * or out of service -- and the rejected FD is delivered here, to be given back
- * (ISSUES.md A24). A full group is SEC behind what it is offered, which the
+ * (issues/A24.md). A full group is SEC behind what it is offered, which the
  * ports' own enqueues meet as well, and is only counted
  * (cdx_dpa_ipsec_input_refused()); anything else is counted with a rate-gated
  * dmesg line, so a wedge is observable.

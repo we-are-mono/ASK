@@ -442,7 +442,7 @@ void cdx_deinit_frag_module(void);
 
 int hw_ct_get_active(struct hw_ct *ct);
 
-/* External-hash entry disposition (ISSUES.md A95; implemented in
+/* External-hash entry disposition (issues/A95.md; implemented in
  * cdx_ehash.c, where the full rationale lives).
  *
  * Every path that removes a key from an FMAN external hash table must go

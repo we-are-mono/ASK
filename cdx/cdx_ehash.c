@@ -470,8 +470,8 @@ int hw_ct_get_active(struct hw_ct *ct)
 	return (stats.flags & STATS_VALID) ? 0 : -ENODATA;
 }
 
-/* Pending-free quarantine for external-hash table entries (ISSUES.md
- * A80, generalized to every classifier path by A95).
+/* Pending-free quarantine for external-hash table entries (issues/A80.md,
+ * generalized to every classifier path by A95).
  *
  * A table entry leaves a live FMAN chain destructively and before any
  * barrier - either inside ExternalHashTableDeleteKey() or, for
@@ -942,7 +942,7 @@ int cdx_ehash_delete_entry(struct hw_ct *ct)
  * wrapper's, belong to cdx_ehash_delete_entry() on every arm; the entry lets
  * go of the wrapper whatever happened. Keeping it reachable past a failed
  * delete bought nothing and once let a later release free an already-disposed
- * handle (ISSUES.md A95). */
+ * handle (issues/A95.md). */
 int delete_entry_from_classif_table(PCtEntry entry)
 {
 	int rc;

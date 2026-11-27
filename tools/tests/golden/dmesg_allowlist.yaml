@@ -2,7 +2,7 @@
 #
 # Required fields per entry:
 #   pattern  - Python regex matched against each candidate splat line
-#   reason   - one-line justification; reference an ISSUES.md tag if applicable
+#   reason   - one-line justification; cite the issue (issues/<id>.md) if applicable
 #   expires  - YYYY-MM-DD; entries past their expiry fail at session-start
 #              and force re-review (see _dmesg_allowlist.py)
 #

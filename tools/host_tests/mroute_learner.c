@@ -1402,7 +1402,7 @@ int main(void)
      * way -- and so does the bench, which is the only place it can be
      * measured: the rig has one LAN port with carrier and every group's other
      * port is its ingress, so two tagged oifs on it are the only route to
-     * multi-listener replication and the chain swap (ISSUES.md A158). */
+     * multi-listener replication and the chain swap (issues/A158.md). */
     reset();
     g = group4(&MFC, ip4(10, 0, 0, 52), ip4(239, 8, 1, 5), 0);
     vif_set(AF_INET, 0, &WAN, 0);

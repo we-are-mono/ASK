@@ -393,7 +393,7 @@ async def _dial(console, lower, ipv6=False, demand=False):
     # One long shell loop rather than Python-side polling: a single console
     # round-trip is robust against kernel log noise arriving mid-stream, and
     # the ppp_generic lockdep warning fires on the first PPPIOCNEWUNIT of a
-    # boot (ISSUES.md A13) right where a tight polling loop would read.
+    # boot (issues/A13.md) right where a tight polling loop would read.
     # On demand the unit is addressed from the start, with pppd's stand-in
     # 10.64.64.64 + unit, so what says the session is up is a session in
     # /proc/net/pppoe and the address IPCP replaced the stand-in with; the

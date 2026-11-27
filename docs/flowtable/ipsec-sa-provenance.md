@@ -115,7 +115,7 @@ extraction**:
 2. Oversized IPv6-in-ESP fragmentation produces an incorrect ICV.
 
 The A276 investigation (the revert commit `cdx: revert per-SA offline-port
-classification` and ISSUES.md A276) found that direct-DONE miss steering and CC-removal
+classification` and issues/A276.md) found that direct-DONE miss steering and CC-removal
 experiments did *not* remove the wedge, while removing the FQID extraction did. This is
 sufficient to reject blindly restoring `11aa150`.
 
@@ -230,7 +230,7 @@ withdraw dependents and stop new admission -> prove classifier unlink + SEC comp
 queue retirement before releasing/recycling. Overlapping rekey SAs need distinct
 identities (sharing reqid/peer/SPI/handle does not justify reuse). Failed unlink must
 retain identity + reachable resources with fail-stop/quiescence if a revoked entry could
-still be hit — this is the same retirement gap ISSUES.md tracks for IPsec roots, and it
+still be hit — this is the same retirement gap the issue log tracks for IPsec roots, and it
 must be fixed in the implementation, not bypassed with a new allocator. Define wrap
 behaviour; refuse unsafe reuse.
 

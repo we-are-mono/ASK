@@ -56,7 +56,7 @@ from nowhere in `cdx/`, so the `FPP_CMD_MACVLAN_ENTRY` that
 are sender-side code for a command the hardware layer does not implement, and
 there is no capability here to replace.
 
-`ISSUES.md` A38 deferred it on 2026-09-11 and the reasoning stands unchanged;
+A38 (`issues/A38.md`) deferred it on 2026-09-11 and the reasoning stands unchanged;
 the product owner has since confirmed there is no MACVLAN use case. A38 remains
 open as the record of that deferral.
 
@@ -159,7 +159,7 @@ FMC-emitted parser says. So `cdx_sp.xml` describes the compiled soft parser and
 not the classifier's reachable behaviour, and any future increment that reasons
 from it about what the hardware can match must measure before it believes —
 the cost of not measuring here would have been an increment scoped to half its
-real capability. (`ISSUES.md` A12 closed this question in the other direction
+real capability. (A12, `issues/A12.md`, closed this question in the other direction
 and the measurement vindicates it.)
 
 **The second is that a session drop retires selectively, through the route.**

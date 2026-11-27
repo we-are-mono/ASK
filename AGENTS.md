@@ -64,7 +64,7 @@ they conflict with modern kernel APIs or clean design, prefer the modern approac
   and first principles before fixing. After fixing, a second independent review signs
   off that it addresses the root cause, preserves other call-site invariants and opens
   no new path to the same class of bug. Adjacent pre-existing issues the review finds:
-  fix small obvious ones in place; otherwise file an ISSUES.md entry (where, why it
+  fix small obvious ones in place; otherwise file an issue (`issues/`: where, why it
   matters).
 
 ## Build & deploy
@@ -193,13 +193,18 @@ they conflict with modern kernel APIs or clean design, prefer the modern approac
 - **Never amend pushed commits** (new commit instead); amend/soft-reset is fine on
   unpushed work. Commit **once an investigation concludes**, not per step.
 
-## ISSUES.md
+## Issues
 
-- **Closed entries are 1-2 lines, hard cap:** what it was + the verdict + the commit
-  ref (`_hash_`). All mechanism, proof and validation detail lives in the commit; if a
-  close seems to need a third line, that goes in the commit message.
-- Open entries keep their full actionable body.
-- Commit the ISSUES.md update **in the same commit as the fix**, never a follow-up.
+- **One file per issue, `issues/A<n>.md`:** front matter (`id`, `status` open | closed |
+  wontfix, `title`: what is or was wrong), then the body; `issues/README.md` has the
+  format. A new issue takes `tools/issues.py next`; a number is never reused.
+- **Closed entries are 1-2 lines, hard cap:** the verdict + the commit ref
+  (`(_:/^<subject prefix>/_)`), under the title. All mechanism, proof and validation
+  detail lives in the commit; if a close seems to need a third line, that goes in the
+  commit message.
+- Open entries keep their full actionable body (Where / Why it matters / Next).
+- Change the issue's file **in the same commit as the fix**, never a follow-up.
+  `tools/issues.py check` (in the host suite too) validates the log.
 
 ## Testing
 

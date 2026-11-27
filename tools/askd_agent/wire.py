@@ -37,7 +37,7 @@ class Channel:
     """
 
     # Thirty seconds of retransmits before a peer is given up on: a full-table
-    # route drain stalls the DUT's agent for ~14 s (ISSUES.md A327), and a
+    # route drain stalls the DUT's agent for ~14 s (issues/A327.md), and a
     # sender that gives up there takes the session, and every test after it,
     # down with it. Retransmitting is safe; the receiver drops duplicates.
     def __init__(self, read, write, *, ack_timeout=2, attempts=15):

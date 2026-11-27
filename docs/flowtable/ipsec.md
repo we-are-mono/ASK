@@ -229,7 +229,7 @@ live flows onto a rekeyed SA (`cmm/src/module_ipsec.c:545`,
 `cmmUpdateFlowsWithNewSAInfo`). This is not a gap under the flowtable: an SA
 change is a dependency change, and the adapter already has selective
 retirement for exactly that shape — retire the generations that depend on the
-old SA, let fresh traffic readmit against the new one. ISSUES A15 settled that
+old SA, let fresh traffic readmit against the new one. Issue A15 settled that
 no resync is needed and that blackout-window losses are recovered by an xfrm
 flush. So the field is dropped rather than reimplemented.
 
@@ -1818,7 +1818,7 @@ the DUT's SAs are in hardware. That ceiling is identical on both sides of the
 comparison, which is what makes the DUT's own cost the thing being measured.
 
 A DUT reset was observed once during a UDP variant of this bench under the
-legacy owner, with no console logger attached and nothing captured. ISSUES A155
+legacy owner, with no console logger attached and nothing captured. Issue A155
 was closed as wontfix on 2026-09-21 because CMM is being retired; its root cause
 remains unconfirmed.
 

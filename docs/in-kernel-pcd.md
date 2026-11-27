@@ -313,5 +313,5 @@ dropped, and are counted: the BMI counts each in the port's filter counter
 less the MAC's bad frames it also holds, into the port's `rx_dropped`
 alongside the enqueue's discards (`ip -s link`; flowtable/statistics.md).
 The IPsec submit bounds what SEC may keep ahead of a transport SA's ESP by
-the same reach (`DPA_IPSEC_PARSE_REACH`, ISSUES A366/A367); a change to the
+the same reach (`DPA_IPSEC_PARSE_REACH`, issues A366/A367); a change to the
 DTS `buffer-layout` has to change it too.

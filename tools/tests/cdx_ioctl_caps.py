@@ -1,6 +1,6 @@
 """G1 + G2: /dev/cdx_ctrl capability gate + single-open race fix.
 
-G1 (ISSUES.md): cdx_ctrl_ioctl lacked a CAP_NET_ADMIN check; any open
+G1 (issues/G1.md): cdx_ctrl_ioctl lacked a CAP_NET_ADMIN check; any open
 with mode 0660 could reconfigure the DPAA datapath. Fix added
 `if (!capable(CAP_NET_ADMIN)) return -EPERM` at dispatch.
 

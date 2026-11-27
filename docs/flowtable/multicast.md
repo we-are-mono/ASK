@@ -37,7 +37,7 @@ match, because the mask would change the hash.
 `MC4Command.src_addr_mask` and `MC6Command.src_mask_len` exist in
 `cdx/dpa_control_mc.h` and are read nowhere in the tree. They are not an
 unexercised capability; they are a field NXP declared on the wire and never
-wired to anything, and could not have been. `ISSUES.md` should not carry them
+wired to anything, and could not have been. The issue log should not carry them
 as a gap — there is no hardware behind them to reach.
 
 The bench already proved this the expensive way. Commit `73144ff` records a
@@ -80,13 +80,13 @@ five files and 1,986 lines of it —
 `test_mcast_replication.py`, `test_mcast_pagination.py`,
 `test_mcast_concurrent.py`, `test_mcast_failslab.py` and
 `test_mcast_hcsync_quarantine.py` — and `cb8fc27` ("cdx,fman: fix IPv4
-multicast offload", `ISSUES.md` M15) fixed the hardware path that makes them
+multicast offload", `issues/M15.md`) fixed the hardware path that makes them
 pass. `test_mcast_replication.py` asserts *exactly one* replicated frame at
 each of three listeners for a single injected frame, which discriminates
 between drop, correct replication and double replication.
 
 So hardware replication is a measured behaviour rather than a hope, and the
-`ISSUES.md` M-series entries are its scar tissue. What is missing is only a
+M-series issues (`issues/M*.md`) are its scar tissue. What is missing is only a
 learner.
 
 **But the encoder is unreachable in this ownership mode, and not for the reason
