@@ -17,7 +17,8 @@ more tunnels either that or about twice it, as their receiving CPUs coincide
 or not. The same image's software path moved 39-77 Mbit/s through one
 tunnel. FLOOR sits a quarter below the lowest sample and six times above the
 software path, and is met by the best of up to SAMPLES runs; the proof must
-hold in every run.
+hold in every run. A run whose download an overrun receive path starved
+(Starved) counts as no sample.
 
 A run saturates the DUT's CPUs, and its console answered only once a run had
 ended, so every DUT counter is read at idle, before and after a run.
@@ -287,9 +288,26 @@ async def wg_rig(target_agent, aiohttp_session, lan, splat_window, request):
         assert not failures, ("fixture restoration failed", failures)
 
 
+class Starved(Exception):
+    """A sample in which some tunnel's download moved too few frames for the
+    counters to prove it offloaded while frames for it were lost on the way
+    in, every other check having held.
+
+    Four tunnels both ways overrun the DUT's receive path on the KASAN image
+    (2026-11-28): WireGuard opens on the CPU, and in one such run, on a boot
+    that had already run the full suite, the WAN port dropped a fifth of what
+    it received (113,532 of 557,611 frames, at the port and on the way to the
+    CPU, ahead of cdx). Lost ciphertext collapses a download's window while
+    the uploads lose only acknowledgements, so a download moved a few
+    megabytes in one sample and tens in the next. Such a sample proves
+    nothing either way; another is drawn."""
+
+
 async def _sample(r, direction, record):
     """One run of every tunnel at once into `record`, which keeps what it
-    collected when it fails. Returns the rate over every tunnel and direction."""
+    collected when it fails. Returns the rate over every tunnel and direction;
+    raises Starved, once every other check has held, if a download that lost
+    frames on the way in moved too little to judge."""
     streams = max(2, 4 // r.tunnels)
     flag = {"upload": [], "download": ["-R"], "bidir": ["--bidir"]}[direction]
     servers = []
@@ -348,6 +366,7 @@ print(json.dumps(reports))
     # Each stream, each way iperf3 opens them, and its control connection.
     allowance = PREADMISSION * (streams * (2 if direction == "bidir" else 1) + 1)
     record["tunnels"] = []
+    record["starved"] = starved = []
     for i in range(r.tunnels):
         dev = f"wgt{i}"
         up, down = received(record["servers"][i]["report"]), received(record["clients"][i]["report"])
@@ -357,13 +376,6 @@ print(json.dumps(reports))
         wan = {name: after["wan"][dev][name] - before["wan"][dev][name] for name in DEVICE_COUNTERS}
         record["tunnels"].append({"device": dev, "upload": up, "download": down, "counters": delta,
                                   "wan_frames": wan})
-        for flow, wanted in ((up, direction != "download"), (down, direction != "upload")):
-            if wanted:
-                # More frames than the allowance below lets escape cdx, so a
-                # direction left in software, behind the other's
-                # acknowledgements, could not hide in it. A tunnel starved by
-                # the others still moves several times this.
-                assert flow["bytes"] > allowance * INNER_MTU, (f"{dev} hardly moved", flow, allowance)
         dut = {name: after["dut_frames"][dev][name] - before["dut_frames"][dev][name]
                for name in DEVICE_COUNTERS}
         peers = {end: [after[end][dev][k] - before[end][dev][k] for k in (0, 1)]
@@ -372,7 +384,21 @@ print(json.dumps(reports))
         # under load ahead of cdx -- its queues share one bounded congestion
         # group, and four tunnels each way overrun it in a full suite (31% of
         # one tunnel's) -- which the transfer's rate pays for, not escaped.
-        record["tunnels"][-1].update(device_counters=dut, peer_bytes=peers, dropped_in=wan["tx"] - dut["rx"])
+        dropped_in = wan["tx"] - dut["rx"]
+        record["tunnels"][-1].update(device_counters=dut, peer_bytes=peers, dropped_in=dropped_in)
+        for way, flow, wanted in (("upload", up, direction != "download"),
+                                  ("download", down, direction != "upload")):
+            # More frames than the allowance below lets escape cdx, so a
+            # direction left in software, behind the other's acknowledgements,
+            # could not hide in it. Fewer, and the counters prove nothing: a
+            # download that lost frames on the way in was overrun (Starved);
+            # anything else that moved so little failed.
+            if not wanted or flow["bytes"] > allowance * INNER_MTU:
+                continue
+            assert way == "download" and dropped_in > 0, (f"{dev} hardly moved", way, flow, allowance,
+                                                          dropped_in)
+            starved.append({"device": dev, "direction": way, "flow": flow, "allowance": allowance,
+                            "dropped_in": dropped_in})
         # Out, every frame the WAN host's end received was sealed and counted
         # on the device; in, every frame the DUT's WireGuard got came through
         # cdx's steer, which forwarded it, and the device counted each one.
@@ -408,6 +434,8 @@ print(json.dumps(reports))
         assert state["invalidated"] == state["fatal"] == state["quarantine"] == 0, state
         assert state["wg_devs"] == r.tunnels, state
     assert after["state"]["errors"] == before["state"]["errors"], "the adapter counted an error"
+    if starved:
+        raise Starved(starved)
     return total
 
 
@@ -415,17 +443,22 @@ print(json.dumps(reports))
 @pytest.mark.parametrize("wg_rig", [1, 2, 4], ids=["1T", "2T", "4T"], indirect=True)
 async def test_rate(wg_rig, direction):
     r = wg_rig
-    samples = []
+    samples, starved = [], []
     for attempt in range(SAMPLES):
         record = {}
         try:
             samples.append(await _sample(r, direction, record))
+        except Starved as error:
+            starved.append(error.args[0])
+            continue
         finally:
             r.record(f"wireguard-{r.tunnels}T-{direction}-{attempt}", record)
         if samples[-1] >= FLOOR:
             break
-    r.record(f"wireguard-{r.tunnels}T-{direction}", {"floor": FLOOR, "samples": samples})
-    assert max(samples) >= FLOOR, (samples, FLOOR)
+    r.record(f"wireguard-{r.tunnels}T-{direction}",
+             {"floor": FLOOR, "samples": samples, "starved": starved})
+    assert samples, ("every sample left a download too few frames to judge", starved)
+    assert max(samples) >= FLOOR, (samples, FLOOR, starved)
 
 
 # Well under what the kernel's own WireGuard carries on the debug kernel
