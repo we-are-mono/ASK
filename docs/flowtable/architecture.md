@@ -215,7 +215,23 @@ the zero payload fails the receiver's checksum. An IPv6 TCP direction has no
 DF to fall back on: it rests on the uplink's MSS clamp alone, and a segment
 over it from a host that ignores the clamp is lost. That clamp is the one
 thing an integration owes the bound (OpenWrt's `mtu_fix` on the WAN zone, on
-by default). A refused direction stays on the software flowtable path, where
+by default). Into a CPU egress, a WireGuard device or a Wi-Fi VAP, the entry
+fragments nothing (`FRAG_DISABLE`, `create_enque_hm()`): the fragmenter's
+buffers would wait in queues the CPU drains, bounded in frames rather than in
+that pool's 512 buffers, and a slow drain would hold the pool from SEC's
+outer packets (A455). An IPv4 segment above the device's MTU with DF goes to
+Linux from the entry's DF check, as through a port; one without reaches the
+CPU whole, in the Ethernet buffer those queues budget, and is fragmented
+there as `ip_do_fragment()` fragments one Linux forwards
+(`cdx_cpu_egress_xmit()`), WireGuard then sealing each fragment as it seals
+Linux's own. The CPU knows only the device's MTU, so such a direction keeps
+the exemption only while its path's MTU is the device's own; through a
+narrower route it stays in software. An IPv6 segment would reach the CPU
+whole as well, nothing in the classifier handing it to Linux on its size, and
+only Linux can answer it with the Packet Too Big its sender needs, from the
+packet as it arrived: an IPv6 direction into a CPU egress gets no exemption,
+and is carried only while nothing larger than its MTU can arrive. WireGuard
+loses little by it, its seal taking IPv4 alone. A refused direction stays on the software flowtable path, where
 `ip_forward()` fragments correctly and `ip6_forward()` sends Packet Too Big;
 the reverse direction is admitted on its own. Equal MTUs, the ordinary
 Ethernet WAN, are unaffected. A smaller upstream is where it shows: IPv6 UDP
@@ -298,7 +314,8 @@ any CPU egress on an offline port (`create_enque_hm()`), and UDP into a
 WireGuard device smaller than what arrives stays in software until a seal path
 budgeted per source pool exists: refused by the walk whether or not an xfrm
 policy is configured, and before RTNL when none is. A receive port's own entry into
-WireGuard or a VAP is unchanged.
+WireGuard or a VAP enqueues the frame in the Ethernet buffer it arrived in, and
+fragments nothing (above).
 
 An IPv4 direction into an SA is exempt because its entry is bounded
 differently; an IPv6 one is not, because out of SEC the offline port would

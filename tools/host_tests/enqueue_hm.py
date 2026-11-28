@@ -1,7 +1,7 @@
 """The enqueue opcode an entry hands a CPU egress, a WireGuard seal queue or a
-Wi-Fi VAP's forwarding queue: kept on a receive port, refused on an offline
-port. Compiled from create_enque_hm() (cdx/cdx_ehash.c) and the WireGuard arm
-of the egress lookups (cdx/devman.c)."""
+Wi-Fi VAP's forwarding queue: kept on a receive port, with fragmenting off
+(A455), and refused on an offline port. Compiled from create_enque_hm()
+(cdx/cdx_ehash.c) and the WireGuard arm of the egress lookups (cdx/devman.c)."""
 
 from ask_orch import kernel_line
 from ask_orch.process import run_process

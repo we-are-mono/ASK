@@ -337,7 +337,9 @@ struct net_device_path_stack { int num_paths; struct net_device_path path[5]; };
 struct net_device_ops {
     int (*ndo_fill_forward_path)(struct net_device_path_ctx *ctx, struct net_device_path *path);
 };
-struct net_device { int ifindex, refs, mtu, ip6_mtu; u8 dev_addr[6]; struct net *net; bool carrier_lost, down;
+/* The MTU unsigned, as the kernel's is; the IPv6 one as inet6_dev keeps it. */
+struct net_device { int ifindex, refs; unsigned int mtu; int ip6_mtu; u8 dev_addr[6]; struct net *net;
+                    bool carrier_lost, down;
                     unsigned short type; unsigned char addr_len; void *priv;
                     const struct net_device_ops *netdev_ops;
                     const struct rtnl_link_ops *rtnl_link_ops;
@@ -352,7 +354,7 @@ struct net_device { int ifindex, refs, mtu, ip6_mtu; u8 dev_addr[6]; struct net 
 struct inet6_dev { struct { int mtu6; } cnf; };
 static struct inet6_dev inet6_view;
 static struct inet6_dev *__in6_dev_get(const struct net_device *d)
-{ inet6_view.cnf.mtu6 = d->ip6_mtu ? d->ip6_mtu : d->mtu; return &inet6_view; }
+{ inet6_view.cnf.mtu6 = d->ip6_mtu ? d->ip6_mtu : (int)d->mtu; return &inet6_view; }
 #define rcu_read_lock() do { } while (0)
 #define rcu_read_unlock() do { } while (0)
 /* Devices are told apart by pointer here, never by name; the production
@@ -9509,6 +9511,84 @@ static void test_detour_egress(void)
     ipsec_sa = ipsec_in_sa = 0;
 }
 
+/* The WireGuard fixture over IPv6. */
+static void wg6_fixture(void)
+{
+    fixture6();
+    tcp_flow();
+    vap_dev = &out;
+    out.type = ARPHRD_NONE;
+    out.rtnl_link_ops = &wireguard_link;
+    memset(out.dev_addr, 0, ETH_ALEN);
+    out.mtu = cls.nf_mtu = 1420;
+    source_mac(&out);
+    zero_ethernet_dest();
+}
+
+/* A TCP direction into a CPU egress -- a WireGuard device, a Wi-Fi VAP --
+ * smaller than what may arrive. Its entry fragments nothing (create_enque_hm(),
+ * A455), so what is larger than its MTU reaches the CPU whole unless the
+ * entry hands it to Linux first. IPv4 with DF it does (PREEMPT_DFBIT_HONOR);
+ * IPv4 without DF the CPU fragments as Linux forwards it, at the device's MTU
+ * (cdx_cpu_egress_xmit()), knowing nothing of the route's, so the exemption
+ * holds only while the direction's MTU is the device's own; a narrower route
+ * keeps it in software, where Linux fragments to the route. IPv6 nothing hands
+ * to Linux on size, and only Linux may answer it, with Packet Too Big: an IPv6
+ * direction is held to the bound, carried only while nothing larger than its
+ * MTU can arrive. A DPAA port's entry fragments IPv4 to the route's MTU
+ * itself, and keeps the exemption. */
+static void test_cpu_egress_tcp_mtu(void)
+{
+    struct cdx_ft_rule decoded;
+
+    /* WireGuard at 1420 from the 1500-byte LAN port, and from a jumbo one. */
+    wg_fixture();
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.mtu == 1420);
+    wg_fixture(); in.mtu = 9000;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.mtu == 1420);
+    in.mtu = 1500;
+    /* A route narrower than the device: software. */
+    wg_fixture(); cls.nf_mtu = 1400;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    /* Unless what arrives fits it, which needs no exemption. */
+    wg_fixture(); out.mtu = 1600; cls.nf_mtu = 1500;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.mtu == 1500);
+    /* IPv6 into the 1420-byte device from a 1500-byte port: software, for
+     * Linux's Packet Too Big, and certain before RTNL, a WireGuard device
+     * being its route's own. Into one that carries what arrives: carried. */
+    wg6_fixture();
+    assert(ft_mtu_refused(&cls, binding.dev));
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    wg6_fixture(); out.mtu = cls.nf_mtu = 1500;
+    assert(!ft_mtu_refused(&cls, binding.dev));
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.mtu == 1500);
+    /* IPv4 TCP is never refused before RTNL. */
+    wg_fixture();
+    assert(!ft_mtu_refused(&cls, binding.dev));
+    wg_unfixture();
+
+    /* A VAP the same. IPv4: at its MTU from a jumbo port, not through a
+     * narrower route. IPv6: not from a jumbo port, from a standard one into
+     * its 1500 bytes. */
+    fixture(); tcp_flow(); vap_dev = &out; in.mtu = 9000;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.mtu == 1500);
+    fixture(); tcp_flow(); vap_dev = &out; cls.nf_mtu = 1400;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    fixture6(); tcp_flow(); vap_dev = &out; in.mtu = 9000;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    fixture6(); tcp_flow(); vap_dev = &out;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.mtu == 1500);
+    vap_dev = NULL;
+
+    /* A DPAA port keeps the exemption through a narrower route, and from a
+     * jumbo port for IPv6 as before. */
+    tcp_fixture(); cls.nf_mtu = 1400;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.mtu == 1400);
+    fixture6(); tcp_flow(); in.mtu = 9000;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.mtu == 1500);
+    in.mtu = out.mtu = 1500;
+}
+
 static void test_device_dependencies(void)
 {
     struct net other_net;
@@ -12362,6 +12442,7 @@ int main(void)
     test_pppoe_session_ended();
     test_wireguard_egress();
     test_detour_egress();
+    test_cpu_egress_tcp_mtu();
     test_tunnel();
     test_tunnel_stats();
     test_snat();

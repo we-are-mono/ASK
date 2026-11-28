@@ -21,6 +21,7 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include "linux/netdevice.h"
+#include <net/ip.h>
 #include "portdefs.h"
 #include "dpaa_eth.h"
 #include "dpaa_eth_common.h"
@@ -119,7 +120,9 @@ extern void *FmMurambaseAddr;
  * the buffers' device from (get_phys_port_poolinfo_bysize()). With
  * FSL_DPAA_ETH_JUMBO_FRAME that is about
  * 10 KiB, where 2048 buffers would hold 21 MB. A buffer is held from the
- * fragmenting enqueue until its port has sent it, and what reaches the
+ * fragmenting enqueue until its port has sent it -- a DPAA port, never a
+ * queue the CPU drains, whose entries fragment nothing (create_enque_hm())
+ * -- and what reaches the
  * fragmenter is, by admission, almost only SEC's output: an ESP packet a path
  * cannot carry whole, queued on its port's queues for SEC's frames, which hold
  * IPSEC_EGRESS_FRAMES of them. A standard frame costs one buffer more, so 512
@@ -175,11 +178,6 @@ typedef struct cdx_frag_info_s
 
 cdx_frag_info_t  		frag_info_g;
 cdx_dscp_fq_map_fp_t		dscp_fq_map_ff_g;
-
-struct dpa_bp* get_frag_bp(void)
-{
-	return (frag_info_g.frag_bufpool);
-}
 
 /*
  * This function returns the muRam address of dscp fqid mapping.
@@ -3131,6 +3129,16 @@ static int create_enque_hm(struct ins_entry_info *info)
 	/* Nor into the offline port, which fragments it whole. */
 	if (info->detour == CDX_DETOUR_REDIRECT)
 		word |= FRAG_DISABLE;
+	/* Nor at a CPU egress, a WireGuard seal queue or a VAP's: every fragment
+	 * after the first would be in a buffer of the fragmenter's pool, waiting
+	 * in queues the CPU drains, which bound frames, not that pool's buffers,
+	 * so a drain slower than the arrivals would hold all of them from every
+	 * other direction the fragmenter serves (A455). The frame goes whole, in
+	 * the Ethernet buffer it arrived in, which those queues' bound budgets,
+	 * and the CPU fragments it as Linux forwards one
+	 * (cdx_cpu_egress_xmit()). */
+	if (!info->to_sec_fqid && info->l2_info.is_wlan_iface)
+		word |= FRAG_DISABLE;
 	word = word << 24;
 #endif
 	word |= MURAM_VIRT_TO_PHYS_ADDR(dscp_fq_map_ff_g.muram_addr);
@@ -3185,6 +3193,82 @@ static int create_enque_hm(struct ins_entry_info *info)
 	info->param_size -= sizeof(struct en_ehash_enqueue_param);
 	info->paramptr += sizeof(struct en_ehash_enqueue_param);
 	return SUCCESS;
+}
+
+/* A packet a receive port's entry enqueued to a CPU egress -- a WireGuard
+ * device's seal queue, a Wi-Fi VAP's forwarding queue -- handed to its device
+ * (@skb->dev) as Linux's own forwarding would hand it. The entry fragments
+ * nothing (FRAG_DISABLE, create_enque_hm()), so a packet above the device's
+ * MTU arrives whole, and is cut here as ip_do_fragment() cuts one Linux
+ * forwards (ip_finish_output()): IPv4 without DF, into fragments of the
+ * device's MTU, each handed to the device -- which a WireGuard device seals
+ * one by one, as it seals what Linux fragments for it. A direction is carried
+ * past its MTU only when that MTU is the device's own (ft_mtu_carried()), so
+ * the device's is the route's.
+ *
+ * Nothing else above the MTU reaches here, each kept for Linux to answer from
+ * the packet as it arrived: the entry's DF check hands IPv4 with DF to Linux
+ * for its Fragmentation Needed, the parser IPv4 with options, and an IPv6
+ * direction into a CPU egress is carried only while nothing larger than its
+ * MTU can arrive, for ip6_forward()'s Packet Too Big (ft_mtu_carried()). The
+ * drop below is a fallback for a frame enqueued just before an MTU change
+ * retired its direction, counted by the caller, never a path a packet is
+ * meant to take: no ICMP can be built here, the entry's translation and hop
+ * count already applied.
+ *
+ * @skb is linear and starts with @l2_len bytes of the header the entry wrote
+ * (none for a WireGuard device), which go in front of every fragment. Returns
+ * false when it was dropped, or cut short by a fragment the device refused;
+ * @skb is consumed either way. */
+bool cdx_cpu_egress_xmit(struct sk_buff *skb, unsigned int l2_len)
+{
+	struct net_device *dev = skb->dev;
+	unsigned int mtu = READ_ONCE(dev->mtu);
+	struct ip_frag_state state;
+	struct sk_buff *frag;
+	struct iphdr *iph;
+	struct net *net;
+
+	if (skb->len <= l2_len + mtu) {
+		dev_queue_xmit(skb);
+		return true;
+	}
+	/* The fallback above: IPv6, DF, options. */
+	iph = (struct iphdr *)(skb->data + l2_len);
+	if (iph->version != 4)
+		goto drop;
+	net = dev_net(dev);
+	if (iph->ihl != 5 || (iph->frag_off & htons(IP_DF)) ||
+	    ntohs(iph->tot_len) != skb->len - l2_len || mtu < sizeof(*iph) + 8 ||
+	    (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb)))
+		goto fail;
+	/* The header stays in the buffer, in front of the packet, for the
+	 * fragments to copy; each has room for it on top of the device's own
+	 * reserve, as aligned as that leaves its IP header. */
+	__skb_pull(skb, l2_len);
+	skb_reset_network_header(skb);
+	ip_frag_init(skb, sizeof(*iph), LL_RESERVED_SPACE(dev) + ALIGN(l2_len, HH_DATA_MOD),
+		     mtu - sizeof(*iph), false, &state);
+	while (state.left > 0) {
+		frag = ip_frag_next(skb, &state);
+		if (IS_ERR(frag))
+			goto fail;
+		memcpy(skb_push(frag, l2_len), skb->data - l2_len, l2_len);
+		skb_reset_mac_header(frag);
+		/* A fragment the device does not take ends the packet, the rest
+		 * never cut, as ip_do_fragment() ends it on its output's error. */
+		if (dev_queue_xmit(frag))
+			goto fail;
+		IP_INC_STATS(net, IPSTATS_MIB_FRAGCREATES);
+	}
+	IP_INC_STATS(net, IPSTATS_MIB_FRAGOKS);
+	consume_skb(skb);
+	return true;
+fail:
+	IP_INC_STATS(net, IPSTATS_MIB_FRAGFAILS);
+drop:
+	kfree_skb(skb);
+	return false;
 }
 
 static int create_replicate_hm(struct ins_entry_info *info)

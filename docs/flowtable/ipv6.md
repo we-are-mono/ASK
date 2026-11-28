@@ -136,12 +136,18 @@ is larger than the path; an IPv6 segment over the clamp from a host that
 ignored it would be lost, the one place the exemption trusts the host, where
 IPv4 TCP's DF has the hardware hand it over instead. Unlike IPv4, a direction
 to or from an SA is not: out of SEC the offline port would fragment the
-decrypted IPv6 packet itself, which no router may do.
+decrypted IPv6 packet itself, which no router may do. Nor is a direction into
+a WireGuard device or a Wi-Fi VAP (A455): its entry fragments nothing, so an
+oversized segment would reach the CPU whole, already translated, where no
+Packet Too Big can be built from the packet its sender sent; such a direction
+is held to the bound and stays in software while anything larger than its MTU
+can arrive (WireGuard's seal takes IPv4 alone, so little is lost).
 
 Equal MTUs everywhere, the ordinary case, are unaffected. A smaller upstream
 is where it shows: a UDP upload from a 1500-byte LAN by PPPoE (1492) or a 6in4
 tunnel (1480) runs in software, whatever the LAN advertises, and its download
-and every TCP connection stay in hardware. Advertising the smaller MTU is
+and every TCP connection stay in hardware -- but for TCP into a WireGuard
+device or a VAP smaller than the LAN, above. Advertising the smaller MTU is
 still worth doing -- it spares hosts a Packet Too Big round trip on every new
 path -- but it no longer decides admission. An SA does not narrow the bound:
 through a transform a flow's MTU is its outer device's, because

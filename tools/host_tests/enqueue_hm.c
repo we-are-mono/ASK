@@ -14,6 +14,10 @@
  * own pool -- SEC's, the fragmenter's -- outside that pool's budget. So no
  * offline port's entry leaves by a CPU egress at all. An Ethernet egress, a
  * queue into SEC and the parameters around the word are unchanged.
+ *
+ * Nor does a CPU egress's entry fragment (FRAG_DISABLE): the fragmenter's
+ * buffers would wait in queues the CPU drains, bounded in frames, not in that
+ * pool's 512 buffers (A455). An Ethernet egress still fragments.
  */
 #include <assert.h>
 #include <stdbool.h>
@@ -164,9 +168,11 @@ int main(void)
 
         for (unsigned seal = 0; seal < 2; seal++) {
             /* A CPU egress, a WireGuard seal queue or a VAP's: on a receive
-             * port the ingress port's profile in the word, as ever, and no
-             * port counters or transmit validation; on an offline port,
-             * refused before anything is written. */
+             * port the ingress port's profile in the word, as ever, no port
+             * counters or transmit validation, and no fragmenting -- the
+             * frame goes whole, in the buffer it arrived in, and the CPU
+             * fragments it; on an offline port, refused before anything is
+             * written. */
             prepare(&info, ports[i].port, ports[i].detour);
             info.l3_info.ipsec_inbound_flow = ports[i].port == IPSEC_OH;
             if (seal)
@@ -183,20 +189,22 @@ int main(void)
             param = written(&info);
             assert(param->fqid == htonl(seal ? SEAL_FQ + 2 : VAP_FQ));
             assert(param->word == htonl((uint32_t)INGRESS_RSPID << 24));
-            assert(param->word2 == htonl(DSCP_MAP));
+            assert(param->word2 == htonl((uint32_t)FRAG_DISABLE << 24 | DSCP_MAP));
             assert(!(preempt->OpMask & PREEMPT_TX_VALIDATE) &&
                    (preempt->OpMask & PREEMPT_DFBIT_HONOR));
             assert(preempt->mtu_offset == sizeof(struct en_ehash_preempt_op));
         }
 
         /* An Ethernet port, as before: its transmit counters in the word
-         * and no profile, validated on transmit. */
+         * and no profile, validated on transmit, and fragmenting what its
+         * path cannot carry whole. */
         prepare(&info, ports[i].port, ports[i].detour);
         info.l2_info.fqid = ETH_FQ;
         assert(create_enque_hm(&info) == SUCCESS);
         param = written(&info);
         assert(param->fqid == htonl(ETH_FQ));
         assert(param->word == htonl(IFSTATS_BASE + ETH_STATS * sizeof(struct en_ehash_stats)));
+        assert(param->word2 == htonl(DSCP_MAP));
         assert(preempt->OpMask & PREEMPT_TX_VALIDATE);
     }
 
@@ -209,7 +217,7 @@ int main(void)
     param = written(&info);
     assert(param->fqid == htonl(SEC_FQ) && !param->stats_ptr);
 
-    puts("enqueue: a CPU egress keeps the ingress profile on a receive port "
+    puts("enqueue: a CPU egress keeps the ingress profile on a receive port, fragments nothing, "
          "and is refused on an offline port");
     return 0;
 }

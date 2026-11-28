@@ -133,10 +133,13 @@ static void skb_put_data(struct sk_buff *skb, const void *data, unsigned int len
 static void skb_reset_mac_header(struct sk_buff *skb) {}
 static void skb_reset_network_header(struct sk_buff *skb) {}
 
-static void dev_queue_xmit(struct sk_buff *skb)
+/* The device's transmit, through what fragments a packet above its MTU
+ * (cpu_egress_xmit.py proves that). */
+static bool cdx_cpu_egress_xmit(struct sk_buff *skb, unsigned int l2_len)
 {
 	xmits++;
 	free(skb);
+	return true;
 }
 
 #include "wireguard_seal_format_production.inc"

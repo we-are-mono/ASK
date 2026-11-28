@@ -93,7 +93,8 @@ struct cdx_wg_sealq {
 
 struct cdx_wg_dev_pc {
 	/* Sealed and sent from the buffer; handed to the device as an skb;
-	 * not sent (no room, no port); released as the device went. */
+	 * not sent (no room, no port, above the MTU and not to be fragmented);
+	 * released as the device went. */
 	unsigned long sealed, slow, tx_fail, down;
 };
 
@@ -2010,11 +2011,12 @@ static void cdx_wg_steers_stats(const struct net_device *wg,
  * table would be sealed as if it were the frame and the port would then
  * read its rewritten entries as buffers. None is expected -- only Ethernet
  * ports' entries enqueue to a seal queue (no offline port's,
- * create_enque_hm()), a port's receive buffer holds the largest frame it
- * accepts (FSL_DPAA_ETH_JUMBO_FRAME, on a part without erratum A050385),
- * and the fragmenter writes each fragment into one buffer of that size --
- * but one is declined, as the receive side declines one before its raw
- * forward, and cdx_wg_seal_slow() drops it, counted. */
+ * create_enque_hm()), unfragmented (FRAG_DISABLE, there), and a port's
+ * receive buffer holds the largest frame it accepts
+ * (FSL_DPAA_ETH_JUMBO_FRAME, on a part without erratum A050385) -- but one
+ * is declined, as the receive side declines one before its raw forward, and
+ * cdx_wg_seal_slow() drops it, counted. So is a packet above the device's
+ * MTU (-EMSGSIZE), which the slow path fragments. */
 static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 			struct dpa_bp *dpa_bp, const struct qm_fd *in)
 {
@@ -2071,13 +2073,16 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 
 /* A frame the seal declined -- no current keypair yet, a handshake to make, a
  * port it may not send on, an outer packet the router's output or postrouting
- * hooks may not let through untouched (cdx_wg_may_send()) -- handed to the
- * device's own transmit, which crosses them, the Ethernet header the
- * classifier wrote dropped. Copied out: a copy leaves the
- * buffer's pool accounting alone whichever pool it came from, an Ethernet
- * port's, or the fragment pool's for a fragment the receive entry made. No
- * offline port's entry, so no frame of SEC's, reaches a seal queue
- * (create_enque_hm(), A453).
+ * hooks may not let through untouched (cdx_wg_may_send()), a packet above the
+ * device's MTU -- handed to the device's own transmit, which crosses them, the
+ * Ethernet header the classifier wrote dropped. Copied out: a copy leaves the
+ * buffer's pool accounting alone, an Ethernet port's. No offline port's entry,
+ * so no frame of SEC's, reaches a seal queue (create_enque_hm(), A453), and
+ * no fragment of the fragmenter's: the receive entry fragments nothing, and a
+ * TCP segment above the MTU without DF arrives whole, to be fragmented as
+ * Linux forwards one (cdx_cpu_egress_xmit(), A455). What Linux would answer
+ * instead -- DF, IPv6 -- is kept for Linux before it gets here; one that
+ * slips past an MTU change is dropped, counted.
  *
  * Not always the rare case. A port stays one the seal may not send on for as
  * long as tc or a netdev chain runs on it (cdx_wg_can_tx()): with SQM on the
@@ -2111,7 +2116,8 @@ static void cdx_wg_seal_slow(struct cdx_wg_dev *w, struct net_device *dev,
 	skb_reset_mac_header(skb);
 	skb_reset_network_header(skb);
 	this_cpu_inc(w->pc->slow);
-	dev_queue_xmit(skb);
+	if (!cdx_cpu_egress_xmit(skb, 0))
+		this_cpu_inc(w->pc->tx_fail);
 }
 
 static enum qman_cb_dqrr_result cdx_wg_seal_dqrr(struct qman_portal *portal,

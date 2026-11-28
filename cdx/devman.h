@@ -39,7 +39,8 @@ int cdx_add_oh_iface(char *name);
 void *create_ddr_and_copy_from_muram(void *muramptr, void **ddrptr, U32 size);
 void copy_ddr_to_muram_and_free_ddr(void *muramptr, void **ddrptr, U32 size);
 struct dpa_bp* get_ipsec_bp(void);
-struct dpa_bp* get_frag_bp(void);
+struct sk_buff;
+bool cdx_cpu_egress_xmit(struct sk_buff *skb, unsigned int l2_len);
 void dpa_update_timestamp(uint32_t ts);
 int dpa_get_l2l3_info_by_itf_id(uint32_t itf_id, struct dpa_l2hdr_info *l2_info,
 		struct dpa_l3hdr_info *l3_info);

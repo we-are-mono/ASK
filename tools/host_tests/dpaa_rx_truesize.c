@@ -328,7 +328,6 @@ static struct dpa_bp *dpa_bpid2pool(int bpid)
 	return bpid == ipsec_bp.bpid ? &ipsec_bp : bpid == frag_bp.bpid ? &frag_bp : NULL;
 }
 static struct dpa_bp *get_ipsec_bp(void) { return &ipsec_bp; }
-static struct dpa_bp *get_frag_bp(void) { return &frag_bp; }
 
 /* Device memory, which a probe's failure or the port's removal would free:
  * here it lasts the run. */
@@ -695,10 +694,11 @@ static void qman_portal_napi_gro_receive(struct qman_poll_ctx *ctx, struct napi_
 	delivered = skb;
 	via_gro = true;
 }
-static void vwd_send_to_vap(struct sk_buff *skb)
+static bool vwd_send_to_vap(struct sk_buff *skb)
 {
 	assert(!delivered);
 	delivered = skb;
+	return true;
 }
 
 /* What the port is programmed with, as FMan takes it: its pools in

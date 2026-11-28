@@ -1914,7 +1914,19 @@ u32 ft_rule_handed_on(const struct cdx_ft_rule *rule)
  * stays in software, where Linux fragments IPv4 and answers IPv6 with Packet
  * Too Big, with three exceptions. A TCP direction stays in hardware: a PPPoE or
  * tunnel uplink clamps its MSS, and IPv4 TCP sets DF besides; an IPv6 segment
- * over the clamp from a host that ignores it would be lost. An IPv4 direction
+ * over the clamp from a host that ignores it would be lost. Into a CPU egress,
+ * a WireGuard device or a Wi-Fi VAP, the entry fragments nothing
+ * (create_enque_hm(), A455), so the exemption is narrower there. An IPv4
+ * segment with DF the entry's DF check hands to Linux; one without reaches the
+ * CPU whole, which fragments it as Linux forwards one, but at the device's MTU
+ * (cdx_cpu_egress_xmit()), knowing nothing of the route's, so the exemption
+ * holds only while the path's MTU is the device's own. An IPv6 segment would
+ * reach the CPU whole too, nothing handing it to Linux on its size, and only
+ * Linux answers it as a router must, with the Packet Too Big its sender's
+ * path MTU discovery needs -- from the packet as it arrived, before the
+ * entry's translation and hop count: an IPv6 direction into a CPU egress is
+ * held to the bound. It costs WireGuard little, whose seal takes IPv4 alone
+ * and hands every IPv6 frame to the device's own transmit. An IPv4 direction
  * to or from SEC: its enqueue to SEC fragments nothing, and what SEC returns is
  * fragmented on the offline port, where the microcode's fragments are whole and
  * an IPv4 router may make them. An IPv6 one is not exempt: out of SEC the
@@ -1948,7 +1960,11 @@ u32 ft_rule_handed_on(const struct cdx_ft_rule *rule)
  * while the header it builds sets DF. */
 bool ft_mtu_carried(const struct cdx_ft_rule *rule, u32 mtu)
 {
-	return (rule->proto == IPPROTO_TCP && rule->xlat_family != AF_INET) || rule->detour ||
+	return (rule->proto == IPPROTO_TCP && rule->xlat_family != AF_INET &&
+		(cdx_ft_port_supported(rule->out) ||
+		 (rule->family == AF_INET && !rule->xlat_family &&
+		  mtu == READ_ONCE(rule->out->mtu)))) ||
+	       rule->detour ||
 	       (rule->family == AF_INET && (rule->sa_handle || rule->in_sa_handle)) ||
 	       ft_rule_handed_on(rule) <= mtu;
 }
@@ -2084,10 +2100,14 @@ static bool ft_mtu_refused(const struct flow_cls_offload *cls, const struct net_
 		  basic.key->n_proto == htons(ETH_P_IP) && basic.key->ip_proto == IPPROTO_UDP &&
 		  in->type == ARPHRD_ETHER && ft_port_arriving(port) <= ETH_DATA_LEN &&
 		  (out->type == ARPHRD_ETHER || out->type == ARPHRD_PPP);
+	/* TCP is exempt but for IPv6 into a CPU egress (ft_mtu_carried()), of
+	 * which a WireGuard device, its route's own device, can be told here; a
+	 * VAP is left to the walk. */
 	refused = (basic.key->n_proto == htons(ETH_P_IP) ||
 		   basic.key->n_proto == htons(ETH_P_IPV6)) &&
-		  basic.key->ip_proto != IPPROTO_TCP && !detours &&
-		  ft_arriving(port, stripped) > cls->nf_mtu;
+		  (basic.key->ip_proto != IPPROTO_TCP ||
+		   (basic.key->n_proto == htons(ETH_P_IPV6) && cdx_ft_wg_dev(out))) &&
+		  !detours && ft_arriving(port, stripped) > cls->nf_mtu;
 	if (refused)
 		ask_dbg(ASK_DBG_DEVICE, "proto %u mtu %u below ingress %s before RTNL\n",
 			basic.key->ip_proto, cls->nf_mtu, netdev_name(in));

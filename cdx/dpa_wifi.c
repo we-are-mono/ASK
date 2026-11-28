@@ -407,18 +407,27 @@ static int vwd_napi_schedule(struct qman_portal *portal)
 	return 0;
 }
 
-static void vwd_send_to_vap(struct sk_buff* skb)
+/* A frame a receive port's entry finished for the VAP, Ethernet header and
+ * any tags it wrote in front, handed to the VAP's transmit: fragmented first,
+ * as Linux forwards one, when it is above the VAP's MTU, which the entry
+ * leaves to the CPU (cdx_cpu_egress_xmit(), A455). False when it was dropped
+ * instead. */
+static bool vwd_send_to_vap(struct sk_buff *skb)
 {
-	struct ethhdr *hdr;
+	const struct ethhdr *hdr = (const struct ethhdr *)skb->data;
+	unsigned int l2_len = ETH_HLEN;
+	__be16 proto = hdr->h_proto;
 
-	hdr = (struct ethhdr *)skb->data;
+	/* Past the tags, to the packet. */
+	while (eth_type_vlan(proto) && skb->len >= l2_len + VLAN_HLEN) {
+		proto = ((const struct vlan_hdr *)(skb->data + l2_len))->h_vlan_encapsulated_proto;
+		l2_len += VLAN_HLEN;
+	}
 	skb->protocol = hdr->h_proto;
-
 	skb_reset_mac_header(skb);
-	skb_set_network_header(skb, sizeof(struct ethhdr));
+	skb_set_network_header(skb, l2_len);
 	skb->priority = 0;
-	dev_queue_xmit(skb);
-	return;
+	return cdx_cpu_egress_xmit(skb, l2_len);
 }
 
 static enum qman_cb_dqrr_result vap_rx_fwd_pkt(struct qman_portal *portal, struct qman_fq *fq,
@@ -439,7 +448,7 @@ static int process_vap_rx_fwd_pkt(struct qman_portal *portal, struct qman_fq *fq
 	struct dpaa_vwd_priv_s *priv = &vwd;
 	struct sk_buff *skb;
 	struct net_device *net_dev;
-	struct dpa_bp *dpa_bp, *ipsec_bp, *frag_bp, *eth_bp;
+	struct dpa_bp *dpa_bp, *ipsec_bp, *eth_bp;
 	struct vap_desc_s *vap;
 	int *count_ptr;
 
@@ -491,13 +500,11 @@ static int process_vap_rx_fwd_pkt(struct qman_portal *portal, struct qman_fq *fq
 	   from ethernet buffer pool or from kernel, so this buffer has to be
 	   copied to skb and to be sent to wifi driver, and the buffer from ipsec bufferpool
 	   is released */
-	/* If the packet is fragmented in fast path, then one of the packet will be received
-	   from fragment buffer pool */
 	/* So is a frame in any pool but the Ethernet receive pools, whose
-	   per-CPU counts the CPU refills them by. */
-	frag_bp  = get_frag_bp();
+	   per-CPU counts the CPU refills them by. None of the fragmenter's
+	   arrives: a VAP's entry fragments nothing (create_enque_hm()). */
 	eth_bp = dpa_priv_bp(priv->eth_priv, dq->fd.bpid);
-	if ( (dpa_bp == ipsec_bp) || (dpa_bp == frag_bp) || !eth_bp )
+	if ((dpa_bp == ipsec_bp) || !eth_bp)
 	{
 		/* Process secure packet transmitted to wifi */
 		skb = sec_frag_fd_to_vwd_skb(dq, dpa_bp);
@@ -541,7 +548,8 @@ process_skb:
 		INCR_PER_CPU_STAT(vap->vap_stats, pkts_rx_ipsec);
 	}
 
-	vwd_send_to_vap(skb);
+	if (!vwd_send_to_vap(skb))
+		INCR_PER_CPU_STAT(priv->vwd_global_stats, pkts_slow_fail);
 done:
 	rcu_read_unlock();
 	return 0;
