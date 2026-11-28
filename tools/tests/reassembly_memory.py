@@ -19,7 +19,8 @@ to fill the limit at any plausible charge per fragment. A fragment carries
 either eight bytes, small enough that a driver may copy it out of its
 receive buffer, or LARGE, which no driver copies, so the buffer's own charge
 is what holds the fragments to the limit. What the DUT then
-holds is read as the fall in MemAvailable against a baseline taken just
+holds is read as the fall in available memory (MemAvailable and the free
+pages on the per-CPU lists) against a baseline taken just
 before, and must stay within FACTOR times the configured limit, plus the
 baseline's noise. IPv4's charged total is read beside it from
 /proc/net/sockstat (FRAG), which also shows the flood filled the limit.
@@ -78,7 +79,7 @@ SETTLE = 1.0
 # Held memory may be this many times the configured limit: each queue's own
 # structures and the bookkeeping beside the buffers, with room to spare.
 FACTOR = 3
-# MemAvailable moved about 2 MB either way at idle on the rig. The noise
+# Available memory moved about 2 MB either way at idle on the rig. The noise
 # allowance is twice the spread the baseline samples show, never less than
 # this.
 NOISE_FLOOR = 4 << 20
@@ -86,9 +87,8 @@ BASELINE_SAMPLES = 5
 PEAK_SAMPLES = 3
 # How long past the timeout the memory gets to come back.
 RECOVERY_SLACK = 20
-# The share of the peak that may still be missing once it has: pages the
-# per-CPU lists keep, and what the slabs keep between their shrink and the
-# reading.
+# The share of the peak that may still be missing once it has: what the slabs
+# keep between their shrink and the reading.
 RECOVERY_SHARE = 4
 # Freed slab objects reach MemAvailable late on the KASAN image: its quarantine
 # holds them, and SLUB keeps partly used slabs. A flood's queues are slab
@@ -170,6 +170,7 @@ async def flood_rig(target_agent, aiohttp_session):
         r.inject = _inject_interface()
         r.host_mac = Path("/sys/class/net", r.inject, "address").read_text().strip()
         r.dut_mac = (await read(r.target, r.session, f"/sys/class/net/{TARGET_WAN_IF}/address")).strip()
+        r.page_size = await _page_size(r)
         dut = json.loads((await command(r.target, r.session, "ip", "-j", "addr", "show", "dev",
                                         TARGET_WAN_IF))["stdout"])[0]["addr_info"]
         wan = next(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}") for a in dut
@@ -222,23 +223,42 @@ async def _received(r):
     return int((await read(r.target, r.session, path)).strip())
 
 
-# Read beside MemAvailable while the memory comes back: freed memory that has
-# not reached it yet sits either in slab (a KASAN kernel's quarantine, partly
-# used slabs: SUnreclaim) or on the per-CPU page lists (missing from MemFree
-# as well), so the trail tells which held it up.
+# Read beside the available memory while it comes back: freed memory that has
+# not reached it yet sits in slab (a KASAN kernel's quarantine, partly used
+# slabs: SUnreclaim), so the trail tells whether that held it up.
 BREAKDOWN = ("MemAvailable", "MemFree", "SUnreclaim")
 
 
+async def _page_size(r):
+    """The DUT kernel's page size, in bytes, as it reports it for a mapping of
+    init's (a short file, unlike the agent's own)."""
+    smaps = await read(r.target, r.session, "/proc/1/smaps")
+    return int(re.search(r"^KernelPageSize:\s+(\d+) kB$", smaps, re.M)[1]) * 1024
+
+
 async def _meminfo(r):
-    """BREAKDOWN's fields of /proc/meminfo, in bytes, from one read."""
+    """BREAKDOWN's fields of /proc/meminfo, in bytes, from one read; the free
+    pages the per-CPU lists hold (PerCPULists, /proc/zoneinfo's pageset
+    counts); and Available, the two together.
+
+    A page freed onto a per-CPU list counts in neither MemFree nor
+    MemAvailable, yet it is free. The lists hold tens of megabytes on the rig,
+    and a burst of frees -- a flood's queues expiring, every slab shrink handing
+    back its empty slabs -- lengthens them (their limit tunes itself up as a CPU
+    frees in bulk), so MemAvailable alone read freed memory as still held."""
     text = await read(r.target, r.session, "/proc/meminfo")
-    return {field: int(re.search(rf"^{field}:\s+(\d+) kB$", text, re.M)[1]) * 1024
-            for field in BREAKDOWN}
+    memory = {field: int(re.search(rf"^{field}:\s+(\d+) kB$", text, re.M)[1]) * 1024
+              for field in BREAKDOWN}
+    zones = await read(r.target, r.session, "/proc/zoneinfo")
+    pages = sum(int(n) for n in re.findall(r"^\s+count:\s+(\d+)$", zones, re.M))
+    memory["PerCPULists"] = pages * r.page_size
+    memory["Available"] = memory["MemAvailable"] + memory["PerCPULists"]
+    return memory
 
 
 async def _available(r):
-    """MemAvailable, in bytes."""
-    return (await _meminfo(r))["MemAvailable"]
+    """Available memory (see _meminfo), in bytes."""
+    return (await _meminfo(r))["Available"]
 
 
 async def _gauge(r, family):
@@ -375,10 +395,10 @@ async def test_held_memory_within_limit(flood_rig, family, size):
         if expired:
             await _shrink_slabs(r)
         memory = await _meminfo(r)
-        now = memory["MemAvailable"]
+        now = memory["Available"]
         trail.append({"seconds": round(seconds, 1), "available": now, "gauge": gauge,
-                      "free": memory["MemFree"], "sunreclaim": memory["SUnreclaim"],
-                      "shrunk": expired})
+                      "free": memory["MemFree"], "per_cpu_lists": memory["PerCPULists"],
+                      "sunreclaim": memory["SUnreclaim"], "shrunk": expired})
         recovered = expired and reference - now <= allowance
 
     report = {
