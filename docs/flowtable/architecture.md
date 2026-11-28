@@ -596,19 +596,23 @@ outer packets the hardware keeps sending past it until the next counter pass
 retires the direction -- `stats_ms` later at most, a second by default and up
 to half the flowtable timeout (fifteen seconds at the default thirty) if
 raised; with `stats_ms` at 0, until Netfilter's own counter request for the
-flow, every three or four seconds at the default timeout. Nothing tells the
-adapter of a commit, so no pass can be asked for on one. A commit under every
-walk of a recheck keeps the direction for that pass while the tunnel's last
-answer, one that cleared it, is under five seconds old. So in a stream of
-commits that never lets a walk finish, a drop rule committed among them is
-sent past for up to those five seconds and one recheck interval more: under
-six seconds at the default `stats_ms`, under some nine with `stats_ms` at 0,
-under some twenty at fifteen seconds. The outer conntrack entry is generic to
-conntrack, ten minutes, and the hardware's packets never reach it: each pass
-that finds a direction's packets, inserted or stripped, pushes it out, as
-they would have (`ft_tunnel_outer_used()`), so a long-lived tunnel is not
-retired, and its directions refused for a second, each time the entry runs
-down -- a one-way download included, whose idle insert's recheck would
+flow, every three or four seconds at the default timeout. Those bounds hold
+only while the counter pass runs on time: it is unbound work
+(`ft_stats_work`), and under a load that starves unbound work -- a saturating
+WireGuard download kept such work from running for seconds at a time, once
+for thirty -- the window lasts until the pass actually runs (A504). Nothing
+tells the adapter of a commit, so no pass can be asked for on one. A commit
+under every walk of a recheck keeps the direction for that pass while the
+tunnel's last answer, one that cleared it, is under five seconds old. So in a
+stream of commits that never lets a walk finish, a drop rule committed among
+them is sent past for up to those five seconds and one recheck interval more:
+under six seconds at the default `stats_ms`, under some nine with `stats_ms`
+at 0, under some twenty at fifteen seconds. The outer conntrack entry is
+generic to conntrack, ten minutes, and the hardware's packets never reach it:
+each pass that finds a direction's packets, inserted or stripped, pushes it
+out, as they would have (`ft_tunnel_outer_used()`), so a long-lived tunnel is
+not retired, and its directions refused for a second, each time the entry
+runs down -- a one-way download included, whose idle insert's recheck would
 otherwise find the entry gone and retire the flow, strip and all.
 
 The other way is the mirror (A498). A WireGuard peer's datagrams and a 6o4 or
@@ -680,7 +684,9 @@ A strip is refused at admission and retired by the recheck on every offer and
 counter pass (`outer_refused`, `outer_invalidations`), exactly as an insert
 is, its answer kept apart from the insert's -- and with the insert's window: a
 rule committed against a strip's outer packets is taken in past until the
-next counter pass, `stats_ms` later at most. The tunnel's insert goes with
+next counter pass, `stats_ms` later at most while that pass runs on time, and
+as late as it actually runs under a load that starves unbound work (A504).
+The tunnel's insert goes with
 it, refused and retired while the strip is held: nothing offers a strip again
 but its insert's software traffic (`ft_software_reoffers()`), so an insert
 admitted alone would keep the connection's download in software for its life,
