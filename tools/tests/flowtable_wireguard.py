@@ -33,12 +33,13 @@ import tempfile
 import pytest
 import pytest_asyncio
 
-from _flowtable_rig import TABLE, WAN_IP, Rig, command, console_command, read, release_latch, \
-    stop_boot_daemon
+from _flowtable_rig import DPORT, SPORT, TABLE, WAN_IP, Rig, command, console_command, ct_listing, read, \
+    release_latch, stop_boot_daemon
 from _flowtable_tcp import software_tx
 from _throughput import SOFTWARE_TX
 from _topology import LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, lan_run, lan_run_python
 from ask_orch.artifacts import artifact_dir
+from ask_orch.counters import kernel_tx_packets
 from ask_orch.uart import Console
 
 # Tunnel i: WireGuard on port LISTEN + i at both ends, iperf3 on PORT + i.
@@ -106,6 +107,11 @@ def wan_frames(r):
             return int(stream.read())
     return {f"wgt{i}": {key: count(f"wgt{i}", name) for key, name in DEVICE_COUNTERS.items()}
             for i in range(r.tunnels)}
+
+
+async def device_gone(r, dev):
+    """Whether the DUT has no device `dev`."""
+    return bool((await r.target.fs_read(r.session, f"/sys/class/net/{dev}/ifindex"))["errno"])
 
 
 async def released(r):
@@ -276,9 +282,17 @@ async def wg_rig(target_agent, aiohttp_session, lan, splat_window, request):
             except (Exception, pytest.fail.Exception) as error:
                 failures.append(repr(error))
 
+        async def dut_undo(argv):
+            # A case may delete a tunnel's device itself
+            # (test_device_removal_keeps_admission): one already gone is
+            # already undone.
+            if argv[:3] == ["ip", "link", "del"] and await device_gone(r, argv[3]):
+                return {"rc": 0}
+            return await command(r.target, r.session, *argv, check=False)
+
         await undo(r.delete_table, lambda result: False)
         for argv in reversed(dut):
-            await undo(lambda: command(r.target, r.session, *argv, check=False), lambda res: res["rc"])
+            await undo(lambda: dut_undo(argv), lambda res: res["rc"])
         for argv in reversed(wan):
             await undo(lambda: host(*argv, check=False), lambda res: res.returncode)
         for cmd in reversed(lan_undo):
@@ -552,3 +566,148 @@ async def test_tree_takes_the_port(wg_rig, direction):
             await console_command(console, "tc", "qdisc", "del", "dev", dev, "root", check=False, timeout=30)
         await command(r.target, r.session, "sysctl", "-w", f"kernel.printk={printk}")
         console.close()
+
+
+# The removal case's TCP connection through a tunnel: the WAN host's end
+# listens here, and the LAN VM's sends a kilobyte every 20 ms for at most this
+# long, or until the file appears on the LAN VM.
+SINK_PORT = PORT + TUNNELS
+TRICKLE_SECONDS = 45
+TRICKLE_STOP = "/tmp/ask_wg_removal_stop"
+# Datagrams the rig's own flow exchanges to prove itself in hardware.
+PROOF = 256
+
+
+async def table_handle(r):
+    """The handle nftables gave the case's table: a table deleted and made
+    again gets another."""
+    listing = json.loads((await command(r.target, r.session, "nft", "-j", "list", "tables"))["stdout"])
+    return next(item["table"]["handle"] for item in listing["nftables"]
+                if item.get("table", {}).get("family") == "inet" and item["table"]["name"] == TABLE)
+
+
+def naming(state, dev):
+    """The adapter's directions in or out by `dev`."""
+    return [f for f in state["flows"] if dev in (f["in"], f["out"])]
+
+
+@pytest.mark.parametrize("wg_rig", [1], ids=["1T"], indirect=True)
+async def test_device_removal_keeps_admission(rig, wg_rig):
+    """Deleting a device a flow leaves by stops nothing globally (A416).
+
+    A WireGuard device is an egress the adapter never binds, as an open VAP
+    is, and deleting one is what reconfiguring it does. Its close takes every
+    direction through it out of the hardware before it returns, and its
+    unregistration, in the same RTNL hold, finds none left: no latch, the
+    bindings and the table stay, and an unrelated flow -- the rig's own UDP
+    one, LAN to WAN -- is in hardware again on its next offer, entries
+    counting every datagram while the CPU sends none of them. Were the
+    unregistration to latch the global invalidation, nothing would be
+    admitted until the table was replaced."""
+    r, w = rig, wg_rig
+    dev = "wgt0"
+    await r.nft(f"add rule inet {TABLE} forward ip saddr {r.lan_ip} ip daddr {WAN_IP} "
+                f"udp sport {SPORT} udp dport {DPORT} flow add @fast")
+    admitted = await r.admit(64, promiscuous=False, settled=lambda s: len(r.held_entries(s)) == 2)
+    cookies = r.held_entries(admitted)
+    connections = []
+
+    async def sink(reader, writer):
+        connections.append(writer)
+        try:
+            while await reader.read(65536):
+                pass
+        except OSError:
+            pass
+
+    server = await asyncio.start_server(sink, inner(0, 2), SINK_PORT)
+    script = f'''
+import json, os, socket, struct, time
+stop = {TRICKLE_STOP!r}
+if os.path.exists(stop):
+    os.unlink(stop)
+s = socket.create_connection(({inner(0, 2)!r}, {SINK_PORT}), timeout=5,
+                             source_address=({w.sources[0]!r}, 0))
+s.settimeout(1)
+sent, error = 0, None
+end = time.monotonic() + {TRICKLE_SECONDS}
+while time.monotonic() < end and not os.path.exists(stop):
+    try:
+        s.sendall(b"ASK-wireguard-removal".ljust(1024, b"."))
+        sent += 1024
+    except OSError as e:
+        # Once the tunnel is gone the connection stalls and sends time out.
+        error = error or repr(e)
+    time.sleep(0.02)
+# Reset rather than close: nothing of it is retransmitted while the rig's
+# flow proves itself.
+s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+s.close()
+print(json.dumps({{"sent": sent, "error": error}}))
+'''
+    trickle = asyncio.create_task(lan_run_python(w.lan, script, label="wireguard-removal",
+                                                 timeout=TRICKLE_SECONDS + 30))
+    record = {"cookies": sorted(cookies)}
+    try:
+        record["before"] = before = await r.wait(
+            lambda s: any(f["out"] == dev for f in s["flows"]), timeout=15)
+        record["handle"] = handle = await table_handle(r)
+        assert r.held_entries(before) == cookies, (cookies, before["flows"])
+        await command(r.target, r.session, "ip", "link", "del", dev)
+        record["after"] = after = await r.wait(lambda s: not naming(s, dev), timeout=5)
+    finally:
+        try:
+            await lan_run(w.lan, f"touch {TRICKLE_STOP}")
+            result = await trickle
+            record["trickle"] = result.stdout
+            await lan_run(w.lan, f"rm -f {TRICKLE_STOP}")
+        finally:
+            server.close()
+            for writer in connections:
+                writer.transport.abort()
+            await server.wait_closed()
+            r.record("wireguard-removal", record)
+    assert result.rc == 0, result.stdout
+    # Nothing global: no latch, no binding lost or rearmed, no error.
+    assert after["invalidated"] == after["fatal"] == 0, after
+    assert after["bindings"] == before["bindings"] == 2, (before, after)
+    assert after["rearms"] == before["rearms"] and after["errors"] == before["errors"], (before, after)
+    assert after["wg_devs"] == before["wg_devs"] - 1, (before, after)
+    # The device's own flows went, as a link change.
+    assert after["link_invalidations"] > before["link_invalidations"], (before, after)
+    # The rig's flow never crossed the device, but a routed flow's egress
+    # carries routes, and their nexthops die with it: fib_sync_down_dev()
+    # raises FIB_EVENT_NH_DEL for each, and the adapter retires every
+    # installed generation for that, bindings and admission left up
+    # (ft_fib_event()), as the route-cache flush of the same transition
+    # retires every software flow. That is the nexthop sync's policy, not
+    # A416's path, and its retirement worker takes the flow's entries out
+    # soon after the deletion: waited for, so the proof below runs on the
+    # generation that follows. What the flow may not lose is its way back:
+    # its next offer is admitted into the same table, with no rearm, and the
+    # entries then carry it in hardware -- each counts every datagram, the
+    # CPU sends next to none, conntrack says so.
+    record["retired"] = retired = await r.wait(lambda s: not r.held_entries(s) & cookies)
+    # Counted as a link change too, the device's own flow being the other.
+    assert retired["link_invalidations"] >= before["link_invalidations"] + 2, (before, retired)
+    assert retired["invalidated"] == 0 and retired["bindings"] == 2, retired
+    readmitted = await r.admit(16, promiscuous=False, settled=lambda s: len(r.held_entries(s)) == 2)
+    cookies = r.held_entries(readmitted)
+    record["readmitted"] = sorted(cookies)
+    counted = {f["cookie"]: int(f["packets"]) for f in readmitted["flows"] if f["cookie"] in cookies}
+    sent = {d: await kernel_tx_packets(r.target, r.session, d) for d in (TARGET_LAN_IF, TARGET_WAN_IF)}
+    await r.exchange(PROOF, promiscuous=False)
+    final = await r.state()
+    sent_after = {d: await kernel_tx_packets(r.target, r.session, d) for d in sent}
+    record["final"] = final
+    r.record("wireguard-removal", record)
+    assert final["rearms"] == before["rearms"] and final["errors"] == before["errors"], (before, final)
+    assert {f["cookie"]: int(f["packets"]) - counted[f["cookie"]] for f in final["flows"]
+            if f["cookie"] in cookies} == {c: PROOF for c in cookies}, (counted, final["flows"])
+    for d in sent:
+        assert 0 <= sent_after[d] - sent[d] <= 64, (d, sent, sent_after)
+    listing = await ct_listing(r)
+    assert "[HW_OFFLOAD]" in listing, listing
+    assert final["invalidated"] == 0 and final["bindings"] == 2, final
+    # The table is the one the case made, never replaced.
+    assert await table_handle(r) == handle

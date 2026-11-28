@@ -311,9 +311,13 @@ A translated pair gets one owner shared by its two directions
     under a NULL binding, which no Netfilter lookup matches.
 * **Unload and unregistration** retire the translated list explicitly, and
   unregistration waits for the barrier that proves it (`ft_hw_settle()`).
-  - A port's unregistration latches the global invalidation. That retires
-    every entry on `ft_entries`, and it runs even with a translation client
-    registered and nothing bound (`ft_xlat_active`).
+  - A port's close takes every translated direction through it out of the
+    hardware before its `NETDEV_GOING_DOWN` returns, bound or not
+    (`ft_port_stopping()`), so its unregistration, in the same RTNL hold,
+    finds none. One that still did would fall to the global invalidation,
+    the backstop: that retires every entry on `ft_entries`, and it runs even
+    with a translation client registered and nothing bound
+    (`ft_xlat_active`).
   - The same drain rearms admission for such a client.
 * **The count.** `ft_owner_attach()` raises `ft_handle_refs` for every owner
   reference, whichever source took it.

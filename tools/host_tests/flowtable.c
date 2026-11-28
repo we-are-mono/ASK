@@ -4494,7 +4494,8 @@ static void device_unregistered(struct net_device *dev)
 
     assert(!cdx_info->ctrl.mutex);
     ft_netdev_event(NULL, NETDEV_UNREGISTER, &info);
-    /* The invalidation a used device raises is another case's business. */
+    /* The backstop latch an UNREGISTER with no close before it raises for a
+     * port still in use is another case's business (test_removal_order). */
     ft_invalid = 0;
 }
 
@@ -5260,7 +5261,9 @@ static void test_tunnel(void)
      * up. The binding list is populated for this, because an empty one would
      * make the answer trivially the same either way -- and the same event on
      * the egress port, which the entry uses just as much, shows the
-     * difference. */
+     * difference: the backstop latch, for an UNREGISTER that still finds the
+     * port in use, which the kernel's close before it rules out
+     * (test_removal_order). */
     sit_out_fixture();
     cdx_ft_begin();
     assert(ft_replace(&binding, &cls) == 0 && ft_count == 1);
@@ -7884,8 +7887,9 @@ static void test_crossed_devices(void)
     drop_dev_records();
     /* Every device a flow names without it being a port leaves the same way:
      * a VLAN device, a bridge, a ppp device and a tunnel device, each its
-     * flow's own logical device. The port's unregistration still stops
-     * everything. */
+     * flow's own logical device. An UNREGISTER that still finds the port a
+     * direction's port -- which the kernel's close before it rules out
+     * (test_removal_order) -- falls to the backstop and stops everything. */
     for (unsigned kind = 0; kind < 5; kind++) {
         struct net_device *named;
 
@@ -9735,9 +9739,14 @@ static void test_device_dependencies(void)
         assert(!ft_invalid);
     }
     assert(bind_device(&in, FLOW_BLOCK_BIND) == 0);
-    /* Unregistering a bound port stops admission, an empty binding's too. An
-     * upper change on one -- joining a bridge, a VLAN device made on it --
-     * sweeps its software flows instead and stops nothing. */
+    /* The backstop, each event alone: an UNREGISTER that still finds the
+     * port bound, an empty binding's too, or a direction's port stops
+     * admission. The kernel never delivers one -- its close takes the
+     * directions out first and nf_tables unbinds the port first
+     * (test_removal_order) -- and an order that did would latch rather than
+     * leave an entry naming a device that is going. An upper change on a
+     * port -- joining a bridge, a VLAN device made on it -- sweeps its
+     * software flows instead and stops nothing. */
     device_event(&in, NETDEV_UNREGISTER, true);
     device_event(&out, NETDEV_UNREGISTER, false);
     device_event(&unrelated, NETDEV_UNREGISTER, false);
@@ -9751,7 +9760,9 @@ static void test_device_dependencies(void)
     struct flow_block_cb *cb = flow_block_cb_lookup(&block, ft_rule_callback, &in);
     assert(cb && ft_replace(cb->cb_priv, &cls) == 0);
     assert(ft_bound == 1 && in.refs == 1 && out.refs == 1);
-    device_event(&out, NETDEV_UNREGISTER, true); /* Egress has no binding. */
+    /* The backstop again, with no close first: an egress with no binding,
+     * still the direction's port. */
+    device_event(&out, NETDEV_UNREGISTER, true);
     device_event(&in, NETDEV_UNREGISTER, true);
     device_event(&unrelated, NETDEV_UNREGISTER, false);
     /* An upper change on either port retires the flow through it, counted as
@@ -10631,6 +10642,72 @@ static void test_stopping_port(void)
             ft_neigh_invalidate(ft_find(&binding, cls.cookie));
         ft_retire_workfn(NULL);
         assert(!ft_count && !live_hw && handle.refs == 1 && !allocated);
+    }
+}
+
+/* A device leaves in the order the kernel removes it: the close raises
+ * GOING_DOWN and DOWN, and the same RTNL hold then raises UNREGISTER, with no
+ * admission between -- admission holds RTNL and refuses a port that is not
+ * running. A bound device's table is unbound before this adapter hears
+ * UNREGISTER: nf_tables' notifier, registered first since the adapter depends
+ * on nf_tables, does it. So a flow's egress that is no binding -- a port no
+ * table lists, an open VAP, a WireGuard device -- takes its flows out of the
+ * hardware at its close, and its unregistration finds none left: bindings and
+ * admission stay up, no other flow is retired by the device's own events,
+ * nothing latches. (A device IPv4 routes lead through also takes their
+ * nexthops along, and that sync retires every generation, the table up:
+ * ft_fib_event().) A bound port removed the same way latches nothing either.
+ * The global latch at UNREGISTER stays a backstop for an order the kernel
+ * does not deliver (test_device_dependencies). */
+static void test_removal_order(void)
+{
+    for (unsigned kind = 0; kind < 3; kind++) {
+        struct netdev_notifier_info info = { .dev = &out };
+        struct nf_flow_offload_handle other = { .refs = 1 };
+        u64 links = ft_link_invalidations, rearms = ft_rearms;
+        unsigned stopped_count;
+        bool stopped_invalid;
+
+        switch (kind) {
+        case 0: fixture(); break;
+        case 1: tcp_fixture(); vap_dev = &out; break;
+        default: wg_fixture(); break;
+        }
+        assert(bind_device(&in, FLOW_BLOCK_BIND) == 0);
+        struct cdx_ft_binding *b = bound_to(&block, &in);
+        assert(b && ft_replace(b, &cls) == 0 && ft_count == 1 && out.refs == 1);
+        assert(ft_device_role(&out) == FT_DEV_PORT);
+        rtnl = true;
+        assert(ft_netdev_event(NULL, NETDEV_GOING_DOWN, &info) == NOTIFY_DONE);
+        rtnl = false;
+        /* Read here, asserted below: what the close left is what
+         * UNREGISTER finds. */
+        stopped_count = ft_count;
+        stopped_invalid = ft_invalid;
+        assert(ft_netdev_event(NULL, NETDEV_DOWN, &info) == NOTIFY_DONE);
+        assert(ft_netdev_event(NULL, NETDEV_UNREGISTER, &info) == NOTIFY_DONE);
+        assert(!ft_invalid && ft_bound == 1 && ft_rearms == rearms);
+        assert(!stopped_count && !stopped_invalid && handle.invalid && !out.refs);
+        assert(ft_link_invalidations > links && ft_device_role(&out) == FT_DEV_UNUSED);
+        /* Admission is up: a fresh generation installs. */
+        if (kind == 1) vap_dev = NULL;
+        if (kind == 2) wg_unfixture();
+        if (kind) fixture();
+        cls.nf_handle = &other; cls.cookie++;
+        assert(ft_replace(b, &cls) == 0 && ft_count == 1 && !ft_invalid);
+        /* The bound port the same way: closed, unbound as nf_tables unbinds
+         * it, unregistered. */
+        info.dev = &in;
+        rtnl = true;
+        ft_netdev_event(NULL, NETDEV_GOING_DOWN, &info);
+        rtnl = false;
+        stopped_count = ft_count;
+        stopped_invalid = ft_invalid;
+        ft_netdev_event(NULL, NETDEV_DOWN, &info);
+        assert(bind_device(&in, FLOW_BLOCK_UNBIND) == 0);
+        ft_netdev_event(NULL, NETDEV_UNREGISTER, &info);
+        assert(!stopped_count && !stopped_invalid && other.invalid);
+        assert(!ft_invalid && !ft_bound && !in.refs && !allocated && other.refs == 1);
     }
 }
 
@@ -12107,9 +12184,12 @@ static void test_xlat_register(void)
 }
 
 /* The ports a translated pair holds with nothing bound: a port stopping takes
- * the session out before the notifier returns, and one unregistering latches
- * the invalidation that retires it, which gives back the references that
- * would otherwise hold the unregistration open. */
+ * the session out before the notifier returns. One unregistering while a
+ * session still uses it -- here a session admitted again after the close,
+ * which the kernel rules out, admission refusing a port that is not running
+ * under the RTNL the close and the unregistration share -- falls to the
+ * backstop latch, which retires it with nothing bound and gives back the
+ * references that would otherwise hold the unregistration open. */
 static void test_xlat_ports(void)
 {
     struct netdev_notifier_changeupper_info info = { .info.dev = &in };
@@ -12572,6 +12652,7 @@ int main(void)
     test_teardown_delta();
     test_device_recovery();
     test_stopping_port();
+    test_removal_order();
     test_transient_admission();
     test_allocation_admission_recovery();
     test_installed_reoffer();

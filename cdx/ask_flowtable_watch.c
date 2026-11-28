@@ -870,11 +870,25 @@ int ft_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
 		 * session dropping or `ip link del` removes the route in the
 		 * same RTNL transaction, and the retirement that causes runs
 		 * asynchronously, so the watch list can still name the device
-		 * when this arrives. Only a port's removal stops admission
-		 * globally, below -- translated directions through it
-		 * included, which no binding's release would reach: the
-		 * invalidation they latch retires every entry on ft_entries,
-		 * and serves them with nothing bound (ft_invalidate()). */
+		 * when this arrives.
+		 *
+		 * By now a port -- bound, or a direction's ingress or egress,
+		 * an open VAP or a WireGuard device among them -- is no longer
+		 * either. The kernel closes a device before it unregisters it,
+		 * in the same RTNL hold, and the close's GOING_DOWN took every
+		 * direction through the port out of the hardware before it
+		 * returned (ft_port_stopping()); none can have been admitted
+		 * since, admission holding RTNL and refusing a port that is not
+		 * running. A bound port's table nf_tables has unbound already,
+		 * its notifier running ahead of this one since this module
+		 * depends on it, and the binding's release retired its own. So
+		 * a port takes the retirement here too, with nothing left for
+		 * it. One still bound, or still a direction's port, would be an
+		 * order the kernel does not deliver; it gets the global latch
+		 * below rather than a guess, which retires every entry on
+		 * ft_entries -- translated directions included, which no
+		 * binding's release reaches -- and serves them with nothing
+		 * bound (ft_invalidate()). */
 		if (ft_device_role(dev) != FT_DEV_PORT) {
 			ft_device_retire(dev, &ft_link_invalidations);
 			break;
