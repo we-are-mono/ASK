@@ -291,12 +291,16 @@ def test_health_keeps_one_rtnl_waiter(rtnl_stand_in):
     c.wait(lambda: rtnl_outstanding(c) is None)
 
 
-def test_health_fails_a_wedged_rtnl_within_its_bound(rtnl_stand_in):
-    """A request RTNL never answers fails the probe once it has waited the
-    bound -- 30 s, here 3 s -- and every probe after it at once, none asking
+@pytest.mark.parametrize("export", [None, "unreadable\n"])
+def test_health_fails_a_wedged_rtnl_within_its_bound(rtnl_stand_in, export):
+    """Where the kernel does not say how long RTNL's holder has held it, a
+    request RTNL never answers fails the probe once it has waited the bound
+    -- 30 s, here 3 s -- and every probe after it at once, none asking
     again; until then each probe is still waiting, not a miss. Once RTNL
     answers, the probe passes again in the same boot (A466)."""
     c = rtnl_stand_in
+    if export:
+        (c.root / "rtnl_hold_ms").write_text(export)
     (c.root / "rtnl-wedged").touch()
     started = time.monotonic()
     while True:
@@ -313,6 +317,55 @@ def test_health_fails_a_wedged_rtnl_within_its_bound(rtnl_stand_in):
     assert again.returncode == 1 and "RTNL has not answered" in again.stderr, again
     assert time.monotonic() - began < 0.5  # no window waited out
     assert [what for what, _, _ in rtnl_log(c)] == ["asked"], rtnl_log(c)
+    (c.root / "rtnl-wedged").unlink()
+    c.wait(lambda: rtnl_outstanding(c) is None)
+    healthy = c.run("health", check=False)
+    assert healthy.returncode == 0 and not healthy.stderr, healthy
+
+
+def test_health_rides_out_a_queue_of_short_rtnl_holds(rtnl_stand_in):
+    """A request queued behind a long line of short RTNL holds -- an
+    unprivileged user's link changes, looping from their own user and
+    network namespaces -- waits for the whole line, past the bound one
+    holder gets. While the kernel says RTNL's current holder has held it
+    for less than that, the line is moving: every probe is still waiting
+    (75), never a miss, however old its request. The request's age alone
+    failed them at the bound, three such probes a reset (A496)."""
+    c = rtnl_stand_in
+    (c.root / "rtnl_hold_ms").write_text("3\n")
+    (c.root / "rtnl-wedged").touch()
+    started = time.monotonic()
+    while time.monotonic() - started < 4.5:  # past the 3 s these tests build with
+        result = c.run("health", check=False)
+        assert result.returncode == RTNL_WAITING and "RTNL busy" in result.stderr, result
+        time.sleep(0.2)
+    assert [what for what, _, _ in rtnl_log(c)] == ["asked"], rtnl_log(c)
+    (c.root / "rtnl-wedged").unlink()
+    c.wait(lambda: rtnl_outstanding(c) is None)
+    healthy = c.run("health", check=False)
+    assert healthy.returncode == 0 and not healthy.stderr, healthy
+
+
+def test_health_fails_one_rtnl_holder_past_its_bound(rtnl_stand_in):
+    """What nothing queued behind it gets past is one holder keeping RTNL:
+    held that long, past the bound -- 30 s, here 3 s -- it fails the probe
+    at once, however young the request waiting behind it, and every probe
+    after it, none asking again. RTNL changing hands is waited for again,
+    and once it answers the probe passes in the same boot (A496)."""
+    c = rtnl_stand_in
+    hold = c.root / "rtnl_hold_ms"
+    hold.write_text("3000\n")
+    (c.root / "rtnl-wedged").touch()
+    began = time.monotonic()
+    held = c.run("health", check=False)
+    assert held.returncode == 1 and "RTNL held for 3000 ms by its current holder" in held.stderr, held
+    assert time.monotonic() - began < 1, held  # no request's age waited out
+    again = c.run("health", check=False)
+    assert again.returncode == 1 and "RTNL held for 3000 ms" in again.stderr, again
+    assert [what for what, _, _ in rtnl_log(c)] == ["asked"], rtnl_log(c)
+    hold.write_text("40\n")
+    moving = c.run("health", check=False)
+    assert moving.returncode == RTNL_WAITING and "RTNL busy" in moving.stderr, moving
     (c.root / "rtnl-wedged").unlink()
     c.wait(lambda: rtnl_outstanding(c) is None)
     healthy = c.run("health", check=False)

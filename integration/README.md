@@ -19,40 +19,48 @@ enable automatic recovery because fault tests deliberately stop the datapath.
   available; keep the OS watchdog running.
 
 `ask-flowtable health` returns 0 while networking is responsive, 75 while RTNL
-is busy (below), and 1 on invalid diagnostics, an RTNL request unanswered for
-30 seconds, or CDX's transaction held by one holder for five seconds. A probe
+is busy (below), and 1 on invalid diagnostics, RTNL held by one holder for 30
+seconds while a request waits for it, or CDX's transaction held by one holder
+for five seconds. A probe
 takes five seconds at most. It checks RTNL even when no flow exists. It runs as
 the service user (root) only: it keeps its RTNL record in the private
 `/run/ask-flowtable`, so anyone else's `ask-flowtable health` fails with
 "unsafe runtime directory".
 
-The kernel exports no RTNL holder or hold time, and a request it has queued
-cannot be withdrawn: `rtnl_lock()` sleeps uninterruptibly, so a requester
-killed at a deadline keeps its place. The probe therefore keeps one RTM_GETLINK
-outstanding at most, across probes and processes: a waiter process, holding
-`/run/ask-flowtable/health-rtnl.lock` until its answer is recorded in
-`/run/ask-flowtable/health-rtnl`, is never killed, and a probe that finds it
-waiting waits for its answer rather than asking again. Each probe takes the
-first answer it has not already been given: its own request's, the outstanding
-one's, or one that came after an earlier probe's five seconds were up. While
-the request outstanding has waited less than 30 seconds the probe exits 75: busy,
-no miss, the rest of the probe healthy. From 30 seconds on every probe fails at
-once, as it does once an answered request's lock has stayed held that long.
-The monitor gives up on a wedge within 55 seconds: a request made at most one
-probe period (10 s) after it began, the 30 s bound, up to 5 s until a probe
-sees it, and two more misses 5 s apart (A466).
+A request queued for RTNL cannot be withdrawn: `rtnl_lock()` sleeps
+uninterruptibly, so a requester killed at a deadline keeps its place. The probe
+therefore keeps one RTM_GETLINK outstanding at most, across probes and
+processes: a waiter process, holding `/run/ask-flowtable/health-rtnl.lock`
+until its answer is recorded in `/run/ask-flowtable/health-rtnl`, is never
+killed, and a probe that finds it waiting waits for its answer rather than
+asking again. Each probe takes the first answer it has not already been given:
+its own request's, the outstanding one's, or one that came after an earlier
+probe's five seconds were up (A466).
 
-That raises the bar; it does not remove it. RTNL's waiters queue in order and a
-passed-over head waiter is handed the next release, so a request waits for the
-sum of the holds queued ahead of it when it was made, short ones included. The
-probe therefore fails on 30 seconds of RTNL latency anywhere on the board,
-which it cannot tell from a wedge, and an unprivileged user can still cause
-that from their own user and network namespaces: thousands of tasks queueing
-cheap link changes, or one long hold such as a dying namespace's devices
-unregistered under a single RTNL hold. Persisting, it costs a reset and a
-recovery attempt, as 5 seconds did before, each probe stacking behind the last.
-Where nothing needs them, consumers can disable unprivileged user namespaces
-(A496).
+RTNL's waiters queue in order and a passed-over head waiter is handed the next
+release, so a request waits for the sum of the holds queued ahead of it, short
+ones included -- and an unprivileged user can queue thousands of cheap link
+changes from their own user and network namespaces. So the request's age is no
+verdict. ASK's kernel series exports how long RTNL's current holder has held
+it, read without RTNL: `/proc/sys/net/core/rtnl_hold_ms` (`net.core`), 0 while
+it is free. While a request waits and no holder has kept RTNL 30 seconds, the
+probe exits 75: busy, no miss, the rest of the probe healthy, however old the
+request. A holder that has kept it 30 seconds fails every probe at once, as
+does an answered request's lock still held that long. On a kernel without the
+export the request's own age is the rule: unanswered for 30 seconds, it fails.
+The monitor gives up on a wedge within 45 seconds: its holder's 30 s, up to 5 s
+until a probe sees it, and two more misses 5 s apart.
+
+One holder keeping RTNL 30 seconds still fails, by design: it is what a wedge
+looks like. An unprivileged user can still cause one -- a dying namespace's
+devices are unregistered under a single RTNL hold -- and one held through three
+probes, some 40 seconds, costs a reset and a recovery attempt. Where nothing
+needs them, consumers can disable unprivileged user namespaces
+(`user.max_user_namespaces=0`, which stops root's too, or a kernel without
+`CONFIG_USER_NS`) (A496). A request left unanswered
+while no holder keeps RTNL -- its waiter stopped, or stalled outside RTNL --
+keeps the probe at 75: no miss, and no proof to clear the budget or refund an
+attempt on.
 
 Its read of `/proc/ask_flowtable/status` waits for the transaction behind
 every caller queued for it; still waiting at the deadline while the

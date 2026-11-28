@@ -18,6 +18,7 @@ SRC_URI += "\
            file://080-wext-core-restore-ndo_do_ioctl.patch \
            file://093-netlink-name-every-cb-mutex-class.patch \
            file://094-qbman-kasan-sanitize-off.patch \
+           file://095-rtnetlink-rtnl-hold-time.patch \
            file://110-sdk-mainline-build-compat.patch \
            file://120-emc2305-dt-fan-control.patch \
            file://130-thermal-linear-governor.patch \

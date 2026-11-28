@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tomaz Zaman <tomaz@mono.si>
+Date: Sat, 28 Nov 2026 03:47:44 +0100
+Subject: [PATCH] rtnetlink: say how long RTNL's current holder has held it
+
+A watchdog that probes RTNL with a request waits for every hold queued
+ahead of it, so a queue of short holds -- which any local user can build
+from their own user and network namespaces -- looks the same as a holder
+that never lets RTNL go.
+
+Stamp the time the current holder took RTNL on every way in: rtnl_lock(),
+its interruptible and killable variants, rtnl_trylock() and
+refcount_dec_and_rtnl_lock(); the per-netns helpers take RTNL through
+these. Clear it on the one way out, __rtnl_unlock(), before the mutex is
+released. Export the age read-only as net.core.rtnl_hold_ms, in
+milliseconds, 0 while RTNL is free: read without RTNL, and clamped so a
+reader racing a new holder's stamp reads 0, never a wrapped age.
+
+The cost is one store on each acquire and release.
+
+Signed-off-by: Tomaz Zaman <tomaz@mono.si>
+---
+ net/core/dev.h             |  1 +
+ net/core/rtnetlink.c       | 51 +++++++++++++++++++++++++++++++++++---
+ net/core/sysctl_net_core.c | 23 +++++++++++++++++
+ 3 files changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/net/core/dev.h b/net/core/dev.h
+index b458e2777725e..09764cfd650ec 100644
+--- a/net/core/dev.h
++++ b/net/core/dev.h
+@@ -90,6 +90,7 @@ extern struct rw_semaphore dev_addr_sem;
+ /* rtnl helpers */
+ extern struct list_head net_todo_list;
+ void netdev_run_todo(void);
++unsigned int rtnl_held_ms(void);
+ 
+ /* netdev management, shared between various uAPI entry points */
+ struct netdev_name_node {
+diff --git a/net/core/rtnetlink.c b/net/core/rtnetlink.c
+index 800042f25cc8b..1571b392407ea 100644
+--- a/net/core/rtnetlink.c
++++ b/net/core/rtnetlink.c
+@@ -75,20 +75,54 @@ struct rtnl_link {
+ 
+ static DEFINE_MUTEX(rtnl_mutex);
+ 
++/* When RTNL's current holder took it, in jiffies and never 0; 0 while it is
++ * free. Written under RTNL by whoever takes or releases it, read without it
++ * (rtnl_held_ms()). Every way to take RTNL goes through the helpers below, the
++ * per-netns variants included, and every release through __rtnl_unlock().
++ */
++static unsigned long rtnl_held_since;
++
++static void rtnl_taken(void)
++{
++	WRITE_ONCE(rtnl_held_since, jiffies ?: 1);
++}
++
++/* How long RTNL's current holder has held it, in milliseconds; 0 while it is
++ * free. What waits for RTNL waits for every hold queued ahead of it; this
++ * tells a holder that keeps it from a queue of holders that each let it go.
++ * A reader that sees a new holder's stamp before the tick it was taken in
++ * reads 0, never a wrapped age.
++ */
++unsigned int rtnl_held_ms(void)
++{
++	unsigned long since = READ_ONCE(rtnl_held_since), now = jiffies;
++
++	return since && time_after(now, since) ? jiffies_to_msecs(now - since) : 0;
++}
++
+ void rtnl_lock(void)
+ {
+ 	mutex_lock(&rtnl_mutex);
++	rtnl_taken();
+ }
+ EXPORT_SYMBOL(rtnl_lock);
+ 
+ int rtnl_lock_interruptible(void)
+ {
+-	return mutex_lock_interruptible(&rtnl_mutex);
++	int err = mutex_lock_interruptible(&rtnl_mutex);
++
++	if (!err)
++		rtnl_taken();
++	return err;
+ }
+ 
+ int rtnl_lock_killable(void)
+ {
+-	return mutex_lock_killable(&rtnl_mutex);
++	int err = mutex_lock_killable(&rtnl_mutex);
++
++	if (!err)
++		rtnl_taken();
++	return err;
+ }
+ 
+ static struct sk_buff *defer_kfree_skb_list;
+@@ -140,6 +174,7 @@ void __rtnl_unlock(void)
+ 	 */
+ 	WARN_ON(!list_empty(&net_todo_list));
+ 
++	WRITE_ONCE(rtnl_held_since, 0);
+ 	mutex_unlock(&rtnl_mutex);
+ 
+ 	while (head) {
+@@ -160,7 +195,11 @@ EXPORT_SYMBOL(rtnl_unlock);
+ 
+ int rtnl_trylock(void)
+ {
+-	return mutex_trylock(&rtnl_mutex);
++	int locked = mutex_trylock(&rtnl_mutex);
++
++	if (locked)
++		rtnl_taken();
++	return locked;
+ }
+ EXPORT_SYMBOL(rtnl_trylock);
+ 
+@@ -172,7 +211,11 @@ EXPORT_SYMBOL(rtnl_is_locked);
+ 
+ bool refcount_dec_and_rtnl_lock(refcount_t *r)
+ {
+-	return refcount_dec_and_mutex_lock(r, &rtnl_mutex);
++	bool locked = refcount_dec_and_mutex_lock(r, &rtnl_mutex);
++
++	if (locked)
++		rtnl_taken();
++	return locked;
+ }
+ EXPORT_SYMBOL(refcount_dec_and_rtnl_lock);
+ 
+diff --git a/net/core/sysctl_net_core.c b/net/core/sysctl_net_core.c
+index 8cf04b57ade1e..acd029f5d4b4f 100644
+--- a/net/core/sysctl_net_core.c
++++ b/net/core/sysctl_net_core.c
+@@ -334,6 +334,24 @@ static int proc_do_rss_key(const struct ctl_table *table, int write,
+ 	return proc_dostring(&fake_table, write, buffer, lenp, ppos);
+ }
+ 
++/* How long RTNL's current holder has held it (ms), 0 while it is free; read
++ * without RTNL, so that a watchdog waiting for it can tell one holder that
++ * keeps it from a queue of short holds.
++ */
++static int proc_rtnl_hold_ms(const struct ctl_table *table, int write,
++			     void *buffer, size_t *lenp, loff_t *ppos)
++{
++	unsigned int held = rtnl_held_ms();
++	struct ctl_table fake_table = {
++		.data	= &held,
++		.maxlen	= sizeof(held),
++	};
++
++	if (write)
++		return -EPERM;
++	return proc_douintvec(&fake_table, write, buffer, lenp, ppos);
++}
++
+ #ifdef CONFIG_BPF_JIT
+ static int proc_dointvec_minmax_bpf_enable(const struct ctl_table *table, int write,
+ 					   void *buffer, size_t *lenp,
+@@ -436,6 +454,11 @@ static struct ctl_table net_core_table[] = {
+ 		.mode		= 0444,
+ 		.proc_handler	= proc_do_rss_key,
+ 	},
++	{
++		.procname	= "rtnl_hold_ms",
++		.mode		= 0444,
++		.proc_handler	= proc_rtnl_hold_ms,
++	},
+ #ifdef CONFIG_BPF_JIT
+ 	{
+ 		.procname	= "bpf_jit_enable",
+-- 
+2.47.3
+

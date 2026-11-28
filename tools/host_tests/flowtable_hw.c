@@ -1624,6 +1624,12 @@ static void test_backend(void)
         flowtable_hold_ms_ops->get(shown, &flowtable_hold_ms_param);
         assert(!strcmp(shown, "0\n"));
         cdx_ft_begin();
+        /* A reader on another CPU may see the holder's stamp before the
+         * tick it was taken in: that reads 0, never a wrapped age. */
+        jiffies--;
+        flowtable_hold_ms_ops->get(shown, &flowtable_hold_ms_param);
+        assert(!strcmp(shown, "0\n"));
+        jiffies++;
         jiffies += HZ / 2;
         flowtable_hold_ms_ops->get(shown, &flowtable_hold_ms_param);
         assert(!strcmp(shown, "500\n"));

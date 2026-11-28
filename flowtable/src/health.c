@@ -67,10 +67,10 @@ error:
 #define FT_HEALTH_TIMEOUT_MS 5000
 #endif
 
-/* The longest RTNL may keep one of the probe's requests unanswered.
+/* The longest one holder may keep RTNL while one of the probe's requests waits
+ * for it.
  *
- * The kernel says neither who holds RTNL nor for how long, and a probe that
- * gives up on its request cannot take it back: rtnl_lock() sleeps
+ * A probe that gives up on its request cannot take it back: rtnl_lock() sleeps
  * uninterruptibly, so a killed requester stays queued until its turn. Asking
  * again queued the new request behind the old one and everything since, and
  * RTNL that answered every request 7 s late failed every probe -- three, and
@@ -79,29 +79,36 @@ error:
  * So the probe keeps at most one request outstanding, across probes and
  * processes, and never kills it: the process making it, the waiter, holds
  * RTNL_LOCK from before its request until its answer is recorded. A probe that
- * finds the lock held waits for that answer instead of asking again. RTNL fails
- * the probe once the request outstanding has waited FT_HEALTH_RTNL_MS, and
- * every probe from then on, at once; until then a probe whose window closes
- * first is still waiting (FT_HEALTH_WAITING), which is no miss.
+ * finds the lock held waits for that answer instead of asking again, and one
+ * whose window closes first is still waiting (FT_HEALTH_WAITING): no miss.
  *
- * That raises the bar; it does not remove it. RTNL is a mutex whose waiters
- * queue in arrival order, and a waiter passed over once at the head has the
- * next release handed to it (MUTEX_FLAG_HANDOFF): a request waits for the sum
- * of the holds queued ahead of it when it was made, short ones included, and
- * for nothing that arrives after it. So the probe fails on 30 s of RTNL
- * latency anywhere on the board, which is what a wedge looks like and what an
- * unprivileged user can still cause from their own user and network
- * namespaces -- thousands of tasks queueing cheap link changes, or one long
- * hold such as a dying namespace's devices unregistered under one RTNL hold.
- * Persisting, that costs a reset and a recovery attempt, as 5 s did before
- * with each probe stacking behind the last (A496). The longest benign holds
- * known are seconds (A397). A wedge fails the request outstanding 30 s after
- * it was asked, at most a probe period (10 s) after the wedge began; a probe
- * sees that within 5 s, and the monitor's third consecutive miss comes 10 s
- * later: it gives up within 55 s. */
+ * Nor does the request's age fail it. RTNL is a mutex whose waiters queue in
+ * arrival order, and a waiter passed over once at the head has the next
+ * release handed to it (MUTEX_FLAG_HANDOFF): a request waits for the sum of
+ * the holds queued ahead of it, short ones included, and an unprivileged user
+ * can queue thousands of cheap link changes from their own user and network
+ * namespaces. Failed at 30 s of age, that cost a reset and a recovery attempt
+ * (A496). What nothing queued behind it gets past is a holder that keeps RTNL,
+ * so, as for CDX's transaction (A411), the probe reads how long the current
+ * holder has held it (RTNL_HOLD, which ASK's kernel series exports) and fails
+ * once one has held it FT_HEALTH_RTNL_MS, however young its request; RTNL
+ * changing hands keeps it waiting, however old. Where the kernel does not say,
+ * the request's own age is the rule instead.
+ *
+ * One hold that long still fails, by design: it is what a wedge looks like,
+ * and an unprivileged user can still cause one -- a dying namespace's devices
+ * are unregistered under a single RTNL hold (cleanup_net()). Where nothing
+ * needs them, consumers disable unprivileged user namespaces. The longest
+ * benign holds known are seconds (A397). A request RTNL leaves unanswered while
+ * no holder keeps it -- its waiter stopped, or stalled outside RTNL -- keeps
+ * the probe waiting: no miss, and no proof to clear the budget on either. A
+ * wedge fails the probe once its holder has kept RTNL 30 s; a probe sees that
+ * within 5 s, and the monitor's third consecutive miss comes 10 s later: it
+ * gives up within 45 s. */
 #ifndef FT_HEALTH_RTNL_MS
 #define FT_HEALTH_RTNL_MS 30000
 #endif
+#define RTNL_HOLD "/proc/sys/net/core/rtnl_hold_ms"
 
 /* The waiter's lock, held for its life; and the record, whose own lock every
  * reader and writer holds for the read or write alone. Holding the record's,
@@ -132,6 +139,7 @@ struct rtnl_wait {
 	pid_t waiter;         /* the waiter it started, 0 for none */
 	int64_t age_ms;       /* how long the request outstanding has waited */
 	bool kept;            /* or how long since its answer, the lock still held */
+	long held_ms;         /* how long RTNL's holder had held it, -1 unsaid */
 };
 
 /* One step of the probe as its child reports it: what it concluded and why,
@@ -172,6 +180,16 @@ static long transaction_held_ms(void)
 	long held = -1;
 	FILE *f = fopen(FT_CDX_MODULE "/parameters/flowtable_hold_ms", "r");
 	if (f) { if (fscanf(f, "%ld", &held) != 1) held = -1; fclose(f); }
+	return held;
+}
+
+/* How long RTNL's current holder has held it, 0 while it is free; -1 where
+ * the kernel does not say. Read without RTNL. */
+static long rtnl_held_ms(void)
+{
+	long held = -1;
+	FILE *f = fopen(RTNL_HOLD, "r");
+	if (f) { if (fscanf(f, "%ld", &held) != 1 || held < 0) held = -1; fclose(f); }
 	return held;
 }
 
@@ -306,6 +324,7 @@ static int rtnl_look(struct ft_ctx *ctx, struct rtnl_wait *w, int64_t lock_by)
 		w->want = r.asked;
 		w->age_ms = 0;
 		w->kept = false;
+		w->held_ms = -1;
 		return 1;
 	}
 	if (lock < 0 || errno != EWOULDBLOCK) {
@@ -336,7 +355,16 @@ static int rtnl_look(struct ft_ctx *ctx, struct rtnl_wait *w, int64_t lock_by)
 	}
 	if (!w->want) w->want = r.asked;
 	w->age_ms = now - r.asked_ms;
-	if (w->age_ms >= FT_HEALTH_RTNL_MS) {
+	/* One holder keeping RTNL fails it, however young the request; a queue
+	 * changing hands does not, however old. Unsaid, the request's age. */
+	w->held_ms = rtnl_held_ms();
+	if (w->held_ms >= FT_HEALTH_RTNL_MS) {
+		snprintf(ctx->err, sizeof(ctx->err),
+			 "RTNL held for %ld ms by its current holder; its health request waited %lld ms",
+			 w->held_ms, (long long)w->age_ms);
+		return -1;
+	}
+	if (w->held_ms < 0 && w->age_ms >= FT_HEALTH_RTNL_MS) {
 		snprintf(ctx->err, sizeof(ctx->err), "RTNL has not answered a health request for %lld ms",
 			 (long long)w->age_ms);
 		return -1;
@@ -370,6 +398,10 @@ static int rtnl_wait(struct ft_ctx *ctx, struct rtnl_wait *w, int64_t deadline)
 				snprintf(ctx->err, sizeof(ctx->err),
 					 "RTNL health request answered %lld ms ago, its lock still held, of the %d ms allowed",
 					 (long long)w->age_ms, FT_HEALTH_RTNL_MS);
+			else if (w->held_ms >= 0)
+				snprintf(ctx->err, sizeof(ctx->err),
+					 "RTNL busy: its health request has waited %lld ms, its holder held it %ld of the %d ms one may",
+					 (long long)w->age_ms, w->held_ms, FT_HEALTH_RTNL_MS);
 			else
 				snprintf(ctx->err, sizeof(ctx->err),
 					 "RTNL busy: its health request has waited %lld ms of the %d ms it may",
@@ -383,7 +415,7 @@ static int rtnl_wait(struct ft_ctx *ctx, struct rtnl_wait *w, int64_t deadline)
 int ft_health(struct ft_ctx *ctx)
 {
 	struct ft_probe_step step;
-	struct rtnl_wait rtnl = {0};
+	struct rtnl_wait rtnl = {.held_ms = -1};
 	int64_t deadline = now_ms() + FT_HEALTH_TIMEOUT_MS;
 	int p[2], verdict, rc = -1;
 	pid_t child = -1;

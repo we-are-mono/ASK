@@ -53,8 +53,8 @@ struct ft_backend {
  * kernel reads; it changes nothing but its record of the RTNL request it
  * leaves outstanding. Returns 0 when healthy, -1 for a failed or late probe
  * (ctx->err), or FT_HEALTH_WAITING (ctx->err says how long) while RTNL has
- * yet to answer a request that has not waited FT_HEALTH_RTNL_MS -- busy, not
- * a miss, and with the rest healthy. CDX latches nothing a reboot alone
+ * yet to answer a request and no holder has kept it FT_HEALTH_RTNL_MS -- busy,
+ * not a miss, and with the rest healthy. CDX latches nothing a reboot alone
  * clears: a datapath restart, however long, forwards in software and is
  * healthy. */
 int ft_health(struct ft_ctx *ctx);

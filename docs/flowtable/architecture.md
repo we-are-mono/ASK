@@ -998,26 +998,27 @@ has held it, read without it. Every holder of the control mutex takes it
 through the transaction's entry points, CDX's timer tick included, so none
 reads as a free transaction however long it keeps it (A478).
 
-The probe's RTNL check, an RTM_GETLINK that takes RTNL, has no such number to
-read: the kernel exports no RTNL holder or hold time. Its rule is the
-request's own age instead. A requester that sleeps in `rtnl_lock()` cannot be
-withdrawn -- killed, it keeps its place -- so a probe that gave up at its 5 s
-deadline and asked again queued behind its own previous request, and RTNL
-answering every request 7 s late failed every probe (A466). The probe keeps
-one request outstanding at most, across probes and processes, made by a waiter
-process that holds `health-rtnl.lock` in the runtime directory until its
-answer is recorded; a probe finding it held waits for that answer. A request
-still unanswered when a probe's window closes is no miss (`health` exits 75)
-until it has waited 30 s; from then on every probe fails at once. That raises
-the bar without removing it: RTNL's waiters queue in order and a passed-over
-head waiter is handed the next release, so the request waits for the sum of
-the holds queued ahead of it, short ones included. 30 s of RTNL latency
-anywhere on the board fails the probe, and an unprivileged user can still
-cause that from their own namespaces -- thousands of tasks queueing cheap link
-changes, or a dying namespace's devices unregistered under one hold -- at the
-cost of a reset and a recovery attempt (A496). The probe reads the backend
-meanwhile, under the transaction rule above
-([platform integration](../../integration/README.md)).
+The probe's RTNL check, an RTM_GETLINK that takes RTNL, follows the same rule.
+A requester that sleeps in `rtnl_lock()` cannot be withdrawn -- killed, it
+keeps its place -- so a probe that gave up at its 5 s deadline and asked again
+queued behind its own previous request, and RTNL answering every request 7 s
+late failed every probe (A466). The probe keeps one request outstanding at
+most, across probes and processes, made by a waiter process that holds
+`health-rtnl.lock` in the runtime directory until its answer is recorded; a
+probe finding it held waits for that answer. RTNL's waiters queue in order and
+a passed-over head waiter is handed the next release, so the request waits for
+the sum of the holds queued ahead of it, short ones included, and an
+unprivileged user can queue thousands of cheap link changes from their own
+namespaces: failed at 30 s of age, that cost a reset and a recovery attempt
+(A496). Kernel patch 095 records when RTNL's current holder took it, on every
+way in, and exports the age as `net.core.rtnl_hold_ms`, read without RTNL. A
+request still unanswered when a probe's window closes is no miss (`health`
+exits 75) however old, until one holder has kept RTNL 30 s; from then on every
+probe fails at once. One hold that long still fails, by design -- it is what a
+wedge looks like, and a dying namespace's devices unregistered under a single
+hold can still cause one -- and on a kernel without the export the request's
+own age is the rule. The probe reads the backend meanwhile, under the
+transaction rule above ([platform integration](../../integration/README.md)).
 
 Pending retirement includes entries CDX parked for its own paths: a multicast
 group delete or listener swap, or an IPsec SA delete, whose barrier failed. The

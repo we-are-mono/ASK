@@ -33,6 +33,7 @@ def controller(tmp_path):
         "/proc/ask_flowtable/qos_classes": str(tmp_path / "qos_classes"),
         "/proc/sys/kernel/random/boot_id": str(tmp_path / "boot_id"),
         "/sys/module/cdx": str(tmp_path / "cdx"),
+        "/proc/sys/net/core/rtnl_hold_ms": str(tmp_path / "rtnl_hold_ms"),
         "/sys/module/ask_flowtable/parameters/multicast": str(tmp_path / "multicast"),
         "/sys/module/ask_flowtable/parameters/qos_mark_mask": str(tmp_path / "qos_mark_mask"),
         "/sys/module/ask_flowtable/parameters/route_mark_mask": str(tmp_path / "route_mark_mask"),

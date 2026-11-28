@@ -274,12 +274,14 @@ static void cdx_ft_taken(void)
  * /proc/ask_flowtable/status waits for it behind every caller queued for it, which
  * under a route-flap storm with traffic in software took seconds while every
  * holder let it go in turn (A411): what nothing behind it gets past is a
- * holder that keeps it, which this shows. */
+ * holder that keeps it, which this shows. A reader that sees a new holder's
+ * stamp before the tick it was taken in reads 0, never a wrapped age. */
 static int ft_hold_ms_get(char *buffer, const struct kernel_param *kp)
 {
-	unsigned long since = READ_ONCE(ft_held_since);
+	unsigned long since = READ_ONCE(ft_held_since), now = jiffies;
 
-	return sysfs_emit(buffer, "%u\n", since ? jiffies_to_msecs(jiffies - since) : 0);
+	return sysfs_emit(buffer, "%u\n",
+			  since && time_after(now, since) ? jiffies_to_msecs(now - since) : 0);
 }
 
 static int ft_hold_ms_set(const char *val, const struct kernel_param *kp)

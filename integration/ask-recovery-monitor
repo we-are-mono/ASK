@@ -15,9 +15,9 @@ max_misses=3
 while :; do
 	status=0
 	ask-flowtable health || status=$?
-	# 75: RTNL has yet to answer the probe's request, which has not waited
-	# the bound the probe fails it at (30 s); the rest is healthy. Busy, not
-	# a miss -- but no proof to clear the budget on either.
+	# 75: RTNL has yet to answer the probe's request, and no holder has kept
+	# it the 30 s the probe fails it at; the rest is healthy. Busy, not a
+	# miss -- but no proof to clear the budget on either.
 	if [ "$status" = 0 ] || [ "$status" = 75 ]; then
 		misses=0
 	else
