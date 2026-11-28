@@ -3,7 +3,6 @@ Description=Monitor ASK datapath health
 Requires=ask-recovery-budget.service
 After=ask-recovery-budget.service
 Before=ask-flowtable.service
-OnFailure=ask-recovery-reboot.service
 
 [Service]
 Type=notify
@@ -12,4 +11,19 @@ ExecStart=/usr/libexec/ask-recovery-monitor systemd
 WatchdogSec=15s
 WatchdogSignal=SIGKILL
 TimeoutStartSec=10s
-TimeoutStopSec=1s
+# A stop or restart signals the monitor alone. What it leaves behind ends on
+# its own: a probe within its five seconds, and the probe's RTNL waiter, asleep
+# in rtnl_lock() for as long as RTNL takes, once RTNL answers -- it is never
+# killed and has to outlive the probe that started it. Signalled with the rest
+# and waited for, a child sleeping uninterruptibly timed the stop out.
+KillMode=process
+# Only the monitor's own failure resets the board: it gave up on the datapath
+# (its exit status, before it is ready too), it hung (the watchdog) or
+# something killed it. Not a stop or restart that timed out, nor a start that
+# timed out before the monitor was ready, which kept ASK's hardware off --
+# OnFailure= reset on any of them (A497).
+ExecStopPost=/bin/sh -c 'case "$$SERVICE_RESULT" in exit-code|signal|core-dump|watchdog|oom-kill) exec systemctl start --no-block ask-recovery-reboot.service ;; esac'
+# The request above runs within this, on however loaded a board.
+TimeoutStopSec=10s
+# How long a monitor the watchdog killed is waited for before the request.
+TimeoutAbortSec=1s

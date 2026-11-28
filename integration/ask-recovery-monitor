@@ -51,5 +51,6 @@ if [ "$platform" = openwrt ]; then
 	logger -t ask-recovery 'ASK failed; waiting for hardware watchdog reset'
 	while :; do sleep 60; done
 fi
-# systemd's OnFailure unit records the reason and requests the reboot.
+# On this exit status the unit's ExecStopPost starts ask-recovery-reboot.service,
+# which records the reason and reboots.
 exit 1

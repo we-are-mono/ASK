@@ -132,12 +132,24 @@ and service names to its own service definitions.
    `/dev/watchdog0`; the budget service checks this before reserving an attempt.
    Starting the consumer's `ask-flowtable.service` pulls in recovery automatically.
 
-The monitor sends systemd a heartbeat only after a successful probe. Probe
-failure or a stalled monitor activates `ask-recovery-reboot.service`, which
-records the reason and requests an immediate reboot. Immediate reboot bypasses
-normal filesystem shutdown; use it here because orderly shutdown may wait on
-the same stuck networking locks. The hardware watchdog covers a stuck PID 1 or
-reboot. Budget failure itself has **no** reboot action.
+The monitor sends systemd a heartbeat after every probe it completes, misses
+included. Only the monitor's own failure activates
+`ask-recovery-reboot.service`, which records the reason and requests an
+immediate reboot: the monitor giving up after three misses (its exit status), a
+stalled monitor (the watchdog, `WatchdogSec=`), or one something killed. The
+unit's `ExecStopPost=` reads that from `$SERVICE_RESULT`. A stop or restart of
+the unit is no failure: it signals the monitor alone (`KillMode=process`) and
+leaves what it started to end on its own -- a probe within five seconds, and the
+probe's RTNL waiter once RTNL answers. That waiter sleeps uninterruptibly in
+`rtnl_lock()` and is never killed; a stop that signalled it with the rest and
+waited for it timed out, marked the unit failed, and an `OnFailure=` reboot
+turned an operator's restart into a reset and a recovery attempt (A497). A
+stop that times out all the same resets nothing, nor does a start that times
+out before the monitor is ready, which keeps ASK's hardware off; a monitor that
+exits non-zero resets, before it is ready too. Immediate reboot bypasses normal
+filesystem shutdown; use it here because orderly shutdown may wait on the same
+stuck networking locks. The hardware watchdog covers a stuck PID 1 or reboot.
+Budget failure itself has **no** reboot action.
 
 ## OpenWrt
 
@@ -160,7 +172,10 @@ status. Its per-service watchdog restarts a
 stalled monitor. On datapath failure the monitor saves the reason and asks
 procd to stop feeding **without magic close**, allowing the hardware to reset.
 No ASK process opens the watchdog device. Stopping this service deliberately
-removes ASK health monitoring; the general OS watchdog continues running.
+removes ASK health monitoring; the general OS watchdog continues running. A
+stop never resets: procd signals the monitor alone, waits for it and nothing
+else, and has no failure action -- only the monitor's own loop stops the
+hardware feed.
 
 ## Qualification
 

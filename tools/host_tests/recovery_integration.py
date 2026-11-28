@@ -3,9 +3,17 @@
 from ask_orch.process import run_process
 import os
 from pathlib import Path
+import shlex
+import shutil
+import signal
 import stat
+import time
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+RECOVERY_UNIT = ROOT / "integration/systemd/ask-recovery.service"
+REBOOT_UNIT = "ask-recovery-reboot.service"
 
 
 def test_platform_recovery_hooks(tmp_path):
@@ -85,7 +93,7 @@ echo "${WDT_STATUS:-running}"
         assert sum(line == "ask health" for line in lines[:cleared]) == 3, recovered
         if platform == "systemd":
             assert "notify --ready WATCHDOG=1" in calls
-            assert "ask recovery-failed" not in calls  # native OnFailure unit owns it
+            assert "ask recovery-failed" not in calls  # the unit's reboot unit records it
         else:
             assert '"magicclose":false,"stop":true' in calls
             assert "ask recovery-failed" in calls
@@ -183,8 +191,6 @@ def test_systemd_units_parse(tmp_path):
     """systemd accepts every shipped unit: syntax, specifiers and the `$$`
     escapes in the shutdown refund. The binaries they name are not on this
     host, which is the one complaint allowed."""
-    import shutil
-    import pytest
     if not shutil.which("systemd-analyze"):
         pytest.skip("systemd-analyze is not installed")
     units = sorted((ROOT / "integration/systemd").glob("*.service")) + \
@@ -223,3 +229,196 @@ def test_systemd_refund_gate(tmp_path):
                          "TEST_ROOT": str(tmp_path), "SYSTEM_STATE": state, "HEALTH": health},
                     capture_output=True, timeout=5)
         assert ("ask recovery-clean" in calls.read_text()) == refunded, (state, health, calls.read_text())
+
+
+def unit_directives(path):
+    """(section, key, value) for each of a unit file's directives, in order."""
+    section, directives = None, []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("["):
+            section = line.strip("[]")
+            continue
+        assert not line.endswith("\\"), line  # none of ours continues a line
+        key, value = line.split("=", 1)
+        directives.append((section, key.strip(), value.strip()))
+    return directives
+
+
+def reboot_requested(directives, result, calls):
+    """Whether the monitor's unit, ended with $SERVICE_RESULT `result`, asked
+    for the reset, by systemd's contract: OnFailure= starts its units whenever
+    the unit fails -- ends with any result but success -- and ExecStopPost=
+    asks for it itself (`calls`: what it ran systemctl with)."""
+    on_failure = " ".join(v for _, k, v in directives if k == "OnFailure").split()
+    return (result != "success" and REBOOT_UNIT in on_failure) or \
+        f"start --no-block {REBOOT_UNIT}" in calls
+
+
+# How the monitor's unit can end ($SERVICE_RESULT), and whether that is the
+# monitor's own failure, which resets the board: it gave up on the datapath
+# (exit-code, ready or not yet), hung (watchdog) or was killed (signal,
+# core-dump, oom-kill). A stop or restart that outlasted its timeout is none
+# (timeout), nor is a start that timed out before the monitor was ready, broke
+# the readiness protocol, could not be spawned or was refused, which kept ASK's
+# hardware off (timeout, protocol, resources, start-limit-hit), nor an
+# ExecCondition= the unit does not have (exec-condition) (A497).
+MONITOR_ENDS = {"success": False, "timeout": False, "protocol": False, "resources": False,
+                "start-limit-hit": False, "exec-condition": False, "exit-code": True,
+                "signal": True, "core-dump": True, "watchdog": True, "oom-kill": True}
+
+
+def test_systemd_monitor_resets_on_its_own_failure_only(tmp_path):
+    """Every way the monitor's unit can end, through the unit as systemd runs
+    it: its ExecStopPost= commands with $SERVICE_RESULT set and `$$`
+    unescaped, and OnFailure= taken at its word. Only the monitor's own
+    failure asks for the reset; an operator's stop or restart that a child
+    asleep in rtnl_lock() timed out cost a reset and a recovery attempt. A
+    stop signals the monitor alone, so it does not wait for that child."""
+    directives = unit_directives(RECOVERY_UNIT)
+    assert ("Service", "KillMode", "process") in directives
+    stop_post = [v for _, k, v in directives if k == "ExecStopPost"]
+    calls = tmp_path / "calls"
+    (tmp_path / "systemctl").write_text('#!/bin/sh\necho "$*" >> "$TEST_ROOT/calls"\n')
+    (tmp_path / "systemctl").chmod(0o755)
+    for result, resets in MONITOR_ENDS.items():
+        calls.write_text("")
+        for command in stop_post:
+            argv = [arg.replace("$$", "$") for arg in shlex.split(command.lstrip("-@+!:"))]
+            ran = run_process(argv, env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                                         "TEST_ROOT": str(tmp_path), "SERVICE_RESULT": result,
+                                         "EXIT_CODE": "exited", "EXIT_STATUS": "1"},
+                              capture_output=True, text=True, timeout=5)
+            assert ran.returncode == 0, (result, ran.stderr)
+        assert reboot_requested(directives, result, calls.read_text()) == resets, (result, calls.read_text())
+
+
+# The monitor as its unit sees it. It leaves behind a child that systemd cannot
+# end in time, as the probe's RTNL waiter is: asleep in rtnl_lock() however
+# long RTNL takes, it acts on no signal until it wakes, and one ignoring
+# SIGTERM keeps a stop that waits for it waiting as long. Then it runs on, gives
+# up (three misses: exit 1) or hangs (feeds the watchdog no more).
+STAND_IN_MONITOR = r'''#!/bin/sh
+sh -c 'trap "" TERM; echo $$ >> "$1"; exec sleep 600' sh "$TEST_ROOT/children" &
+systemd-notify --ready
+case "$MONITOR" in
+fail) sleep 0.3; exit 1 ;;
+hang) exec sleep 600 ;;
+esac
+while :; do systemd-notify WATCHDOG=1; sleep 0.2; done
+'''
+
+
+def user_manager():
+    """Whether a systemd user manager answers here to run transient units."""
+    if not shutil.which("systemd-run") or not shutil.which("systemctl"):
+        return False
+    state = run_process(["systemctl", "--user", "is-system-running"], capture_output=True,
+                        text=True, timeout=10)
+    return state.stdout.strip() in {"running", "degraded"}
+
+
+def test_systemd_monitor_stops_cleanly_past_an_unkillable_child(tmp_path):
+    """The shipped monitor unit's service settings, run by a systemd user
+    manager around a stand-in monitor. A restart and a stop with a child the
+    manager cannot end in time -- the RTNL waiter -- end clean, with no reset
+    asked for, and leave the child to finish as the waiter must; the monitor
+    giving up or hanging still asks for one (A497). The reset unit belongs to
+    the system manager and reboots: a stand-in with its own name takes its
+    place in OnFailure= and ExecStopPost=, and only records that it ran --
+    started by OnFailure=, with the result the unit ended on, which only a
+    unit it starts is given."""
+    if not user_manager():
+        pytest.skip("no systemd user manager to run transient units in")
+    directives = unit_directives(RECOVERY_UNIT)
+    tag = f"ask-recovery-test-{os.getpid()}"
+    reboot = f"{tag}-reboot.service"
+    monitor, children, requests = tmp_path / "monitor", tmp_path / "children", tmp_path / "requests"
+    monitor.write_text(STAND_IN_MONITOR)
+    monitor.chmod(0o755)
+    # ExecStopPost='s systemctl, run as the user's: a unit of theirs to start.
+    (tmp_path / "systemctl").write_text(f'#!/bin/sh\nexec {shutil.which("systemctl")} --user "$@"\n')
+    (tmp_path / "systemctl").chmod(0o755)
+    # A unit file the user manager finds there when OnFailure= first names it.
+    found = Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd/user"
+    made = not found.exists()
+    found.mkdir(parents=True, exist_ok=True)
+    (found / reboot).write_text(
+        "[Service]\nType=oneshot\n"
+        f"ExecStart=/bin/sh -c 'echo \"requested:$$MONITOR_SERVICE_RESULT\" >> \"{requests}\"'\n")
+    units = []
+
+    def text(path):
+        return path.read_text() if path.exists() else ""
+
+    def pids():
+        return [int(pid) for pid in text(children).split()]
+
+    def start(mode, watchdog=None):
+        """The unit, ready, its monitor in `mode`."""
+        unit = f"{tag}-{mode}.service"
+        units.append(unit)
+        settings = [f"OnFailure={v.replace(REBOOT_UNIT, reboot)}"
+                    for section, k, v in directives if section == "Unit" and k == "OnFailure"]
+        for section, key, value in directives:
+            if section == "Service" and key != "ExecStart":
+                if key == "WatchdogSec" and watchdog:
+                    value = watchdog
+                settings.append(f"{key}={value.replace(REBOOT_UNIT, reboot)}")
+        settings += [f'Environment="PATH={tmp_path}:/usr/local/bin:/usr/bin:/bin"',
+                     f'Environment="TEST_ROOT={tmp_path}"', f"Environment=MONITOR={mode}"]
+        run_process(["systemd-run", "--user", "--quiet", f"--unit={unit}",
+                     *[arg for setting in settings for arg in ("-p", setting)], str(monitor)],
+                    check=True, timeout=30)
+        return unit
+
+    def requested(timeout):
+        """The reset requests made by the time one is, or `timeout` ends."""
+        deadline = time.monotonic() + timeout
+        while not text(requests) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return text(requests).split()
+
+    def show(unit):
+        shown = run_process(["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "Result"],
+                            capture_output=True, text=True, check=True, timeout=30).stdout
+        return dict(line.split("=", 1) for line in shown.splitlines())
+
+    try:
+        for mode, watchdog, result in (("fail", None, "exit-code"), ("hang", "2s", "watchdog")):
+            requests.write_text("")
+            unit = start(mode, watchdog)
+            asked = requested(10)
+            assert len(asked) == 1 and asked[0] in {"requested:", f"requested:{result}"}, (mode, asked)
+            assert show(unit) == {"ActiveState": "failed", "Result": result}, show(unit)
+        requests.write_text("")
+        before = len(pids())
+        unit = start("run")
+        run_process(["systemctl", "--user", "restart", unit], check=True, timeout=30)
+        run_process(["systemctl", "--user", "stop", unit], check=True, timeout=30)
+        assert show(unit) == {"ActiveState": "inactive", "Result": "success"}, show(unit)
+        # OnFailure= would have queued its start by the time stop returned.
+        assert requested(1) == [], text(requests)
+        deadline = time.monotonic() + 5
+        while len(pids()) < before + 2:
+            assert time.monotonic() < deadline, pids()
+            time.sleep(0.05)
+        left = pids()[before:]
+        assert all(Path(f"/proc/{pid}").exists() for pid in left), left
+    finally:
+        for pid in pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for unit in [*units, reboot]:
+            run_process(["systemctl", "--user", "stop", unit], capture_output=True, timeout=30)
+            run_process(["systemctl", "--user", "reset-failed", unit], capture_output=True, timeout=30)
+        (found / reboot).unlink(missing_ok=True)
+        if made:
+            try:
+                found.rmdir()
+            except OSError:
+                pass
