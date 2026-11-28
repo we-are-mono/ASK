@@ -16,15 +16,21 @@ copy. Folds three previously-separate OpenWrt build-compat patches
 Driver wiring (ex-705):
  - source the sdk_fman/sdk_dpaa Kconfigs and add their obj-$() entries
    under drivers/net/ethernet/freescale/; source + wire staging/fsl_qbman
-   (the qbman/bman/usdpaa driver, CONFIG_FSL_SDK_DPA). This is the
-   keystone that activates the vendored drivers.
+   (the qbman/bman driver, CONFIG_FSL_SDK_DPA). This is the keystone that
+   activates the vendored drivers.
 
 Mainline API shims (ex-710):
- - ioremap_cache_ns(): bman/qman portal CE cacheable maps. mainline has no
-   *_ns (PROT_NORMAL_NS) variant; NS is irrelevant on the non-secure
-   LS1046, so map it onto ioremap_cache (cacheable Normal memory).
- - pgprot_cached()/pgprot_cached_ns(): usdpaa mmap uses them for cacheable,
-   non-shareable userspace portal/buffer maps. mainline arm64 has neither.
+ - ioremap_cache_ns(): the bman/qman portals map their cache-enabled (CE)
+   region with it. NXP's _ns is non-shareable: its PROT_NORMAL_NS is
+   Normal write-back without PTE_SHARED ("normal cacheable non-shareable",
+   Haiying Wang, 2015). Here the region is mapped write-back
+   inner-shareable instead, by ioremap_cache(), coherent across the
+   LS1046A's single A72 cluster; the portals' DQRR stashing and the SDK's
+   dc cvac/ivac work under it. Mainline's own QBMan driver maps it
+   write-combine (QBMAN_MEMREMAP_ATTR).
+ - pgprot_cached()/pgprot_cached_ns(): USDPAA's mmap uses them for
+   cacheable, non-shareable userspace portal/buffer maps; mainline arm64
+   has neither. USDPAA is not in ASK's SDK copy, so nothing calls them.
  - phylink_interface_max_speed(): the sdk_dpaa MAC driver calls it;
    mainline keeps it static. Un-static + export.
  - skb_recycle(): dropped from mainline, kept by NXP and used by sdk_dpaa's
@@ -47,8 +53,8 @@ overlap when both are applied.
 
 Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
- arch/arm64/include/asm/io.h             |  4 ++++
- arch/arm64/include/asm/pgtable.h        |  7 +++++++
+ arch/arm64/include/asm/io.h             |  8 ++++++++
+ arch/arm64/include/asm/pgtable.h        |  8 ++++++++
  drivers/net/ethernet/freescale/Kconfig  |  2 ++
  drivers/net/ethernet/freescale/Makefile |  2 ++
  drivers/net/phy/phylink.c               |  3 ++-
@@ -58,33 +64,38 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  include/linux/phylink.h                 |  1 +
  include/linux/skbuff.h                  |  1 +
  net/core/skbuff.c                       | 26 +++++++++++++++++++++++++
- 11 files changed, 49 insertions(+), 1 deletion(-)
+ 11 files changed, 54 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm64/include/asm/io.h b/arch/arm64/include/asm/io.h
-index 16a423101bdcd..73daee06fd572 100644
+index 16a423101bdcd..e876edc2da914 100644
 --- a/arch/arm64/include/asm/io.h
 +++ b/arch/arm64/include/asm/io.h
-@@ -313,6 +313,10 @@ static inline void __iomem *ioremap_prot(phys_addr_t phys, size_t size,
+@@ -313,6 +313,14 @@ static inline void __iomem *ioremap_prot(phys_addr_t phys, size_t size,
  #include <asm-generic/io.h>
  
  #define ioremap_cache ioremap_cache
-+/* NXP DPAA SDK (bman/qman portal CE) maps cacheable memory via ioremap_cache_ns.
-+ * mainline lacks it; the NS attribute is irrelevant on the non-secure LS1046, so
-+ * map it onto ioremap_cache (cacheable Normal memory). */
++/* The NXP DPAA SDK's bman/qman portals map their cache-enabled (CE) region
++ * with ioremap_cache_ns, which mainline lacks. NXP's _ns is non-shareable: its
++ * PROT_NORMAL_NS is Normal write-back without PTE_SHARED. Here the region is
++ * mapped write-back inner-shareable instead, by ioremap_cache, coherent across
++ * the LS1046A's single A72 cluster; the portals' DQRR stashing and the SDK's
++ * dc cvac/ivac work under it. Mainline's own QBMan driver maps it
++ * write-combine (QBMAN_MEMREMAP_ATTR). */
 +#define ioremap_cache_ns(addr, size)	ioremap_cache((addr), (size))
  static inline void __iomem *ioremap_cache(phys_addr_t addr, size_t size)
  {
  	if (pfn_is_map_memory(__phys_to_pfn(addr)))
 diff --git a/arch/arm64/include/asm/pgtable.h b/arch/arm64/include/asm/pgtable.h
-index 2356678be4daf..280ba700602ba 100644
+index 2356678be4daf..6967b352106e9 100644
 --- a/arch/arm64/include/asm/pgtable.h
 +++ b/arch/arm64/include/asm/pgtable.h
-@@ -678,6 +678,13 @@ static inline void set_pud_at(struct mm_struct *mm, unsigned long addr,
+@@ -678,6 +678,14 @@ static inline void set_pud_at(struct mm_struct *mm, unsigned long addr,
  	__pgprot_modify(prot, PTE_ATTRINDX_MASK, PTE_ATTRINDX(MT_DEVICE_nGnRnE) | PTE_PXN | PTE_UXN)
  #define pgprot_writecombine(prot) \
  	__pgprot_modify(prot, PTE_ATTRINDX_MASK, PTE_ATTRINDX(MT_NORMAL_NC) | PTE_PXN | PTE_UXN)
-+/* NXP DPAA SDK (usdpaa mmap) uses pgprot_cached_ns for cacheable, non-shareable
-+ * userspace mappings of portal/buffer memory. mainline arm64 has neither macro. */
++/* The NXP DPAA SDK's USDPAA mmap uses pgprot_cached_ns for cacheable,
++ * non-shareable userspace mappings of portal/buffer memory; mainline arm64 has
++ * neither macro. USDPAA is not in ASK's SDK copy, so nothing calls them. */
 +#define pgprot_cached(prot) \
 +	__pgprot_modify(prot, PTE_ATTRINDX_MASK, PTE_ATTRINDX(MT_NORMAL) | \
 +			PTE_PXN | PTE_UXN)
