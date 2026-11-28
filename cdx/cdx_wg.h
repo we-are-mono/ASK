@@ -82,9 +82,12 @@ void cdx_wg_tc_forget(void);
  * The age bounds what an answer read beside the ruleset, which no commit
  * moves: the outer conntrack entry -- whether there is one, which way it was
  * opened, whether it saw a reply, its mark, a translation or a helper -- that
- * `ct state` and `ct mark` rules read. (A set the packet path fills or lets
- * expire, the walks take as able to go either way, never by what it holds.)
- * No frame goes by an answer older than that, whoever gave it.
+ * `ct state` and `ct mark` rules read, and the device names (iifname/oifname)
+ * rules match -- the port's, and on the way out the WireGuard device's --
+ * which a rename changes. (A set the packet path fills or lets expire,
+ * the walks take as able to go either way, never by what it holds.) It runs
+ * from when the walk read them, and no frame goes by an answer older than
+ * that, whoever gave it.
  *
  * An outer header: the WireGuard device, the port, the IPv4/UDP pair and the
  * mark. One the router sends leaves by the port from the device, with the
@@ -152,10 +155,12 @@ static inline bool cdx_wg_ruleset_eq(const struct cdx_wg_ruleset *a,
  * registered any more. Under rcu_read_lock().
  *
  * cdx_wg_outer_set(): slot `i`'s answer, if it still holds `outer` and `rs`
- * is still the ruleset in force: `clear`, judged under `rs` just now. One
- * judged under a ruleset replaced since is dropped, the next pass judging what
- * replaced it. A received header's first answer, or one that differs from its
- * last, has the steers' tick look at their tuples now.
+ * is still the ruleset in force: `clear`, judged under `rs` by a walk begun at
+ * `walked` (jiffies, read before the walk), from which its age is counted.
+ * One judged under a ruleset replaced since is dropped, the next pass judging
+ * what replaced it; so is one walked before the answer the slot holds, or
+ * CDX_WG_OUTER_TTL ago already. A received header's first answer, or one that
+ * differs from its last, has the steers' tick look at their tuples now.
  *
  * cdx_wg_outer_free(): slot `i` free again, if it still holds `outer`.
  *
@@ -170,17 +175,18 @@ static inline bool cdx_wg_ruleset_eq(const struct cdx_wg_ruleset *a,
  * from the steers' workers, at most fifty times a second; `judge` judges one
  * header there and then, under rcu_read_lock(): from a steers' worker that
  * finds no answer standing for its tuple, with the control mutex held, and
- * from a steer queue's frame in softirq whose answer stands no more or is
- * half its age, with `refresh`: frames went past the hooks under the answer
- * before, so the outer conntrack entry is pushed out as they would have
- * pushed it. 0 when the hooks let its packets through untouched, else not,
- * -EAGAIN for a ruleset that moved under every walk, which is no answer; *rs
- * is the ruleset judged. It must not sleep. NULL for either stops that, and
- * returns once nothing can still be calling the ones before. */
+ * from a seal's or a steer queue's frame in softirq whose answer stands no
+ * more or is half its age, with `refresh`: frames went past the hooks under
+ * the answer before, so the outer conntrack entry is pushed out as they
+ * would have pushed it. 0 when the hooks let its packets through untouched,
+ * else not, -EAGAIN for a ruleset that moved under every walk, which is no
+ * answer; *rs is the ruleset judged. It must not sleep. NULL for either stops
+ * that, and returns once nothing can still be calling the ones before. */
 int cdx_wg_outer_get(unsigned int i, struct cdx_wg_outer *outer,
 		     unsigned long *used);
 void cdx_wg_outer_set(unsigned int i, const struct cdx_wg_outer *outer,
-		      const struct cdx_wg_ruleset *rs, bool clear);
+		      const struct cdx_wg_ruleset *rs, bool clear,
+		      unsigned long walked);
 void cdx_wg_outer_free(unsigned int i, const struct cdx_wg_outer *outer);
 void cdx_wg_outer_forget(void);
 void cdx_wg_outer_judge_on(void (*pass)(void),

@@ -337,8 +337,9 @@ static bool answered_now(int i, bool clear)
 	       cdx_wg_ruleset_eq(&cdx_wg_outers[i].rs, &now);
 }
 
-/* The adapter's answer for slot `i` under the ruleset in force: `clear`. */
-static void answer(int i, bool clear)
+/* The adapter's worker's answer for slot `i` under the ruleset in force,
+ * `clear`, from a walk that read the facts at `walked`. */
+static void answer_walked(int i, bool clear, unsigned long walked)
 {
 	struct cdx_wg_ruleset rs;
 	struct cdx_wg_outer got;
@@ -349,8 +350,14 @@ static void answer(int i, bool clear)
 	assert(cdx_wg_outer_get((unsigned int)i, &got, &used) == 1);
 	rcu_depth--;
 	cdx_wg_ruleset_read(&rs);
-	cdx_wg_outer_set((unsigned int)i, &got, &rs, clear);
+	cdx_wg_outer_set((unsigned int)i, &got, &rs, clear, walked);
 	assert(!bh_depth);
+}
+
+/* The same, from a walk just now. */
+static void answer(int i, bool clear)
+{
+	answer_walked(i, clear, jiffies);
 }
 
 /* A frame sealed for the peer: the outer pair it was sealed with. */
@@ -643,6 +650,52 @@ int main(void)
 	assert(s->state == CDX_WG_STEER_INSTALLED);
 	q = s->rxq;
 	assert(frame(q));
+
+	/* An answer's age runs from its walk, when it read the facts, not from
+	 * its store, which the adapter's worker can make seconds later, starved
+	 * in cond_resched(): one walked CDX_WG_OUTER_TTL - 2 ago stands two
+	 * ticks more, and one walked CDX_WG_OUTER_TTL ago is refused. */
+	jiffies += 2 * CDX_WG_OUTER_TTL;
+	used = jiffies - (CDX_WG_OUTER_TTL - 2);
+	answer_walked(slot, true, used);
+	assert(cdx_wg_outers[slot].judged == used && frame(q));
+	jiffies += 2;
+	assert(!frame(q));
+	answer_walked(slot, true, jiffies - CDX_WG_OUTER_TTL);
+	assert(cdx_wg_outers[slot].judged == used && !frame(q));
+	/* The worker walks the header, then sits starved while a frame judges
+	 * it again and finds the peer held; the worker's store comes last.
+	 * Walked before the frame's, it is refused: the frames stay held, and
+	 * the tick the frame's answer kicked takes the steer out. */
+	used = jiffies;
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	frame_rc = 1;
+	kicks = 0;
+	assert(!frame(q) && answered_now(slot, false) && kicks == 1);
+	frame_rc = -EAGAIN;
+	answer_walked(slot, true, used);
+	assert(answered_now(slot, false) && !frame(q));
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && !entries_live);
+	init_net.nft.base_seq++;
+	answer(slot, true);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED);
+	q = s->rxq;
+	assert(frame(q));
+	/* A frame's walk that found no outer conntrack entry, or no memory in
+	 * softirq, is no answer: the one standing stays, and no steer comes
+	 * out for it. */
+	jiffies += CDX_WG_OUTER_REFRESH;
+	used = cdx_wg_outers[slot].judged;
+	i = frame_judged;
+	kicks = 0;
+	frame_rc = -ENOMEM;
+	assert(frame(q) && frame_judged == i + 1 && cdx_wg_outers[slot].judged == used && !kicks);
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	frame_rc = -ENOENT;
+	assert(frame(q) && frame_judged == i + 2 && cdx_wg_outers[slot].judged == used && !kicks);
+	frame_rc = -EAGAIN;
 
 	/* A peer no longer sending from the tuple: out, whatever the hooks
 	 * say, held or not. */

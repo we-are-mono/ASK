@@ -152,12 +152,21 @@ static void ask_pass(void)
 	asks++;
 }
 
-/* The adapter's judgement of one header at once: a steer's question and a
- * steer queue frame's (wireguard_rx_hooks.py), never the seal's. */
+/* The adapter's judgement of one header at once, as a seal's frame asks it in
+ * softirq, under RCU, of the header it would write (a steer's and a steer
+ * queue frame's are wireguard_rx_hooks.py's): `seal_rc`, by default none to
+ * be had -- a ruleset moving under every walk -- so that what the adapter's
+ * worker does is what decides, until a case says otherwise. */
+static int seal_rc = -EAGAIN;
+static unsigned int seal_judged;
+static bool seal_refresh;
 static int judge_now(const struct cdx_wg_outer *o, bool refresh, struct cdx_wg_ruleset *rs)
 {
-	assert(0);
-	return 1;
+	assert(in_softirq_now && rcu_depth && !bh_depth && !o->rx);
+	seal_judged++;
+	seal_refresh = refresh;
+	cdx_wg_ruleset_read(rs);
+	return seal_rc;
 }
 
 /* A packet the seal is about to seal, with the template's cookie: in the seal
@@ -203,7 +212,7 @@ static int judge(unsigned int i, struct cdx_wg_outer *got, bool clear)
 	rcu_depth--;
 	if (live > 0) {
 		cdx_wg_ruleset_read(&rs);
-		cdx_wg_outer_set(i, got, &rs, clear);
+		cdx_wg_outer_set(i, got, &rs, clear, jiffies);
 	}
 	assert(!bh_depth);
 	return live;
@@ -217,7 +226,7 @@ static void answer_for(unsigned int i, const struct cdx_wg_outer *o,
 	struct cdx_wg_ruleset now;
 
 	cdx_wg_ruleset_read(&now);
-	cdx_wg_outer_set(i, o, rs ? rs : &now, clear);
+	cdx_wg_outer_set(i, o, rs ? rs : &now, clear, jiffies);
 	assert(!bh_depth);
 }
 
@@ -532,6 +541,54 @@ int main(void)
 	init_net.nft.base_seq++;
 	jiffies += CDX_WG_OUTER_ASK_GAP;
 	assert(seal(&peer, &cookie) == false && !asks);
+	cdx_wg_outer_forget();
+
+	/* A saturating download starves the adapter's worker for seconds at a
+	 * time (up to thirty measured): the seal's frames judge their own
+	 * header then. An answer in use is judged again by a packet once it is
+	 * CDX_WG_OUTER_REFRESH old, before it runs out, the outer conntrack
+	 * entry pushed out as the packets would have: after the worker's
+	 * answer, ten seconds of packets and no pass of the worker, none sent
+	 * the slow way. */
+	cdx_wg_outer_judge_on(ask_pass, judge_now);
+	cookie = 0;
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	assert(!seal(&peer, &cookie));
+	s = slot_of(&peer);
+	judge((unsigned int)s, &got, true);
+	seal_rc = 0;
+	seal_judged = 0;
+	seal_refresh = false;
+	asks = 0;
+	for (i = 0; i < 100; i++) {
+		jiffies += HZ / 10;
+		assert(seal(&peer, &cookie));
+	}
+	assert(seal_judged == 6 && seal_refresh && !asks);
+	assert(time_before(jiffies, cdx_wg_outers[s].judged + CDX_WG_OUTER_REFRESH));
+	/* The first packet of a header just noted judges it at once, and is
+	 * sealed on what it found. */
+	other = peer;
+	other.sport = 0x3001;
+	cookie2 = 0;
+	assert(seal(&other, &cookie2) && seal_judged == 7 && !asks);
+	/* A commit: the next packet judges under what replaced it and is sealed
+	 * on what it found; a drop rule found holds it there and then, and the
+	 * packets after it, judging nothing more until it is half its age. */
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	init_net.nft.base_seq++;
+	assert(seal(&peer, &cookie) && seal_judged == 8);
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	init_net.nft.base_seq++;
+	seal_rc = 1;
+	assert(!seal(&peer, &cookie) && seal_judged == 9 && !asks);
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	assert(!seal(&peer, &cookie) && seal_judged == 9 && !asks);
+	/* Unloading, the adapter takes its judge away: no frame judges after. */
+	cdx_wg_outer_judge_on(NULL, NULL);
+	init_net.nft.base_seq++;
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	assert(!seal(&peer, &cookie) && seal_judged == 9);
 	cdx_wg_outer_forget();
 
 	/* Past cdx's exit nothing is noted. */

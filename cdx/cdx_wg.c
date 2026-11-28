@@ -517,7 +517,7 @@ EXPORT_SYMBOL_NS_GPL(cdx_wg_tc_forget, "ASK_CDX_FLOWTABLE");
  * noted header about once a second and gives its answer with the ruleset it
  * judged it under (cdx_wg_outer_set()); a steer with no answer standing for
  * its tuple has the adapter judge it at once, and keeps that answer the same
- * way (cdx_wg_steer_hooks()); and a steer queue's frame judges its own
+ * way (cdx_wg_steer_hooks()); and a frame, sealed or steered, judges its own
  * header, there and then, when the answer it goes by stands no more or is
  * past CDX_WG_OUTER_REFRESH (cdx_wg_outer_rejudge()). Any of them is kept only
  * while its ruleset is still in force (cdx_wg_outer_store()). The seal and
@@ -593,8 +593,9 @@ enum {
  * stream of commits costs at most fifty passes a second; and its judgement
  * of one header, here and now (ft_wg_outer_judge_now()), which a steer's
  * worker asks under RCU when no answer stands for its tuple, so that the
- * steer goes in in that pass (cdx_wg_steer_hooks()), and a steer queue's
- * frame asks in softirq of the header it carries (cdx_wg_outer_rejudge()). */
+ * steer goes in in that pass (cdx_wg_steer_hooks()), and a frame, sealed or
+ * steered, asks in softirq of the header it carries
+ * (cdx_wg_outer_rejudge()). */
 static void (__rcu *cdx_wg_outer_judge)(void);
 static int (__rcu *cdx_wg_outer_judge_now)(const struct cdx_wg_outer *o, bool refresh,
 					   struct cdx_wg_ruleset *rs);
@@ -725,7 +726,8 @@ void cdx_wg_outer_judge_on(void (*pass)(void),
 EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_judge_on, "ASK_CDX_FLOWTABLE");
 
 static int cdx_wg_outer_store(unsigned int i, const struct cdx_wg_outer *outer,
-			      const struct cdx_wg_ruleset *rs, bool clear);
+			      const struct cdx_wg_ruleset *rs, bool clear,
+			      unsigned long walked);
 
 /* Slot `i`'s answer for header `o`, judged by a frame that goes by it: one
  * that stands no more -- a header just noted, a commit, its age -- or one
@@ -735,10 +737,12 @@ static int cdx_wg_outer_store(unsigned int i, const struct cdx_wg_outer *outer,
  * most once a CDX_WG_OUTER_ASK_GAP, whichever claims it, and decides itself
  * by what it judged; the frames meanwhile, and every frame while no adapter
  * is loaded or the walk gives no answer, go by `r`, the answer they found:
- * the safety bound is still the age the answer is judged at. The frame went
- * past the hooks, or is about to, as the frames before it did, so the walk
- * pushes the outer conntrack entry out as those packets would have. A peer's
- * answer that changed kicks the steers' tick, as the worker's does
+ * the safety bound is still the age the answer is judged at. A walk that
+ * found no conntrack entry, or no memory, in softirq is no answer either: the
+ * worker's is kept for the one, and the other says nothing of the hooks. The
+ * frame went past the hooks, or is about to, as the frames before it did, so
+ * the walk pushes the outer conntrack entry out as those packets would have.
+ * A peer's answer that changed kicks the steers' tick, as the worker's does
  * (cdx_wg_outer_set()). Softirq, under RCU. */
 static int cdx_wg_outer_rejudge(unsigned int i, const struct cdx_wg_outer *o,
 				int r)
@@ -746,7 +750,7 @@ static int cdx_wg_outer_rejudge(unsigned int i, const struct cdx_wg_outer *o,
 	int (*judge)(const struct cdx_wg_outer *o, bool refresh,
 		     struct cdx_wg_ruleset *rs);
 	struct cdx_wg_outer_slot *s = &cdx_wg_outers[i];
-	unsigned long tried = READ_ONCE(s->tried);
+	unsigned long tried = READ_ONCE(s->tried), walked;
 	struct cdx_wg_ruleset rs;
 	int rc, changed;
 
@@ -756,12 +760,14 @@ static int cdx_wg_outer_rejudge(unsigned int i, const struct cdx_wg_outer *o,
 	judge = rcu_dereference(cdx_wg_outer_judge_now);
 	if (!judge)
 		return r;
+	walked = jiffies;
 	rc = judge(o, true, &rs);
-	/* A ruleset moving under every walk; or one that moved since,
-	 * which the next frame finds. */
-	if (rc == -EAGAIN)
+	/* A ruleset moving under every walk, or one that moved since, which
+	 * the next frame finds; no outer entry; an allocation that could not
+	 * wait. */
+	if (rc == -EAGAIN || rc == -ENOENT || rc == -ENOMEM)
 		return r;
-	changed = cdx_wg_outer_store(i, o, &rs, !rc);
+	changed = cdx_wg_outer_store(i, o, &rs, !rc, walked);
 	if (changed < 0)
 		return r;
 	if (changed && o->rx)
@@ -772,9 +778,9 @@ static int cdx_wg_outer_rejudge(unsigned int i, const struct cdx_wg_outer *o,
 /* Whether a frame with outer header `o` may go past the router's hooks now:
  * only while an answer for it clears it under the ruleset in force. Asked of
  * every frame, in softirq under RCU; *cookie keeps the slot found for the
- * header. A steer queue's frame judges its header itself when the answer it
- * found stands no more or is past CDX_WG_OUTER_REFRESH, so that an answer in
- * use never runs out while frames go by it. */
+ * header. A frame, sealed or steered, judges its header itself when the
+ * answer it found stands no more or is past CDX_WG_OUTER_REFRESH, so that an
+ * answer in use never runs out while frames go by it. */
 static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie)
 {
 	unsigned long c = READ_ONCE(*cookie), judged = 0;
@@ -794,8 +800,8 @@ static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie
 			return false;
 		WRITE_ONCE(*cookie, i + 1);
 	}
-	if (o->rx && (r == CDX_WG_OUTER_UNJUDGED ||
-		      !time_before(jiffies, judged + CDX_WG_OUTER_REFRESH)))
+	if (r == CDX_WG_OUTER_UNJUDGED ||
+	    !time_before(jiffies, judged + CDX_WG_OUTER_REFRESH))
 		r = cdx_wg_outer_rejudge(i, o, r);
 	if (r == CDX_WG_OUTER_UNJUDGED)
 		cdx_wg_outer_ask();
@@ -879,18 +885,26 @@ static void cdx_wg_outer_release(struct cdx_wg_outer_slot *s)
 }
 
 /* Slot `i`'s answer, if it still holds `outer` and `rs` is still the ruleset
- * in force: `clear`, judged under `rs` just now. Three judges answer, the
- * adapter's worker, a steer's (cdx_wg_steer_hooks()) and a frame
- * (cdx_wg_outer_rejudge()), and a walk under a ruleset a commit has since
- * replaced must not displace the answer another gave under the one in force:
- * frames would decline it, and the worker, which judged this header under
- * what is in force, would see no reason to judge it again before
- * FT_OUTER_REJUDGE. Read under the lock every store takes, so a stale answer
- * is only ever dropped. Negative when nothing was stored, else whether the
- * answer is other than what a steer last found there. Process context or
- * softirq. */
+ * in force: `clear`, from a walk that read the facts at `walked`, in jiffies,
+ * taken before it began. Three judges answer, the adapter's worker, a steer's
+ * (cdx_wg_steer_hooks()) and a frame (cdx_wg_outer_rejudge()), and an answer
+ * must not displace one another gave on later facts, nor stand longer than
+ * the facts it read allow:
+ * - a walk under a ruleset a commit has since replaced is dropped: frames
+ *   would decline it, and the worker, which judged this header under what is
+ *   in force, would see no reason to judge it again before FT_OUTER_REJUDGE;
+ * - so is a walk older than the slot's answer -- a worker's that sat in
+ *   cond_resched() while a frame judged the header -- and one whose facts
+ *   are CDX_WG_OUTER_TTL old already;
+ * - and the answer's age is counted from `walked`, so what it read of the
+ *   outer conntrack entry is never older than CDX_WG_OUTER_TTL while a frame
+ *   goes by it.
+ * Read under the lock every store takes, so a stale answer is only ever
+ * dropped. Negative when nothing was stored, else whether the answer is other
+ * than what a steer last found there. Process context or softirq. */
 static int cdx_wg_outer_store(unsigned int i, const struct cdx_wg_outer *outer,
-			      const struct cdx_wg_ruleset *rs, bool clear)
+			      const struct cdx_wg_ruleset *rs, bool clear,
+			      unsigned long walked)
 {
 	struct cdx_wg_outer_slot *s;
 	struct cdx_wg_ruleset now;
@@ -901,7 +915,9 @@ static int cdx_wg_outer_store(unsigned int i, const struct cdx_wg_outer *outer,
 	s = &cdx_wg_outers[i];
 	spin_lock_bh(&cdx_wg_outer_lock);
 	cdx_wg_ruleset_read(&now);
-	if (cdx_wg_outer_holds(s, outer) && cdx_wg_ruleset_eq(rs, &now)) {
+	if (cdx_wg_outer_holds(s, outer) && cdx_wg_ruleset_eq(rs, &now) &&
+	    !(s->answered && time_before(walked, s->judged)) &&
+	    time_before(jiffies, walked + CDX_WG_OUTER_TTL)) {
 		/* Other than what a steer last found here: none, another
 		 * verdict, or one no longer standing -- under another ruleset,
 		 * or past its age. */
@@ -910,7 +926,7 @@ static int cdx_wg_outer_store(unsigned int i, const struct cdx_wg_outer *outer,
 			  !time_before(jiffies, s->judged + CDX_WG_OUTER_TTL);
 		write_seqcount_begin(&s->seq);
 		s->rs = *rs;
-		s->judged = jiffies;
+		s->judged = walked;
 		s->answered = true;
 		s->clear = clear;
 		write_seqcount_end(&s->seq);
@@ -920,12 +936,13 @@ static int cdx_wg_outer_store(unsigned int i, const struct cdx_wg_outer *outer,
 }
 
 void cdx_wg_outer_set(unsigned int i, const struct cdx_wg_outer *outer,
-		      const struct cdx_wg_ruleset *rs, bool clear)
+		      const struct cdx_wg_ruleset *rs, bool clear,
+		      unsigned long walked)
 {
 	/* A steer an answer holds comes out, and one that waits on an answer
 	 * the worker could not give goes in (the steer section): the tick
 	 * looks now, not at its next second. */
-	if (cdx_wg_outer_store(i, outer, rs, clear) > 0 && outer->rx)
+	if (cdx_wg_outer_store(i, outer, rs, clear, walked) > 0 && outer->rx)
 		cdx_wg_steer_kick();
 }
 EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_set, "ASK_CDX_FLOWTABLE");
@@ -2024,7 +2041,7 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s)
 		     struct cdx_wg_ruleset *rs);
 	const struct cdx_wg_outer o = cdx_wg_steer_outer(s);
 	struct cdx_wg_ruleset now, rs;
-	unsigned long judged;
+	unsigned long judged, walked;
 	int i, r, rc = 0;
 
 	cdx_wg_ruleset_read(&now);
@@ -2038,6 +2055,7 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s)
 		goto out;
 	/* No frame went past the hooks for this: the outer conntrack entry is
 	 * left as it is. */
+	walked = jiffies;
 	rcu_read_lock();
 	judge = rcu_dereference(cdx_wg_outer_judge_now);
 	if (judge)
@@ -2051,7 +2069,7 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s)
 	 * among them, which holds the tuple off -- and only while the ruleset
 	 * it was judged under is in force: after a commit, the slot keeps what
 	 * the worker judges of what replaced it, and the tuple asks. */
-	if (cdx_wg_outer_store(i, &o, &rs, !rc) >= 0)
+	if (cdx_wg_outer_store(i, &o, &rs, !rc, walked) >= 0)
 		r = rc ? CDX_WG_OUTER_HELD : CDX_WG_OUTER_CLEAR;
 out:
 	if (r == CDX_WG_OUTER_UNJUDGED)

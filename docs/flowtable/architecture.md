@@ -570,14 +570,23 @@ worker judges every noted one every 250 ms while a WireGuard device is
 registered -- again once its ruleset moved or its answer is a second old,
 pushing the outer entry's timeout out as the offloaded packets would -- and
 hands cdx the answer with the ruleset it holds under: nftables' commit
-counter, x_tables' change count and the two hook lists, which the seal
-compares with the live ones per frame. A declined frame takes the device's own
-transmit (`cdx_wg_seal_slow()`). A frame declined for want of an answer under
-the ruleset in force -- a header just noted, a commit -- has cdx ask the
-worker for a pass at once (`cdx_wg_outer_judge_on()`), at most fifty a
-second, so a commit costs the seal a walk's worth of frames, not a quarter
-second of them, and a rule that comes to act on the outer packets holds them
-from the first frame after its commit.
+counter, x_tables' change count and the four hook lists (prerouting, input,
+output, postrouting), which the seal compares with the live ones per frame.
+A declined frame takes the device's own transmit (`cdx_wg_seal_slow()`). That
+worker is unbound work, which a saturating download kept from running for
+seconds at a time (passes 1 to 5 s apart, once 30 s), every answer in use
+running out meanwhile, so a frame does not wait on it: one whose answer stands
+no more -- a header just noted, a commit, its age -- or is half its three
+seconds old judges its header itself, from softirq (`cdx_wg_outer_rejudge()`),
+one frame a header at most every 20 ms, and goes by what it found; the frames
+meanwhile go by the answer standing (the steer side below says more). A walk
+that found no outer conntrack entry, or no memory, is no answer from a frame.
+A frame that gets no answer is declined and asks the worker for a pass at once
+(`cdx_wg_outer_judge_on()`), at most fifty a second. A rule that comes to act
+on the outer packets holds them from the first frame after its commit. An
+answer's age runs from when its walk read the facts, not from when it was
+kept, so one a starved worker keeps late lives no longer for it; and an answer
+walked before the one a slot holds, or three seconds ago, is refused.
 
 For a tunnel, admission asks (`outer_refused`) and the recheck of an installed
 direction asks on every offer and counter pass (`outer_invalidations`), the
@@ -641,24 +650,28 @@ act on the peer's packets holds them from the first frame after its commit;
 the tick then takes the steer's entry and queue out and keeps its tuple, held
 until a later answer clears it.
 
-An answer is good for three seconds (`CDX_WG_OUTER_TTL`), which bounds what it
-read beside the ruleset: the outer conntrack entry -- whether there is one,
-which way it was opened, whether it saw a reply, its mark, a translation or a
-helper -- that `ct state` and `ct mark` rules read. Renewing it cannot be left
-to the adapter's worker: a saturating download starved that unbound work item,
+An answer is good for three seconds (`CDX_WG_OUTER_TTL`) from when its walk
+read the facts, which bounds what it read beside the ruleset: the outer
+conntrack entry -- whether there is one, which way it was opened, whether it
+saw a reply, its mark, a translation or a helper -- that `ct state` and `ct
+mark` rules read, and the device names (`iifname`/`oifname`) rules match --
+the port's, and on the way out the WireGuard device's -- which a rename
+changes without a commit. Renewing it cannot be left to the adapter's worker:
+a saturating download starved that unbound work item,
 and the tick, for up to 30 s, every answer in use running out meanwhile and
-its frames sent the port's way. So a steered frame judges its own header,
-there and then from softirq (`cdx_wg_outer_rejudge()`), when the answer it
-found stands no more -- a commit, its age -- or is half its life old: one
-frame a header, at most once every 20 ms, the rest going by the answer
-standing. The walks are made for softirq (`nft_port_dependent()` allocates
+its frames sent the port's way. So a steered frame, as a sealed one does,
+judges its own header, there and then from softirq (`cdx_wg_outer_rejudge()`),
+when the answer it found stands no more -- a commit, its age -- or is half its
+life old: one frame a header, at most once every 20 ms, the rest going by the
+answer standing. The walks are made for softirq (`nft_port_dependent()` allocates
 without waiting, `nf_xt_port_dependent()` reads under RCU with bottom halves
 off, as the packet path does). While the worker keeps its pace it renews an
 answer at a second old and no frame walks; a commit costs one walk a header
 rather than a wait for the worker. Any judge's answer -- the worker's, a
 steer's, a frame's -- is kept only while the ruleset it was judged under is in
-force, so a walk a commit overtook never displaces another's answer under what
-replaced it. The frames a steer took past the hooks push the outer entry out
+force and no answer walked later is already there, so neither a walk a commit
+overtook nor one a starved worker keeps late displaces another's answer. The
+frames a steer took past the hooks push the outer entry out
 when the header is next judged by the adapter's worker or by a frame, as they
 would have; a steer's own asks do not, so the entry of a tunnel that falls
 silent still runs down.

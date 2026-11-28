@@ -298,11 +298,11 @@ static int ft_outer_judge(const struct ft_outer *o, bool refresh,
  * as does a steer that cannot have one, so the frames a commit declines are
  * those of a walk, not of an interval. A steer's worker that finds no answer
  * standing for its tuple -- every new tuple -- has it judged in its own pass
- * instead (ft_wg_outer_judge_now()), and installs on that answer; and a steer
- * queue's frame whose answer stands no more, or is half its age, has its
- * header judged there and then, so that an answer in use never waits on this
- * worker, which a saturating download starves. cdx keeps any judge's answer
- * only while the ruleset it was judged under is in force
+ * instead (ft_wg_outer_judge_now()), and installs on that answer; and a
+ * frame, sealed or steered, whose answer stands no more, or is half its age,
+ * has its header judged there and then, so that an answer in use never waits
+ * on this worker, which a saturating download starves. cdx keeps any judge's
+ * answer only while the ruleset it was judged under is in force
  * (cdx_wg_outer_store()). An answer for an outer pair with no conntrack
  * entry yet holds the header off but is not kept: the router's packets in
  * software make the entry, and the next pass judges it. Once no device is
@@ -330,9 +330,9 @@ static struct ft_wg_outer_seen {
 	bool valid;
 } ft_wg_outer_seen[CDX_WG_OUTERS];
 
-/* Answers given, by this worker and to the steers' own question, and of them
- * those that kept a header's frames off the seal or the steer; headers freed.
- * For /proc. */
+/* Answers given -- by this worker, to a steer's own question and to a frame's,
+ * sealed or steered -- and of them those that kept a header's frames off the
+ * seal or the steer; headers freed. For /proc. */
 atomic64_t ft_wg_outer_judged = ATOMIC64_INIT(0), ft_wg_outer_held = ATOMIC64_INIT(0);
 u64 ft_wg_outer_freed;
 
@@ -373,15 +373,15 @@ static void ft_wg_outer_counted(int rc)
  * steer whose worker found no answer standing -- every new tuple's case
  * (cdx_wg_steer_hooks()); waiting for this worker's pass and the steers' tick
  * that its answer kicks cost a tunnel's first steer some two seconds under a
- * saturating download. And a steer queue's frame whose answer stands no more
- * or is half its age (cdx_wg_outer_rejudge()): under such a load this unbound
- * worker went as long as thirty seconds without a pass, every answer in use
- * running out meanwhile. With `refresh`, the outer conntrack entry is pushed
- * out, as the frames that went past the hooks would have pushed it; a steer's
- * question carries no packet and pushes nothing. Under RCU, from process
- * context with cdx's control mutex held or from softirq; the walks are both
- * made for either (nft_port_dependent(), nf_xt_port_dependent()), and this
- * does not sleep. */
+ * saturating download. And a frame, sealed or steered, whose answer stands no
+ * more or is half its age (cdx_wg_outer_rejudge()): under such a load this
+ * unbound worker went as long as thirty seconds without a pass, every answer
+ * in use running out meanwhile. With `refresh`, the outer conntrack entry is
+ * pushed out, as the frames that went past the hooks would have pushed it; a
+ * steer's question carries no packet and pushes nothing. Under RCU, from
+ * process context with cdx's control mutex held or from softirq; the walks
+ * are both made for either (nft_port_dependent(), nf_xt_port_dependent()),
+ * and this does not sleep. */
 static int ft_wg_outer_judge_now(const struct cdx_wg_outer *o, bool refresh,
 				 struct cdx_wg_ruleset *rs)
 {
@@ -410,7 +410,7 @@ static void ft_wg_outer_fn(struct work_struct *work)
 		struct ft_wg_outer_seen *seen = &ft_wg_outer_seen[i];
 		struct cdx_wg_ruleset now, rs;
 		struct cdx_wg_outer o;
-		unsigned long used = 0;
+		unsigned long used = 0, walked = 0;
 		bool judge = false, again = false;
 		int live, rc = 0;
 
@@ -426,6 +426,10 @@ static void ft_wg_outer_fn(struct work_struct *work)
 			struct ft_outer outer;
 
 			ft_wg_outer_of(&o, &outer);
+			/* When the walk reads the facts: the answer's age runs
+			 * from here, not from its store, which a starved worker
+			 * can make seconds later (cdx_wg_outer_set()). */
+			walked = jiffies;
 			/* Frames asked since the answer before this one. */
 			rc = ft_outer_judge(&outer, again && time_after(used, seen->judged),
 					    &rs);
@@ -452,9 +456,9 @@ static void ft_wg_outer_fn(struct work_struct *work)
 			seen->valid = false;
 			continue;
 		}
-		cdx_wg_outer_set(i, &o, &rs, !rc);
+		cdx_wg_outer_set(i, &o, &rs, !rc, walked);
 		*seen = (struct ft_wg_outer_seen){
-			.outer = o, .rs = rs, .judged = jiffies, .valid = rc != -ENOENT,
+			.outer = o, .rs = rs, .judged = walked, .valid = rc != -ENOENT,
 		};
 		ft_wg_outer_counted(rc);
 	}

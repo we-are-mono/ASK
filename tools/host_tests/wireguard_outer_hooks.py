@@ -15,6 +15,13 @@ the hooks. A frame declined for want of an answer under the ruleset in force
 asks the adapter for a pass now, at most once a CDX_WG_OUTER_ASK_GAP, so that
 a commit costs the seal a walk rather than the adapter's interval.
 
+That pass is unbound work, which a saturating download starved for up to
+thirty seconds, every answer in use running out meanwhile and its packets
+sent the slow way. So a packet judges its own header, from softirq, when the
+answer it found stands no more -- a header just noted, a commit, its age -- or
+is half its age: one packet walks, the rest go by the answer standing, and an
+answer in use never runs out.
+
 The same slots hold a peer's header, which a steer queue asks of every frame
 (A498, wireguard_rx_hooks.py): a slot of its own beside a sent header of the
 same fields, one ruleset -- prerouting's and input's hook lists in it -- for

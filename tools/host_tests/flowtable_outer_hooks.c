@@ -40,7 +40,17 @@ static void rcu_read_lock(void) { rcu_depth++; }
 static void rcu_read_unlock(void) { assert(rcu_depth > 0); rcu_depth--; }
 #define RCU_LOCKDEP_WARN(c, s)	assert(!(c))
 static void might_sleep(void) { assert(!rcu_depth); }
-static void cond_resched(void) { assert(!rcu_depth); }
+/* With `resched_wait`, the worker sits that long in the cond_resched() after
+ * a walk, as an unbound worker a saturating download starves does. */
+static unsigned long resched_wait;
+static unsigned int xt_calls, nft_calls, resched_calls;
+static void cond_resched(void)
+{
+	assert(!rcu_depth);
+	if (nft_calls != resched_calls)
+		jiffies += resched_wait;
+	resched_calls = nft_calls;
+}
 
 struct mutex { bool held; };
 #define DEFINE_MUTEX(name)	struct mutex name = { false }
@@ -117,7 +127,6 @@ static struct net_device *dev_get_by_index_rcu(struct net *net, int ifindex)
 static struct nft_port_probe last_probe;
 static struct nft_probe_conntrack last_ct;
 static const struct net_device *last_out;
-static unsigned int xt_calls, nft_calls;
 /* nf_tables' answer for the router's own packets, and for those it receives. */
 static int xt_answer, nft_answer, nft_answer_input;
 /* What a commit under the walk moves: 1 the nftables counter, 2 x_tables',
@@ -286,6 +295,7 @@ static struct {
 	struct cdx_wg_ruleset rs;
 	bool clear;
 	bool freed;
+	unsigned long walked;
 } slot[CDX_WG_OUTERS];
 static unsigned int forgets;
 
@@ -297,12 +307,15 @@ static int cdx_wg_outer_get(unsigned int i, struct cdx_wg_outer *outer, unsigned
 	return slot[i].live;
 }
 static void cdx_wg_outer_set(unsigned int i, const struct cdx_wg_outer *outer,
-			     const struct cdx_wg_ruleset *rs, bool clear)
+			     const struct cdx_wg_ruleset *rs, bool clear,
+			     unsigned long walked)
 {
 	assert(!rcu_depth && !memcmp(outer, &slot[i].outer, sizeof(*outer)));
+	assert(!time_before(jiffies, walked));
 	slot[i].sets++;
 	slot[i].rs = *rs;
 	slot[i].clear = clear;
+	slot[i].walked = walked;
 }
 static void cdx_wg_outer_free(unsigned int i, const struct cdx_wg_outer *outer)
 {
@@ -889,6 +902,7 @@ static void strips(void)
 static void wireguard_passes(void)
 {
 	struct cdx_wg_ruleset now;
+	unsigned long used;
 
 	init_net.nf.hooks_ipv4[NF_INET_LOCAL_OUT] = &nft_list;
 	init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING] = &nft_list;
@@ -948,6 +962,16 @@ static void wireguard_passes(void)
 	entry.refreshed = 0;
 	ft_wg_outer_fn(NULL);
 	assert(slot[3].sets == 4 && !entry.refreshed);
+	/* A worker that sits in cond_resched() between its walk and its store
+	 * -- seconds, starved -- gives the answer dated from the walk, when it
+	 * read the facts, not from the store: cdx counts its age from there. */
+	jiffies += HZ;
+	used = jiffies;
+	resched_wait = 2 * HZ;
+	ft_wg_outer_fn(NULL);
+	resched_wait = 0;
+	assert(slot[3].sets == 5 && slot[3].walked == used && jiffies == used + 2 * HZ);
+	slot[3].sets = 4;
 	/* A commit under a walk: walked again, and answered. */
 	moves_during = 1;
 	moves_times = 1;
