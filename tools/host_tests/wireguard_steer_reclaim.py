@@ -2,8 +2,10 @@
 failed install tried again, compiled from cdx.
 
 Each outer tuple the seal reports becomes a classifier entry steering the
-peer's datagrams straight to WireGuard, past the exception policer, prerouting,
-input, conntrack and rp_filter (cdx/cdx_wg.c). A slot went only with its
+peer's datagrams straight to WireGuard, past the exception policer, conntrack,
+rp_filter and -- where they let the peer's packets through, which
+wireguard_rx_hooks.py proves and this stands in for -- prerouting and input
+(cdx/cdx_wg.c). A slot went only with its
 device's registration: a changed listen port, a removed peer or a roamed
 endpoint raised no event, so the stale steer kept its path to WireGuard (on the
 rig, `wg set wgt0 listen-port 51999` left it installed), and a slot whose
@@ -23,10 +25,14 @@ from ask_orch.process import run_process
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "cdx/cdx_wg.c"
-FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_steer_same", "cdx_wg_steer_note",
-             "cdx_wg_steer_clear", "cdx_wg_steer_install", "cdx_wg_steer_backoff",
-             "cdx_wg_steer_owned", "cdx_wg_steer_failed", "cdx_wg_steer_work_fn",
-             "cdx_wg_steer_tick_fn", "cdx_wg_steers_drop")
+HEADER = ROOT / "cdx/cdx_wg.h"
+# The router's prerouting and input hooks are stood in for, letting every
+# peer's packets through: wireguard_rx_hooks.py judges the steers by them.
+FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_steer_same", "cdx_wg_steer_outer",
+             "cdx_wg_steer_note", "cdx_wg_steer_unlink", "cdx_wg_steer_clear",
+             "cdx_wg_steer_hold", "cdx_wg_steer_install", "cdx_wg_steer_backoff",
+             "cdx_wg_steer_owned", "cdx_wg_steer_failed", "cdx_wg_steer_late",
+             "cdx_wg_steer_work_fn", "cdx_wg_steer_tick_fn", "cdx_wg_steers_drop")
 
 
 def function(source, name):
@@ -51,6 +57,17 @@ def _tx():
     return "".join(line[1:] + "\n" for line in match.group().splitlines())
 
 
+def _outer():
+    """struct cdx_wg_outer, the header a steer queue's frames carry, and the
+    answers a slot gives for one, from cdx."""
+    header = re.search(r"^struct cdx_wg_outer \{\n.*?^\};\n", HEADER.read_text(), re.M | re.S)
+    assert header, "struct cdx_wg_outer in cdx_wg.h"
+    answers = re.search(r"^enum \{\n\tCDX_WG_OUTER_OTHER = -1,.*?^\};\n", SOURCE.read_text(),
+                        re.M | re.S)
+    assert answers, "a slot's answers in cdx_wg.c"
+    return header.group() + answers.group()
+
+
 def test_steers_go_with_their_peer_and_failures_are_retried(tmp_path):
     source = SOURCE.read_text()
     steers = re.search(r"^enum \{\n\tCDX_WG_STEER_EMPTY,.*?^\} cdx_wg_steers\[CDX_WG_STEERS\];\n",
@@ -58,7 +75,7 @@ def test_steers_go_with_their_peer_and_failures_are_retried(tmp_path):
     assert steers, "the steer slots"
     defines = "".join(re.findall(r"^#define CDX_WG_STEER_(?:RETRY_MAX|TICK)\s.*\n", source, re.M))
     assert defines.count("#define") == 2, defines
-    (tmp_path / "wireguard_steer_reclaim_types.inc").write_text(_tx())
+    (tmp_path / "wireguard_steer_reclaim_types.inc").write_text(_tx() + _outer())
     (tmp_path / "wireguard_steer_reclaim_production.inc").write_text(
         steers.group() + defines + "".join(function(source, name) for name in FUNCTIONS))
     binary = tmp_path / "wireguard_steer_reclaim"

@@ -453,6 +453,18 @@ static void th_dport(u16 port)
 	cmp(NFT_CMP_EQ, R1, &port, 2);
 }
 
+static void ip_saddr(u32 addr)
+{
+	payload(NFT_PAYLOAD_NETWORK_HEADER, offsetof(struct iphdr, saddr), 4, R1);
+	cmp(NFT_CMP_EQ, R1, &addr, 4);
+}
+
+static void th_sport(u16 port)
+{
+	payload(NFT_PAYLOAD_TRANSPORT_HEADER, offsetof(struct udphdr, source), 2, R1);
+	cmp(NFT_CMP_EQ, R1, &port, 2);
+}
+
 static void l4proto(u8 proto)
 {
 	meta_get(NFT_META_L4PROTO, R1, 1);
@@ -571,6 +583,33 @@ static void sit(void)
 	stream.l4proto = IPPROTO_IPV6;
 	stream.sport = stream.dport = 0;
 	stream.mark = 0;
+}
+
+/* The WireGuard peer's outer packets, as cdx steers them: arriving on the WAN
+ * port for wg0's listen port, unmarked, later ones of the entry the router
+ * opened -- the reply direction, established. */
+static void peer(void)
+{
+	wireguard();
+	entry.state = NF_CT_STATE_BIT(IP_CT_ESTABLISHED_REPLY);
+	entry.dir = IP_CT_DIR_REPLY;
+	stream.in = &wan;
+	stream.out = NULL;
+	stream.nout = 0;
+	stream.input = true;
+	stream.saddr.ip = PEER;
+	stream.daddr.ip = LOCAL;
+	stream.sport = PEER_PORT;
+	stream.dport = WG_PORT;
+	stream.mark = 0;
+}
+
+/* A 6o4 tunnel's outer packets from its remote, as the strip takes them. */
+static void sit_in(void)
+{
+	peer();
+	stream.l4proto = IPPROTO_IPV6;
+	stream.sport = stream.dport = 0;
 }
 
 static int judge(void)
@@ -887,6 +926,212 @@ static void tunnels(void)
 	assert(judge() == 1);
 }
 
+/* Input streams: the outer packets a WireGuard steer and a tunnel's strip take
+ * in past prerouting and input (A498). */
+static void input_streams(void)
+{
+	struct nft_rule_blob *b;
+
+	/* No table, and counters only: through untouched. */
+	reset();
+	peer();
+	assert(judge() == 0);
+	b = blob();
+	rule(); expr(&counter_ops);
+	rule(); ip_saddr(PEER); expr(&counter_ops); expr(&log_ops);
+	filter(NFPROTO_INET, NF_INET_PRE_ROUTING, b);
+	assert(judge() == 0);
+
+	/* A drop at input for the peer's address and port: what the rig adds,
+	 * and what the steer took the peer's packets past. At prerouting too. */
+	reset();
+	b = blob();
+	rule(); ip_saddr(PEER); l4proto(IPPROTO_UDP); th_sport(PEER_PORT); verdict(NF_DROP, NULL);
+	filter(NFPROTO_INET, NF_INET_LOCAL_IN, b);
+	assert(judge() == 1);
+	reset();
+	b = blob();
+	rule(); ip_saddr(PEER); th_sport(PEER_PORT); verdict(NF_DROP, NULL);
+	filter(NFPROTO_IPV4, NF_INET_PRE_ROUTING, b);
+	assert(judge() == 1);
+	/* The listen port is the destination, known as well. */
+	reset();
+	b = blob();
+	rule(); th_dport(WG_PORT); verdict(NF_DROP, NULL);
+	filter(NFPROTO_IPV4, NF_INET_LOCAL_IN, b);
+	assert(judge() == 1);
+	/* Another peer, port or protocol is not this stream's. */
+	reset();
+	b = blob();
+	rule(); ip_saddr(PEER + 1); verdict(NF_DROP, NULL);
+	rule(); th_sport(PEER_PORT + 1); verdict(NF_DROP, NULL);
+	rule(); th_dport(WG_PORT + 1); verdict(NF_DROP, NULL);
+	rule(); l4proto(IPPROTO_TCP); verdict(NF_DROP, NULL);
+	rule(); ip_daddr(PEER); verdict(NF_DROP, NULL);
+	filter(NFPROTO_INET, NF_INET_LOCAL_IN, b);
+	assert(judge() == 0);
+
+	/* The port it arrives on is the input at both hooks, and input has no
+	 * output device. */
+	reset();
+	b = blob();
+	rule(); ifname(NFT_META_IIFNAME, "eth4"); verdict(NF_DROP, NULL);
+	filter(NFPROTO_INET, NF_INET_PRE_ROUTING, b);
+	assert(judge() == 1);
+	reset();
+	b = blob();
+	rule(); ifname(NFT_META_IIFNAME, "eth3"); verdict(NF_DROP, NULL);
+	rule(); ifname(NFT_META_OIFNAME, "eth4"); verdict(NF_DROP, NULL);
+	filter(NFPROTO_INET, NF_INET_LOCAL_IN, b);
+	assert(judge() == 0);
+
+	/* Only prerouting and input: output, forward and postrouting are not on
+	 * a received packet's way, netdev ingress is the steer's own concern,
+	 * and an IPv6 table is not this family's. */
+	reset();
+	b = blob();
+	rule(); verdict(NF_DROP, NULL);
+	b = done(b);
+	base_chain(table(NFPROTO_INET), NF_INET_LOCAL_OUT, 0, NFT_CHAIN_T_DEFAULT, NF_DROP, b);
+	base_chain(table(NFPROTO_INET), NF_INET_FORWARD, 0, NFT_CHAIN_T_DEFAULT, NF_DROP, b);
+	base_chain(table(NFPROTO_INET), NF_INET_POST_ROUTING, 0, NFT_CHAIN_T_DEFAULT, NF_DROP, b);
+	base_chain(table(NFPROTO_NETDEV), NF_NETDEV_INGRESS, 0, NFT_CHAIN_T_DEFAULT, NF_DROP, b);
+	base_chain(table(NFPROTO_IPV6), NF_INET_LOCAL_IN, 0, NFT_CHAIN_T_DEFAULT, NF_DROP, b);
+	assert(judge() == 0);
+	/* And an output stream does not walk prerouting or input. */
+	reset();
+	wireguard();
+	b = blob();
+	rule(); verdict(NF_DROP, NULL);
+	b = done(b);
+	base_chain(table(NFPROTO_INET), NF_INET_LOCAL_IN, 0, NFT_CHAIN_T_DEFAULT, NF_DROP, b);
+	base_chain(table(NFPROTO_INET), NF_INET_PRE_ROUTING, 0, NFT_CHAIN_T_DEFAULT, NF_DROP, b);
+	assert(judge() == 0);
+	peer();
+
+	/* A firewall that drops what it did not open: `ct state
+	 * established,related accept` under a policy of drop. The peer's
+	 * packets are replies to the router's, established: through. Of an
+	 * entry the peer opened and the router answered, established too. Of
+	 * one the router never answered they are new, and dropped. */
+	reset();
+	peer();
+	b = blob();
+	rule(); ifname(NFT_META_IIFNAME, "lo"); verdict(NF_ACCEPT, NULL);
+	rule(); ct_get(NFT_CT_STATE, R1, 4);
+	bits(R1, NF_CT_STATE_BIT(IP_CT_ESTABLISHED) | NF_CT_STATE_BIT(IP_CT_RELATED));
+	verdict(NF_ACCEPT, NULL);
+	base_chain(table(NFPROTO_INET), NF_INET_LOCAL_IN, NF_IP_PRI_FILTER, NFT_CHAIN_T_DEFAULT,
+		   NF_DROP, done(b));
+	assert(judge() == 0);
+	entry.dir = IP_CT_DIR_ORIGINAL;
+	entry.state = NF_CT_STATE_BIT(IP_CT_ESTABLISHED);
+	assert(judge() == 0);
+	entry.state = NF_CT_STATE_BIT(IP_CT_NEW);
+	entry.status = IPS_CONFIRMED;
+	assert(judge() == 1);
+	peer();
+	/* `ct direction reply` reads the packets' own direction. */
+	reset();
+	b = blob();
+	rule(); ct_get(NFT_CT_DIRECTION, R1, 1); cmp_fast(R1, IP_CT_DIR_REPLY, 1, false);
+	verdict(NF_DROP, NULL);
+	filter(NFPROTO_IPV4, NF_INET_LOCAL_IN, b);
+	assert(judge() == 1);
+	entry.dir = IP_CT_DIR_ORIGINAL;
+	assert(judge() == 0);
+	peer();
+	/* A raw chain at prerouting runs before conntrack has the packet: the
+	 * state reads as unknown there, and a drop on it may hit. */
+	reset();
+	b = blob();
+	rule(); ct_get(NFT_CT_STATE, R1, 4); cmp_fast(R1, NF_CT_STATE_BIT(IP_CT_NEW), 4, false);
+	verdict(NF_DROP, NULL);
+	base_chain(table(NFPROTO_IPV4), NF_INET_PRE_ROUTING, NF_IP_PRI_RAW, NFT_CHAIN_T_DEFAULT,
+		   NF_ACCEPT, done(b));
+	assert(judge() == 1);
+
+	/* NAT chains, at prerouting and at input, see a connection's first
+	 * packet only: skipped, a drop in them included. */
+	reset();
+	b = blob();
+	rule(); expr(&nat_ops);
+	rule(); verdict(NF_DROP, NULL);
+	base_chain(table(NFPROTO_INET), NF_INET_PRE_ROUTING, NF_IP_PRI_NAT_DST, NFT_CHAIN_T_NAT,
+		   NF_DROP, done(b));
+	b = blob();
+	rule(); expr(&masq_ops);
+	base_chain(table(NFPROTO_IPV4), NF_INET_LOCAL_IN, NF_IP_PRI_NAT_SRC, NFT_CHAIN_T_NAT,
+		   NF_ACCEPT, done(b));
+	assert(judge() == 0);
+
+	/* Effects: a mark set on the packets at prerouting, a conntrack mark
+	 * written at input, a limit over a drop; not a mark the packets do not
+	 * carry. */
+	reset();
+	b = blob();
+	rule(); imm(R1, 0x7); meta_set(NFT_META_MARK, R1);
+	base_chain(table(NFPROTO_IPV4), NF_INET_PRE_ROUTING, NF_IP_PRI_MANGLE, NFT_CHAIN_T_DEFAULT,
+		   NF_ACCEPT, done(b));
+	assert(judge() == 1);
+	reset();
+	b = blob();
+	rule(); imm(R1, 0x5); ct_set(NFT_CT_MARK, R1);
+	filter(NFPROTO_INET, NF_INET_LOCAL_IN, b);
+	assert(judge() == 1);
+	reset();
+	b = blob();
+	rule(); ip_saddr(PEER); expr(&limit_ops); verdict(NF_DROP, NULL);
+	filter(NFPROTO_INET, NF_INET_LOCAL_IN, b);
+	assert(judge() == 1);
+	reset();
+	b = blob();
+	rule(); meta_get(NFT_META_MARK, R1, 4); cmp_fast(R1, 0x42, 4, false); verdict(NF_DROP, NULL);
+	filter(NFPROTO_INET, NF_INET_PRE_ROUTING, b);
+	assert(judge() == 0);
+	/* A dormant table hooks nothing. */
+	reset();
+	b = blob();
+	rule(); verdict(NF_DROP, NULL);
+	filter(NFPROTO_IPV4, NF_INET_LOCAL_IN, b);
+	tables_pool[0].flags = NFT_TABLE_F_DORMANT;
+	assert(judge() == 0);
+
+	/* A 6o4 tunnel's outer packets from its remote: protocol 41, no ports.
+	 * A drop for UDP is not theirs; one for their protocol and remote is;
+	 * a load past the IPv4 header reads the carried one, unknown. */
+	reset();
+	sit_in();
+	b = blob();
+	rule(); l4proto(IPPROTO_UDP); verdict(NF_DROP, NULL);
+	filter(NFPROTO_IPV4, NF_INET_LOCAL_IN, b);
+	assert(judge() == 0);
+	reset();
+	b = blob();
+	rule(); l4proto(IPPROTO_IPV6); ip_saddr(PEER); verdict(NF_DROP, NULL);
+	filter(NFPROTO_INET, NF_INET_LOCAL_IN, b);
+	assert(judge() == 1);
+	reset();
+	b = blob();
+	rule(); th_dport(WG_PORT); verdict(NF_DROP, NULL);
+	filter(NFPROTO_IPV4, NF_INET_PRE_ROUTING, b);
+	assert(judge() == 1);
+
+	/* An input stream has to arrive somewhere, and needs no output. */
+	reset();
+	peer();
+	stream.in = NULL;
+	assert(judge() == -EINVAL);
+	peer();
+	stream.out = outs;
+	stream.nout = 1;
+	assert(judge() == 0);
+	commit_running = true;
+	assert(judge() == -EAGAIN);
+	commit_running = false;
+	assert(!rcu_depth);
+}
+
 static void answers(void)
 {
 	/* A commit in flight is no answer; nor is a local stream with no way
@@ -916,7 +1161,9 @@ int main(void)
 	effects();
 	conntrack();
 	tunnels();
+	input_streams();
 	answers();
-	puts("nf_tables: local streams judged at output and postrouting");
+	puts("nf_tables: local streams judged at output and postrouting, input ones at "
+	     "prerouting and input");
 	return 0;
 }

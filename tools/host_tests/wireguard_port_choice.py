@@ -84,10 +84,13 @@ def test_steered_datagrams_take_the_port_receive_under_tc():
     tc ingress: when tc runs something in software there, or nothing says it
     does not (cdx_wg_rx_tc(), proved by the first test), the frame goes to
     the port's own receive -- neither the raw forward nor WireGuard's receive
-    takes it."""
+    takes it. So does one the router's prerouting and input hooks are not
+    said to let through (cdx_wg_may_receive(), wireguard_rx_hooks.py), asked
+    only when tc lets the frame by."""
     rx = _code(function(SOURCE.read_text(), "cdx_wg_rxq_rx"))
-    asked = re.search(r"\b(\w+)\s*=\s*cdx_wg_rx_tc\(\s*port\s*\);", rx)
-    assert asked, "cdx_wg_rx_tc(port)"
+    asked = re.search(r"\b(\w+)\s*=\s*cdx_wg_rx_tc\(\s*port\s*\)\s*\|\|\s*"
+                      r"!cdx_wg_may_receive\(\s*q\s*\);", rx)
+    assert asked, "cdx_wg_rx_tc(port) || !cdx_wg_may_receive(q)"
     flag = asked.group(1)
     assert re.search(r"if\s*\(\s*!" + flag + r"\s*&&\s*cdx_wg_rx_raw\(", rx), "raw forward"
     assert len(re.findall(r"\bcdx_wg_rx_raw\(", rx)) == 1, "raw forward asked once"

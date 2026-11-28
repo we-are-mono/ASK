@@ -50,6 +50,8 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 
 typedef struct { long long counter; } atomic64_t;
 #define ATOMIC64_INIT(v)	{ (v) }
+static void atomic64_inc(atomic64_t *v) { v->counter++; }
+static long long atomic64_read(const atomic64_t *v) { return v->counter; }
 
 /* ---- the hooks and the rulesets' generations ------------------------------ */
 
@@ -116,9 +118,11 @@ static struct nft_port_probe last_probe;
 static struct nft_probe_conntrack last_ct;
 static const struct net_device *last_out;
 static unsigned int xt_calls, nft_calls;
-static int xt_answer, nft_answer;
+/* nf_tables' answer for the router's own packets, and for those it receives. */
+static int xt_answer, nft_answer, nft_answer_input;
 /* What a commit under the walk moves: 1 the nftables counter, 2 x_tables',
- * 3 a hook list; for the next moves_times walks. */
+ * 3 the postrouting hook list, 4 the input one; for the next moves_times
+ * walks. */
 static int moves_during;
 static unsigned int moves_times;
 #define MOVES_ALWAYS		1000000u
@@ -130,7 +134,9 @@ static int nf_xt_port_dependent(struct net *net, const struct nft_port_probe *pr
 	xt_calls++;
 	last_probe = *probe;
 	last_ct = *probe->ct;
-	last_out = probe->out[0];
+	/* An input packet's walk reads no output. */
+	assert(probe->input ? !probe->nout && !probe->out : probe->nout == 1);
+	last_out = probe->nout ? probe->out[0] : NULL;
 	return xt_answer;
 }
 static int nft_port_dependent(struct net *net, const struct nft_port_probe *probe)
@@ -147,9 +153,14 @@ static int nft_port_dependent(struct net *net, const struct nft_port_probe *prob
 				init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING] == &moved_list ?
 				NULL : &moved_list;
 			break;
+		case 4:
+			init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] =
+				init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] == &moved_list ?
+				NULL : &moved_list;
+			break;
 		}
 	}
-	return nft_answer;
+	return probe->input ? nft_answer_input : nft_answer;
 }
 
 /* ---- conntrack ----------------------------------------------------------- */
@@ -300,11 +311,15 @@ static void cdx_wg_outer_free(unsigned int i, const struct cdx_wg_outer *outer)
 	slot[i].live = 0;
 }
 static void cdx_wg_outer_forget(void) { forgets++; }
-/* What cdx's seal calls when it declines for want of an answer, and whether
- * the work could still be queued when it was taken away. */
+/* What cdx's seal calls when it declines for want of an answer, what its
+ * steers call to have a header judged at once, and whether the work could
+ * still be queued when they were taken away. */
 static void (*judge_on)(void);
+static int (*judge_now)(const struct cdx_wg_outer *o, bool refresh, struct cdx_wg_ruleset *rs);
 static bool judge_off_before_disable;
-static void cdx_wg_outer_judge_on(void (*judge)(void));
+static void cdx_wg_outer_judge_on(void (*pass)(void),
+				  int (*judge)(const struct cdx_wg_outer *o, bool refresh,
+					       struct cdx_wg_ruleset *rs));
 
 /* struct cdx_ft_tunnel, as cdx_flowtable_backend.h has it, the fields read. */
 struct cdx_ft_tunnel {
@@ -321,11 +336,15 @@ struct cdx_ft_tunnel {
 
 #include "flowtable_outer_hooks_production.inc"
 
-static void cdx_wg_outer_judge_on(void (*judge)(void))
+static void cdx_wg_outer_judge_on(void (*pass)(void),
+				  int (*judge)(const struct cdx_wg_outer *o, bool refresh,
+					       struct cdx_wg_ruleset *rs))
 {
-	if (!judge)
+	assert(!pass == !judge);
+	if (!pass)
 		judge_off_before_disable = !ft_wg_outer_work.disabled;
-	judge_on = judge;
+	judge_on = pass;
+	judge_now = judge;
 }
 
 /* ---- cases ------------------------------------------------------------------- */
@@ -335,7 +354,7 @@ static struct net_device wg0 = { 7, "wg0" }, wan = { 2, "eth4" }, sit0 = { 9, "s
 static void reset_walks(void)
 {
 	xt_calls = nft_calls = lookups = 0;
-	xt_answer = nft_answer = 0;
+	xt_answer = nft_answer = nft_answer_input = 0;
 	moves_during = 0;
 	moves_times = 0;
 	memset(&last_probe, 0, sizeof(last_probe));
@@ -348,6 +367,25 @@ static int judge_udp(bool refresh)
 		.saddr.ip = 0x0100a8c0, .daddr.ip = 0x09006433,
 		.sport = 0x3fca, .dport = 0x40ca, .mark = 0x42,
 		.in = &wg0, .out = &wan,
+	};
+	struct cdx_wg_ruleset rs;
+	int rc;
+
+	rcu_read_lock();
+	rc = ft_outer_judge(&o, refresh, &rs);
+	rcu_read_unlock();
+	return rc;
+}
+
+/* The WireGuard peer's packets, as a steer takes them in: from its address
+ * and port to the router's listen port, on the WAN port, unmarked. */
+static int judge_peer(bool refresh)
+{
+	const struct ft_outer o = {
+		.family = AF_INET, .proto = IPPROTO_UDP, .input = true,
+		.saddr.ip = 0x09006433, .daddr.ip = 0x0100a8c0,
+		.sport = 0x40ca, .dport = 0x3fca,
+		.in = &wan,
 	};
 	struct cdx_wg_ruleset rs;
 	int rc;
@@ -510,6 +548,89 @@ static void judging(void)
 	entry.protonum = IPPROTO_UDP;
 }
 
+/* The other way (A498): what a steer and a strip take in past prerouting and
+ * input, judged as an input stream. */
+static void receiving(void)
+{
+	init_net.nf.hooks_ipv4[NF_INET_PRE_ROUTING] = &nft_list;
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &nft_list;
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_OUT] = &nft_list;
+	init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING] = &nft_list;
+
+	/* The peer's packets, later ones of the entry the router opened: its
+	 * tuple looked up as they carry it, found the reply way round, so
+	 * established; walked arriving on the port, with no output. */
+	reset_walks();
+	entry_present = true;
+	entry = (struct nf_conn){ .hash = { IP_CT_DIR_REPLY },
+				  .status = IPS_SEEN_REPLY | IPS_ASSURED | IPS_CONFIRMED,
+				  .mark = 0x77, .protonum = IPPROTO_UDP };
+	assert(judge_peer(false) == 0 && xt_calls == 1 && nft_calls == 1 && !entry.refs);
+	assert(last_tuple.src.u3.ip == 0x09006433 && last_tuple.dst.u3.ip == 0x0100a8c0 &&
+	       last_tuple.src.u.udp.port == 0x40ca && last_tuple.dst.u.udp.port == 0x3fca &&
+	       last_tuple.dst.protonum == IPPROTO_UDP && last_tuple.dst.dir == IP_CT_DIR_ORIGINAL);
+	assert(last_probe.local && last_probe.input && last_probe.in == &wan &&
+	       !last_probe.nout && !last_probe.out && !last_out &&
+	       last_probe.saddr.ip == 0x09006433 && last_probe.daddr.ip == 0x0100a8c0 &&
+	       last_probe.sport == 0x40ca && last_probe.dport == 0x3fca && !last_probe.mark &&
+	       last_probe.l4proto == IPPROTO_UDP);
+	assert(last_ct.dir == IP_CT_DIR_REPLY && last_ct.mark == 0x77 &&
+	       last_ct.state == NF_CT_STATE_BIT(IP_CT_ESTABLISHED_REPLY));
+	assert(!entry.refreshed);
+	/* One the peer opened: established once the router answered, new
+	 * before. */
+	entry.hash.dir = IP_CT_DIR_ORIGINAL;
+	assert(judge_peer(false) == 0 && last_ct.state == NF_CT_STATE_BIT(IP_CT_ESTABLISHED));
+	entry.status = IPS_CONFIRMED;
+	assert(judge_peer(false) == 0 && last_ct.state == NF_CT_STATE_BIT(IP_CT_NEW));
+	entry.status = IPS_SEEN_REPLY | IPS_CONFIRMED;
+	entry.hash.dir = IP_CT_DIR_REPLY;
+
+	/* No entry, one that translates: kept off, unwalked, as at output. A
+	 * rule either walk finds keeps it off too. */
+	reset_walks();
+	entry_present = false;
+	assert(judge_peer(false) == -ENOENT && !xt_calls);
+	entry_present = true;
+	entry.status |= IPS_DST_NAT;
+	assert(judge_peer(false) == 1 && !xt_calls);
+	entry.status &= ~IPS_DST_NAT;
+	nft_answer_input = 1;
+	assert(judge_peer(false) == 1 && nft_calls == 1);
+	xt_answer = 1;
+	assert(judge_peer(false) == 1 && nft_calls == 1);
+	reset_walks();
+
+	/* A netfilter BPF program at prerouting or input keeps the received
+	 * packets off, not the router's own; one at output the reverse. */
+	init_net.nf.hooks_ipv4[NF_INET_PRE_ROUTING] = &bpf_list;
+	assert(judge_peer(false) == 1 && !lookups);
+	assert(judge_udp(false) == 0);
+	init_net.nf.hooks_ipv4[NF_INET_PRE_ROUTING] = &nft_list;
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &bpf_list;
+	assert(judge_peer(false) == 1 && judge_udp(false) == 0);
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &nft_list;
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_OUT] = &bpf_list;
+	assert(judge_peer(false) == 0 && judge_udp(false) == 1);
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_OUT] = &nft_list;
+
+	/* The prerouting and input hook lists are the ruleset too: one that
+	 * moves under a walk has it walked again. */
+	reset_walks();
+	moves_during = 4;
+	moves_times = 1;
+	assert(judge_peer(false) == 0 && nft_calls == 2);
+	nft_calls = 0;
+	moves_times = MOVES_ALWAYS;
+	assert(judge_peer(false) == -EAGAIN && nft_calls == FT_OUTER_TRIES);
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &nft_list;
+	reset_walks();
+
+	/* Its timeout pushed out as the datagrams a steer took past it would
+	 * have pushed it. */
+	assert(judge_peer(true) == 0 && entry.refreshed == 180 * HZ && entry.refreshes == 1);
+}
+
 static void tunnels(void)
 {
 	struct cdx_ft_tunnel t = {
@@ -666,6 +787,105 @@ static void tunnels(void)
 	assert(!rcu_depth && !ft_tunnel_outer_lock.held);
 }
 
+/* A strip's outer packets (A498): the remote's, arriving on the device below
+ * the tunnel, judged as an input stream, their answer kept apart from the
+ * insert's. */
+static void strips(void)
+{
+	struct cdx_ft_tunnel t = {
+		.local.ip = 0x0100a8c0, .remote.ip = 0x07006433,
+		.ifindex = 9, .lower_ifindex = 2,
+		.family = AF_INET, .proto = IPPROTO_IPV6, .present = true,
+	};
+	struct cdx_ft_tunnel none = { .present = false };
+
+	devices[0] = &wan;
+	devices[1] = &sit0;
+	entry_present = true;
+	entry = (struct nf_conn){ .hash = { IP_CT_DIR_REPLY },
+				  .status = IPS_SEEN_REPLY | IPS_CONFIRMED,
+				  .protonum = IPPROTO_IPV6 };
+	init_net.nf.hooks_ipv4[NF_INET_PRE_ROUTING] = &nft_list;
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &nft_list;
+	init_net.nft.base_seq++;
+	reset_walks();
+
+	/* A direction that strips nothing: nothing to ask. */
+	assert(ft_tunnel_received_clear(&none, false) && !lookups);
+
+	/* The remote's packets to the router, protocol 41, arriving on the
+	 * port below the sit device, with no output: later ones of the entry
+	 * the router's own opened. */
+	assert(ft_tunnel_received_clear(&t, false) && nft_calls == 1);
+	assert(last_probe.local && last_probe.input && last_probe.in == &wan && !last_out &&
+	       !last_probe.nout && last_probe.family == NFPROTO_IPV4 &&
+	       last_probe.l4proto == IPPROTO_IPV6 && !last_probe.sport && !last_probe.dport &&
+	       last_probe.saddr.ip == t.remote.ip && last_probe.daddr.ip == t.local.ip);
+	assert(last_tuple.src.u3.ip == t.remote.ip && last_tuple.dst.u3.ip == t.local.ip &&
+	       last_tuple.dst.protonum == IPPROTO_IPV6 &&
+	       last_ct.state == NF_CT_STATE_BIT(IP_CT_ESTABLISHED_REPLY));
+	/* Kept for its ruleset, and apart from the insert's: each way is
+	 * asked once. */
+	assert(ft_tunnel_received_clear(&t, true) && nft_calls == 1);
+	assert(ft_tunnel_outer_clear(&t, true) && nft_calls == 2);
+	assert(ft_tunnel_outer_clear(&t, false) && ft_tunnel_received_clear(&t, false) &&
+	       nft_calls == 2);
+
+	/* A rule at prerouting or input that could act on them: the strip is
+	 * refused and retired, the insert is not; and back. */
+	init_net.nft.base_seq++;
+	nft_answer_input = 1;
+	assert(!ft_tunnel_received_clear(&t, true) && ft_tunnel_outer_clear(&t, true));
+	assert(!ft_tunnel_received_clear(&t, false));
+	nft_answer_input = 0;
+	init_net.nft.base_seq++;
+	assert(ft_tunnel_received_clear(&t, false));
+	/* A BPF program at input holds the strip, not the insert. */
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &bpf_list;
+	assert(!ft_tunnel_received_clear(&t, false) && ft_tunnel_outer_clear(&t, false));
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &nft_list;
+	/* A ruleset that moves under every walk: admission refuses, the
+	 * installed strip keeps the last answer that cleared it for
+	 * FT_TUNNEL_OUTER_KEEP, as the insert does. */
+	assert(ft_tunnel_received_clear(&t, false));
+	moves_during = 4;
+	moves_times = MOVES_ALWAYS;
+	init_net.nft.base_seq++;
+	assert(!ft_tunnel_received_clear(&t, false));
+	assert(ft_tunnel_received_clear(&t, true));
+	jiffies += FT_TUNNEL_OUTER_KEEP;
+	assert(!ft_tunnel_received_clear(&t, true));
+	moves_times = 0;
+	moves_during = 0;
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &nft_list;
+	/* The device below gone: nothing to say yes about. */
+	devices[0] = NULL;
+	init_net.nft.base_seq++;
+	assert(!ft_tunnel_received_clear(&t, true));
+	devices[0] = &wan;
+	/* No entry: refused and not kept. */
+	init_net.nft.base_seq++;
+	entry_present = false;
+	assert(!ft_tunnel_received_clear(&t, false));
+	entry_present = true;
+
+	/* A one-way download, its strip's answer the only one kept: a counter
+	 * pass pushes the entry out once a FT_OUTER_REJUDGE on it. */
+	t.remote.ip = 0x08006433;
+	init_net.nft.base_seq++;
+	assert(ft_tunnel_received_clear(&t, true));
+	entry.refreshes = 0;
+	ft_tunnel_outer_used(&t);
+	ft_tunnel_outer_used(&t);
+	assert(entry.refreshes == 1 && last_tuple.src.u3.ip == t.local.ip &&
+	       last_tuple.dst.u3.ip == t.remote.ip);
+	jiffies += FT_OUTER_REJUDGE;
+	ft_tunnel_outer_used(&t);
+	assert(entry.refreshes == 2);
+	reset_walks();
+	assert(!rcu_depth && !ft_tunnel_outer_lock.held);
+}
+
 static void wireguard_passes(void)
 {
 	struct cdx_wg_ruleset now;
@@ -680,9 +900,9 @@ static void wireguard_passes(void)
 
 	/* Loaded: cdx's seal asks for a pass when it declines a frame for want
 	 * of an answer -- a header noted, a commit -- rather than waiting out
-	 * the interval. */
+	 * the interval; its steers have a header judged at once. */
 	ft_outer_init();
-	assert(judge_on == ft_wg_outer_kick);
+	assert(judge_on == ft_wg_outer_kick && judge_now == ft_wg_outer_judge_now);
 
 	/* No WireGuard device registered: cdx forgets every header, and the
 	 * worker waits to be kicked. */
@@ -692,7 +912,9 @@ static void wireguard_passes(void)
 	assert(forgets == 1 && !ft_wg_outer_work.queued && !nft_calls);
 
 	/* One registered, one header noted: judged, the answer given with the
-	 * ruleset in force, and the next pass due an interval on. */
+	 * ruleset in force, and the next pass due an interval on. The ask that
+	 * noted it was declined, its frame sent through the hooks and
+	 * conntrack in software: nothing to push the entry out for yet. */
 	ft_wg_registered = 1;
 	slot[3] = (typeof(slot[3])){ .outer = { .wg = &wg0, .port = &wan, .saddr = 1, .daddr = 2,
 						.sport = 3, .dport = 4, .mark = 5 },
@@ -702,8 +924,8 @@ static void wireguard_passes(void)
 	assert(slot[3].sets == 1 && slot[3].clear && cdx_wg_ruleset_eq(&slot[3].rs, &now));
 	assert(ft_wg_outer_work.queued == 1 && ft_wg_outer_work.delay == FT_WG_OUTER_INTERVAL);
 	assert(last_probe.in == &wg0 && last_out == &wan && last_probe.mark == 5 &&
-	       last_probe.l4proto == IPPROTO_UDP && entry.refreshed);
-	assert(ft_wg_outer_judged == 1 && !ft_wg_outer_held);
+	       last_probe.l4proto == IPPROTO_UDP && !last_probe.input && !entry.refreshed);
+	assert(atomic64_read(&ft_wg_outer_judged) == 1 && !atomic64_read(&ft_wg_outer_held));
 	/* The next pass, the ruleset unchanged and the answer young: nothing
 	 * to judge again. */
 	jiffies += FT_WG_OUTER_INTERVAL;
@@ -713,7 +935,7 @@ static void wireguard_passes(void)
 	init_net.nft.base_seq++;
 	nft_answer = 1;
 	ft_wg_outer_fn(NULL);
-	assert(slot[3].sets == 2 && !slot[3].clear && ft_wg_outer_held == 1);
+	assert(slot[3].sets == 2 && !slot[3].clear && atomic64_read(&ft_wg_outer_held) == 1);
 	nft_answer = 0;
 	/* An answer HZ old is given again, the entry pushed out if a seal
 	 * asked since; not if none did. */
@@ -765,12 +987,102 @@ static void wireguard_passes(void)
 	ft_wg_outer_fn(NULL);
 	assert(slot[5].freed && !slot[5].sets && ft_wg_outer_freed == 2);
 
+	/* A peer's header, a steer's and its queue's (A498): judged as its
+	 * packets arrive -- on the port, at prerouting and input, with no
+	 * output -- and held by a rule there that leaves the router's own
+	 * alone. */
+	reset_walks();
+	entry = (struct nf_conn){ .hash = { IP_CT_DIR_REPLY },
+				  .status = IPS_SEEN_REPLY | IPS_CONFIRMED,
+				  .protonum = IPPROTO_UDP };
+	slot[4] = (typeof(slot[4])){ .outer = { .wg = &wg0, .port = &wan, .saddr = 2, .daddr = 1,
+						.sport = 4, .dport = 3, .rx = true },
+				     .live = 1, .used = jiffies };
+	ft_wg_outer_fn(NULL);
+	assert(slot[4].sets == 1 && slot[4].clear && !entry.refreshed);
+	assert(last_probe.input && last_probe.in == &wan && !last_out && !last_probe.nout &&
+	       !last_probe.mark && last_probe.saddr.ip == 2 && last_probe.daddr.ip == 1 &&
+	       last_probe.sport == 4 && last_probe.dport == 3);
+	assert(last_ct.state == NF_CT_STATE_BIT(IP_CT_ESTABLISHED_REPLY));
+	init_net.nft.base_seq++;
+	nft_answer_input = 1;
+	ft_wg_outer_fn(NULL);
+	assert(slot[4].sets == 2 && !slot[4].clear);
+	nft_answer_input = 0;
+	/* Frames a steer queue took past the hooks under the answer before
+	 * push the entry out when it is given again; a steer's own asks,
+	 * which leave `used` alone, do not. */
+	jiffies += HZ;
+	ft_wg_outer_fn(NULL);
+	assert(slot[4].sets == 3 && slot[4].clear && !entry.refreshed);
+	jiffies += HZ;
+	slot[4].used = jiffies - 1;
+	ft_wg_outer_fn(NULL);
+	assert(slot[4].sets == 4 && entry.refreshed);
+	/* The same pair sent and received are two headers. */
+	assert(!ft_wg_outer_same(&slot[4].outer, &(struct cdx_wg_outer){
+		.wg = &wg0, .port = &wan, .saddr = 2, .daddr = 1, .sport = 4, .dport = 3 }));
+
+	/* A steer's own question, asked in its worker when no answer stands
+	 * for its tuple: the header judged there and then, as a pass would
+	 * judge it -- arriving on the port, at prerouting and input -- with
+	 * the ruleset judged, counted, and the outer entry left alone: no
+	 * frame went past the hooks for it. A rule found holds it; a ruleset
+	 * moving under every walk is no answer, and not counted. */
+	{
+		const struct cdx_wg_outer peer = {
+			.wg = &wg0, .port = &wan, .saddr = 7, .daddr = 1, .sport = 8, .dport = 3,
+			.rx = true,
+		};
+		long long judged = atomic64_read(&ft_wg_outer_judged);
+		long long held = atomic64_read(&ft_wg_outer_held);
+		struct cdx_wg_ruleset rs;
+
+		reset_walks();
+		entry.refreshed = 0;
+		rcu_read_lock();
+		assert(ft_wg_outer_judge_now(&peer, false, &rs) == 0);
+		rcu_read_unlock();
+		cdx_wg_ruleset_read(&now);
+		assert(cdx_wg_ruleset_eq(&rs, &now) && nft_calls == 1 && !entry.refreshed);
+		assert(last_probe.input && last_probe.in == &wan && !last_out &&
+		       last_probe.saddr.ip == 7 && last_probe.sport == 8 && last_probe.dport == 3);
+		assert(atomic64_read(&ft_wg_outer_judged) == judged + 1 &&
+		       atomic64_read(&ft_wg_outer_held) == held);
+		nft_answer_input = 1;
+		rcu_read_lock();
+		assert(ft_wg_outer_judge_now(&peer, false, &rs) == 1);
+		rcu_read_unlock();
+		assert(atomic64_read(&ft_wg_outer_judged) == judged + 2 &&
+		       atomic64_read(&ft_wg_outer_held) == held + 1);
+		nft_answer_input = 0;
+		moves_during = 1;
+		moves_times = MOVES_ALWAYS;
+		rcu_read_lock();
+		assert(ft_wg_outer_judge_now(&peer, false, &rs) == -EAGAIN);
+		rcu_read_unlock();
+		assert(atomic64_read(&ft_wg_outer_judged) == judged + 2);
+		reset_walks();
+		/* A frame's own question, from softirq, once the answer it goes
+		 * by is half its age: judged the same way, and the outer entry
+		 * pushed out as the frames that went past the hooks would have
+		 * pushed it -- once, on the first walk. */
+		entry.refreshed = 0;
+		entry.refreshes = 0;
+		rcu_read_lock();
+		assert(ft_wg_outer_judge_now(&peer, true, &rs) == 0);
+		rcu_read_unlock();
+		assert(nft_calls == 1 && entry.refreshes == 1 && entry.refreshed == 180 * HZ);
+		assert(atomic64_read(&ft_wg_outer_judged) == judged + 3);
+		reset_walks();
+	}
+
 	/* Unload: cdx's seal stops asking first -- it would call into this
 	 * text -- then no pass from here on, cdx forgets every header, and a
 	 * kick queues nothing. */
 	forgets = 0;
 	ft_outer_exit();
-	assert(!judge_on && judge_off_before_disable);
+	assert(!judge_on && !judge_now && judge_off_before_disable);
 	assert(forgets == 1 && ft_wg_outer_work.disabled);
 	ft_wg_outer_work.queued = 0;
 	ft_wg_outer_kick();
@@ -781,9 +1093,11 @@ static void wireguard_passes(void)
 int main(void)
 {
 	judging();
+	receiving();
 	tunnels();
+	strips();
 	wireguard_passes();
-	puts("outer packets judged: walks asked as a local stream, conntrack's entry read, "
-	     "answers kept for their ruleset");
+	puts("outer packets judged: walks asked as a local stream, sent or received, conntrack's "
+	     "entry read, answers kept for their ruleset");
 	return 0;
 }

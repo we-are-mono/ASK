@@ -1,6 +1,8 @@
 """nf_tables' answer for a local stream, as patch 148's walk gives it: the
 outer packets an offload sends in the router's place (A472), walked at output
-and postrouting over rulesets laid out the way nf_tables lays them out.
+and postrouting, and those it takes in in the router's place -- a WireGuard
+peer's, a tunnel remote's -- walked at prerouting and input (A498), over
+rulesets laid out the way nf_tables lays them out.
 
 The walk is the kernel tree's own nf_tables_port_probe.c, compiled whole but
 for what these cases do not reach -- sets and maps, objects, NAT statements,
@@ -113,6 +115,7 @@ def test_the_walk_judges_a_local_stream(tmp_path):
     })
     assert result.returncode == 0, result.stdout + result.stderr
     assert "local streams judged" in result.stdout
+    assert "input ones at prerouting and input" in result.stdout
 
     # A local stream reaches the stubs through these alone, and never the
     # forwarded stream's passes: the local walk is its own.

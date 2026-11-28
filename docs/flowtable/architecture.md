@@ -600,9 +600,80 @@ that finds a direction's packets, inserted or stripped, pushes it out, as
 they would have (`ft_tunnel_outer_used()`), so a long-lived tunnel is not
 retired, and its directions refused for a second, each time the entry runs
 down -- a one-way download included, whose idle insert's recheck would
-otherwise find the entry gone and retire the flow, strip and all. Its download
-is the mirror of this and is not judged yet: a strip skips prerouting and
-input (A498).
+otherwise find the entry gone and retire the flow, strip and all.
+
+The other way is the mirror (A498). A WireGuard peer's datagrams and a 6o4 or
+4o6 remote's outer packets arrive on the port and, in software, cross the
+router's prerouting and input hooks on their way to WireGuard's socket or the
+tunnel device, where a rule can drop, limit, count or mark them -- a firewall
+confining who may reach the router, a policy blocking one peer. cdx's steer
+takes the peer's from the port straight to WireGuard, and a direction's strip
+removes the remote's outer header in the classifier and forwards what it
+carried; neither crosses those hooks. So both are allowed only while every
+rule there would let every such packet through untouched, judged by the same
+walks asked about an input stream: arriving on the port, no output, later
+packets of the same outer conntrack entry -- the reply way round when the
+router opened it, so `ct state established,related accept` reads as it does
+for the packets themselves, and an ordinary firewall that drops what the
+router did not open lets the offload stand. A netfilter BPF program at either
+hook keeps it off, and IPVS's (`ip_vs_remote_request4()`) and a security
+module's hooks there are neither walked nor refused, as at output. Netdev
+ingress chains and tc on the port stay the offloads' own concern
+(`cdx_wg_rx_tc()`, the tc sample). The ruleset an answer holds for takes in
+prerouting's and input's hook lists beside output's and postrouting's: a change
+on either side asks both ways again.
+
+A steer goes in only on an answer that clears its tuple
+(`cdx_wg_steer_hooks()`). A new tuple has none standing, so the worker has the
+adapter judge it there and then (`ft_wg_outer_judge_now()`) and installs in the
+same pass, as it did before the hooks were asked: waiting for the adapter's
+worker and then the tick its answer kicks put three work items and a second
+take of the flowtable transaction in the way, some two seconds under a
+saturating download -- every frame of the peer's on the miss path meanwhile,
+tens of thousands at line rate. With an answer that holds it, or none to be
+had -- no adapter, a ruleset moving under every walk -- the tuple waits held,
+counted as `steers_held` in `/proc/cdx_wireguard`, and the tick installs it
+once an answer clears it: its own judgement each second, or at once on the
+adapter's worker's, which kicks the tick. Each steered frame asks the answer
+again, under the ruleset in force (`cdx_wg_may_receive()`), and one declined
+takes the port's own receive, which crosses the hooks, so a rule that comes to
+act on the peer's packets holds them from the first frame after its commit;
+the tick then takes the steer's entry and queue out and keeps its tuple, held
+until a later answer clears it.
+
+An answer is good for three seconds (`CDX_WG_OUTER_TTL`), which bounds what it
+read beside the ruleset: the outer conntrack entry -- whether there is one,
+which way it was opened, whether it saw a reply, its mark, a translation or a
+helper -- that `ct state` and `ct mark` rules read. Renewing it cannot be left
+to the adapter's worker: a saturating download starved that unbound work item,
+and the tick, for up to 30 s, every answer in use running out meanwhile and
+its frames sent the port's way. So a steered frame judges its own header,
+there and then from softirq (`cdx_wg_outer_rejudge()`), when the answer it
+found stands no more -- a commit, its age -- or is half its life old: one
+frame a header, at most once every 20 ms, the rest going by the answer
+standing. The walks are made for softirq (`nft_port_dependent()` allocates
+without waiting, `nf_xt_port_dependent()` reads under RCU with bottom halves
+off, as the packet path does). While the worker keeps its pace it renews an
+answer at a second old and no frame walks; a commit costs one walk a header
+rather than a wait for the worker. Any judge's answer -- the worker's, a
+steer's, a frame's -- is kept only while the ruleset it was judged under is in
+force, so a walk a commit overtook never displaces another's answer under what
+replaced it. The frames a steer took past the hooks push the outer entry out
+when the header is next judged by the adapter's worker or by a frame, as they
+would have; a steer's own asks do not, so the entry of a tunnel that falls
+silent still runs down.
+
+A strip is refused at admission and retired by the recheck on every offer and
+counter pass (`outer_refused`, `outer_invalidations`), exactly as an insert
+is, its answer kept apart from the insert's -- and with the insert's window: a
+rule committed against a strip's outer packets is taken in past until the
+next counter pass, `stats_ms` later at most. The tunnel's insert goes with
+it, refused and retired while the strip is held: nothing offers a strip again
+but its insert's software traffic (`ft_software_reoffers()`), so an insert
+admitted alone would keep the connection's download in software for its life,
+long after the rule went. Held together, the upload stays on the software fast
+path, whose refresh offers the flow about once a second, and the first offer
+after the rule goes takes both directions in.
 
 What remains:
 

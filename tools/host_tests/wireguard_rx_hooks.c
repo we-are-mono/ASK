@@ -1,0 +1,818 @@
+/* Host harness for what the router's prerouting and input hooks make of a
+ * steered WireGuard download (wireguard_rx_hooks.py): cdx's outer header
+ * slots and its receive steers together, compiled from cdx_wg.c -- the worker
+ * that installs a noted tuple, the tick, the question a steer asks of the
+ * slots (cdx_wg_steer_hooks()) and the one its queue asks of every frame
+ * (cdx_wg_may_receive()) -- over stand-ins for the flowtable adapter's
+ * answers, WireGuard's (wg_fastpath_owns()), the classifier's steer entries,
+ * the steer queues, the registrations and the work queues. */
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint32_t __be32;
+typedef uint16_t __be16;
+
+#define HZ			100
+#define IS_ENABLED(option)	(option)
+#define CONFIG_NF_TABLES	1
+#define __percpu
+#define __rcu
+#define READ_ONCE(x)		(*(volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v)	(*(volatile __typeof__(x) *)&(x) = (v))
+#define smp_load_acquire(p)	__atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define smp_store_release(p, v)	__atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define cmpxchg(p, o, n)	__sync_val_compare_and_swap((p), (o), (n))
+#define rcu_access_pointer(p)	(p)
+#define EXPORT_SYMBOL_NS_GPL(sym, ns)
+#define time_before(a, b)	((long)((a) - (b)) < 0)
+#define max(a, b)		((a) > (b) ? (a) : (b))
+#define min(a, b)		((a) < (b) ? (a) : (b))
+#define min_t(t, a, b)		((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define IS_ERR(p)		((unsigned long)(p) >= (unsigned long)-4095)
+#define PTR_ERR(p)		((long)(p))
+#define fallthrough		__attribute__((__fallthrough__))
+
+static unsigned long jiffies = 100000;
+static unsigned int jiffies_to_msecs(unsigned long j) { return (unsigned int)(j * 1000 / HZ); }
+
+/* RCU, and the grace period the adapter's unload waits for. */
+static int rcu_depth;
+static bool rcu_read_lock_held(void) { return rcu_depth > 0; }
+static void rcu_read_lock(void) { rcu_depth++; }
+static void rcu_read_unlock(void) { assert(rcu_depth > 0); rcu_depth--; }
+#define rcu_dereference(p)	(p)
+#define rcu_assign_pointer(p, v)	((p) = (v))
+static void synchronize_rcu(void) { assert(!rcu_depth); }
+#define RCU_LOCKDEP_WARN(c, s)	assert(!(c))
+
+/* Bottom halves, which a slot's writer in process context holds off, and
+ * softirq, which a steer queue's dequeue runs in. */
+static int bh_depth;
+static bool in_softirq_now;
+static void local_bh_disable(void) { bh_depth++; }
+static void local_bh_enable(void) { assert(bh_depth > 0); bh_depth--; }
+
+/* A sequence count that catches a writer nobody excludes. */
+typedef struct {
+	unsigned int sequence;
+	bool writing;
+} seqcount_t;
+static unsigned int read_seqcount_begin(const seqcount_t *s)
+{
+	assert(!s->writing);
+	return s->sequence;
+}
+static bool read_seqcount_retry(const seqcount_t *s, unsigned int start)
+{
+	return s->sequence != start;
+}
+static void write_seqcount_begin(seqcount_t *s)
+{
+	assert(!s->writing && (bh_depth || in_softirq_now));
+	s->writing = true;
+	s->sequence++;
+}
+static void write_seqcount_end(seqcount_t *s)
+{
+	assert(s->writing);
+	s->sequence++;
+	s->writing = false;
+}
+
+/* The slots' lock, taken with bottom halves off, from process context and
+ * from a frame's store in softirq. */
+typedef struct { bool held; } spinlock_t;
+#define DEFINE_SPINLOCK(name)	spinlock_t name = { false }
+static void spin_lock_bh(spinlock_t *l) { assert(!l->held); bh_depth++; l->held = true; }
+static void spin_unlock_bh(spinlock_t *l) { assert(l->held); l->held = false; bh_depth--; }
+#define lockdep_assert_held(m)	assert((m)->held)
+
+/* Logs: what the steers say. */
+static unsigned int warned, held_said;
+static void pr_info(const char *fmt, ...)
+{
+	if (strstr(fmt, " held: "))
+		held_said++;
+}
+static void pr_warn(const char *fmt, ...) { (void)fmt; }
+static void pr_warn_ratelimited(const char *fmt, ...) { warned++; }
+
+/* The control mutex: the transaction. */
+static bool transaction;
+static void cdx_ft_begin(void) { assert(!transaction); transaction = true; }
+static void cdx_ft_end(void) { assert(transaction); transaction = false; }
+static void cdx_ft_assert_held(void) { assert(transaction); }
+static bool cdx_ft_failed(void) { return false; }
+
+/* The hooks and the rulesets' generations. */
+enum { NF_INET_PRE_ROUTING, NF_INET_LOCAL_IN, NF_INET_FORWARD, NF_INET_LOCAL_OUT,
+       NF_INET_POST_ROUTING, NF_INET_NUMHOOKS };
+struct nf_hook_entries { int unused; };
+static struct net {
+	struct { unsigned int base_seq; } nft;
+	struct { struct nf_hook_entries *hooks_ipv4[NF_INET_NUMHOOKS]; } nf;
+	unsigned int xt_seq;
+} init_net;
+static unsigned int nf_xt_seq(const struct net *net) { return net->xt_seq; }
+
+/* Work: the steers' worker, their tick -- armed a second on, or kicked at
+ * once -- and the inline tick. */
+struct work_struct { int unused; };
+struct delayed_work { int unused; };
+static int *system_unbound_wq;
+static unsigned int queued, ticks_armed, kicks;
+static struct work_struct cdx_wg_steer_work;
+static struct delayed_work cdx_wg_steer_tick, cdx_wg_inline_work;
+static bool queue_work(int *wq, struct work_struct *w) { queued++; return true; }
+static bool queue_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
+{
+	assert(w == &cdx_wg_steer_tick && delay == HZ);
+	ticks_armed++;
+	return true;
+}
+/* Kicked from process context, or from a frame's store in softirq: any
+ * context may. */
+static bool mod_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
+{
+	assert(w == &cdx_wg_steer_tick && !delay);
+	kicks++;
+	return true;
+}
+static bool schedule_delayed_work(struct delayed_work *w, unsigned long delay)
+{
+	assert(w == &cdx_wg_inline_work);
+	return true;
+}
+
+/* Devices and registrations. */
+struct net_device { int ifindex; bool running; };
+static bool netif_running(const struct net_device *dev) { return dev->running; }
+static const char *netdev_name(const struct net_device *dev) { return "dev"; }
+
+enum { CDX_WG_FREE, CDX_WG_OPEN, CDX_WG_GONE };
+#define CDX_WG_DEVS 8
+static struct cdx_wg_dev {
+	struct net_device *dev;
+	unsigned int state;
+	u32 gen;
+	int rx_cpu;
+	unsigned long steers_reclaimed;
+} cdx_wg_devs[CDX_WG_DEVS];
+static bool cdx_wg_stopping;
+static unsigned int wg_rx_spread = 1;
+
+/* QMan and the classifier, as far as a steer uses them. */
+struct qman_fq { u32 fqid; };
+struct cpumask { int unused; };
+static const struct cpumask affine;
+static const struct cpumask *qman_affine_cpus(void) { return &affine; }
+static unsigned int cpumask_weight(const struct cpumask *m) { return 4; }
+static unsigned int cpumask_nth(unsigned int n, const struct cpumask *m) { return n; }
+
+/* struct wg_fastpath_tx from patch 180; CDX_WG_OUTERS, struct cdx_wg_outer,
+ * struct cdx_wg_ruleset and its read and compare from cdx_wg.h. */
+#include "wireguard_rx_hooks_types.inc"
+
+struct hw_ct { u32 fqid; bool linked; };
+#define HW_ENTRIES		16
+#define EN_EHASH_DELETE_UNSYNCED 7
+static int install_rc;
+static unsigned int entries_live, queues_live, queues_made, installs, deletes;
+static struct hw_ct hw_entries[HW_ENTRIES];
+static unsigned int cdx_wg_steer_cpu;
+
+static void cdx_wg_steer_work_fn(struct work_struct *work);
+static void cdx_wg_steer_kick(void);
+struct cdx_wg_rxq;
+static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
+					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
+					    bool ordered);
+static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q);
+static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q);
+static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 daddr, __be16 sport,
+				__be16 dport, u32 fqid, struct hw_ct **out);
+static int cdx_ehash_steer_del(struct hw_ct *ct);
+
+/* WireGuard's answer: whether a current peer sends from a tuple to the
+ * listen port. */
+static __be16 listen_port;
+static __be32 peer_addr;
+static __be16 peer_port;
+static bool owns(struct net_device *wg, __be32 local, __be16 lport, __be32 remote, __be16 rport)
+{
+	assert(rcu_depth);
+	return lport == listen_port && remote == peer_addr && rport == peer_port;
+}
+struct cdx_wg_ops { bool (*owns)(struct net_device *, __be32, __be16, __be32, __be16); };
+static const struct cdx_wg_ops bound = { .owns = owns };
+static const struct cdx_wg_ops __rcu *cdx_wg_ops = &bound;
+
+#include "wireguard_rx_hooks_production.inc"
+
+static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
+					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
+					    bool ordered)
+{
+	struct cdx_wg_rxq *q = calloc(1, sizeof(*q));
+
+	assert(q && transaction);
+	q->rx = *rx;
+	q->port = rx->port;
+	q->wg = rx->wg;
+	q->fq.fqid = 0x100 + queues_made++;
+	queues_live++;
+	return q;
+}
+static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q)
+{
+	unsigned int i;
+
+	assert(transaction && queues_live);
+	for (i = 0; i < HW_ENTRIES; i++)
+		assert(!(hw_entries[i].linked && hw_entries[i].fqid == q->fq.fqid));
+	queues_live--;
+	free(q);
+}
+static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q)
+{
+	abort();
+}
+static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 daddr, __be16 sport,
+				__be16 dport, u32 fqid, struct hw_ct **out)
+{
+	unsigned int i;
+
+	assert(transaction);
+	installs++;
+	*out = NULL;
+	if (install_rc)
+		return install_rc;
+	for (i = 0; hw_entries[i].linked; i++)
+		assert(i + 1 < HW_ENTRIES);
+	hw_entries[i] = (struct hw_ct){ .fqid = fqid, .linked = true };
+	entries_live++;
+	*out = &hw_entries[i];
+	return 0;
+}
+static int cdx_ehash_steer_del(struct hw_ct *ct)
+{
+	assert(transaction && ct && ct->linked && entries_live);
+	deletes++;
+	entries_live--;
+	ct->linked = false;
+	return 0;
+}
+
+/* ---- the adapter, the seal, the steer queue ------------------------------- */
+
+static struct net_device wg0 = { 7, true }, wan = { 2, true };
+static struct nf_hook_entries list_a, list_b;
+#define ROUTER	0x0100a8c0
+
+/* The adapter's pass, as cdx asks for one. */
+static unsigned int asks;
+static void ask_pass(void)
+{
+	assert(rcu_depth);
+	asks++;
+}
+
+static void answer(int i, bool clear);
+static int rx_slot(void);
+
+/* The adapter's judgement of one header at once (ft_wg_outer_judge_now()).
+ *
+ * A steer queue's frame asks it in softirq, under RCU, of the header it
+ * carries, with `refresh`: `frame_rc` is its answer, by default none to be
+ * had -- a ruleset moving under every walk -- so that what the adapter's
+ * worker and the tick do is what decides, until a case says otherwise.
+ *
+ * A steer's worker asks it in process context, under RCU and the control
+ * mutex, with bottom halves on, and pushes nothing out: `judge_rc` is its
+ * answer; with `judge_moves` a commit lands just after its walk, and with
+ * `judge_races` the adapter's worker then answers the header under what
+ * replaced it, `race_clear`, before this judgement is kept. */
+static int judge_rc, frame_rc = -EAGAIN;
+static bool judge_moves, judge_races, race_clear, frame_refresh;
+static unsigned int judged, frame_judged;
+static struct cdx_wg_outer judged_header;
+static int judge_now(const struct cdx_wg_outer *o, bool refresh, struct cdx_wg_ruleset *rs)
+{
+	if (in_softirq_now) {
+		assert(rcu_depth && !transaction && !bh_depth && o->rx);
+		frame_judged++;
+		frame_refresh = refresh;
+		cdx_wg_ruleset_read(rs);
+		return frame_rc;
+	}
+	assert(rcu_depth && transaction && !bh_depth && !refresh);
+	judged++;
+	judged_header = *o;
+	cdx_wg_ruleset_read(rs);
+	if (judge_moves || judge_races)
+		init_net.nft.base_seq++;
+	if (judge_races)
+		answer(rx_slot(), race_clear);
+	return judge_rc;
+}
+
+/* Whether slot `i` holds an answer, `clear`, under the ruleset in force. */
+static bool answered_now(int i, bool clear)
+{
+	struct cdx_wg_ruleset now;
+
+	cdx_wg_ruleset_read(&now);
+	return cdx_wg_outers[i].answered && cdx_wg_outers[i].clear == clear &&
+	       cdx_wg_ruleset_eq(&cdx_wg_outers[i].rs, &now);
+}
+
+/* The adapter's answer for slot `i` under the ruleset in force: `clear`. */
+static void answer(int i, bool clear)
+{
+	struct cdx_wg_ruleset rs;
+	struct cdx_wg_outer got;
+	unsigned long used;
+
+	assert(i >= 0);
+	rcu_depth++;
+	assert(cdx_wg_outer_get((unsigned int)i, &got, &used) == 1);
+	rcu_depth--;
+	cdx_wg_ruleset_read(&rs);
+	cdx_wg_outer_set((unsigned int)i, &got, &rs, clear);
+	assert(!bh_depth);
+}
+
+/* A frame sealed for the peer: the outer pair it was sealed with. */
+static void sealed(void)
+{
+	const struct wg_fastpath_tx tx = {
+		.dev = &wan, .saddr = ROUTER, .daddr = peer_addr,
+		.sport = listen_port, .dport = peer_port,
+	};
+
+	in_softirq_now = true;
+	cdx_wg_steer_note(&wg0, &tx);
+	in_softirq_now = false;
+}
+
+/* A frame on a steer queue: whether it may go past the port's own receive. */
+static bool frame(struct cdx_wg_rxq *q)
+{
+	bool r;
+
+	in_softirq_now = true;
+	rcu_depth++;
+	r = cdx_wg_may_receive(q);
+	rcu_depth--;
+	in_softirq_now = false;
+	assert(!bh_depth);
+	return r;
+}
+
+static void work(void)
+{
+	cdx_wg_steer_work_fn(NULL);
+	assert(!transaction && !rcu_depth && !bh_depth);
+}
+
+static void tick(void)
+{
+	cdx_wg_steer_tick_fn(NULL);
+	assert(!transaction && !rcu_depth && !bh_depth);
+}
+
+/* The slot noting the peer's header, -1 for none. */
+static int rx_slot(void)
+{
+	const struct cdx_wg_outer rx = {
+		.wg = &wg0, .port = &wan, .saddr = peer_addr, .daddr = ROUTER,
+		.sport = peer_port, .dport = listen_port, .rx = true,
+	};
+	unsigned int i;
+
+	for (i = 0; i < CDX_WG_OUTERS; i++)
+		if (cdx_wg_outers[i].state == CDX_WG_OUTER_NOTED &&
+		    cdx_wg_outer_same(&cdx_wg_outers[i].outer, &rx))
+			return (int)i;
+	return -1;
+}
+
+int main(void)
+{
+	struct cdx_wg_steer *s = &cdx_wg_steers[0];
+	struct cdx_wg_rxq *q;
+	unsigned long used;
+	unsigned int i;
+	int slot;
+
+	for (i = 0; i < CDX_WG_OUTERS; i++)
+		cdx_wg_outers[i].seq = (seqcount_t){ 0 };
+	cdx_wg_outer_asked = jiffies - CDX_WG_OUTER_ASK_GAP;
+	cdx_wg_outer_judge_on(ask_pass, judge_now);
+	for (i = 0; i < NF_INET_NUMHOOKS; i++)
+		init_net.nf.hooks_ipv4[i] = &list_a;
+	cdx_wg_devs[0] = (struct cdx_wg_dev){ .dev = &wg0, .state = CDX_WG_OPEN, .gen = 1,
+					      .rx_cpu = -1 };
+	listen_port = htons(51840);
+	peer_addr = 0x09006433;
+	peer_port = htons(51840);
+
+	/* A sealed frame notes the tuple; the worker finds a peer sending from
+	 * it and no answer yet for what the router's prerouting and input hooks
+	 * make of its packets, so it has the adapter judge them there and then
+	 * -- the peer's header, on the port, for the device, unmarked -- and
+	 * installs on that answer in the same pass: no pass of the adapter's
+	 * worker, no tick, no late install, the queue carrying the header. */
+	sealed();
+	assert(s->state == CDX_WG_STEER_PENDING && queued == 1);
+	work();
+	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && queues_live == 1);
+	assert(judged == 1 && judged_header.rx && judged_header.saddr == peer_addr &&
+	       judged_header.daddr == ROUTER && judged_header.sport == peer_port &&
+	       judged_header.dport == listen_port && judged_header.port == &wan &&
+	       judged_header.wg == &wg0 && !judged_header.mark);
+	assert(ticks_armed == 1 && !asks && !kicks && !warned && !s->kept);
+	slot = rx_slot();
+	assert(slot >= 0 && cdx_wg_outers[slot].answered && cdx_wg_outers[slot].clear &&
+	       cdx_wg_outers[slot].used == jiffies);
+	q = s->rxq;
+	assert(q && q->rx.rx && q->rx.saddr == peer_addr && q->rx.daddr == ROUTER &&
+	       q->rx.sport == peer_port && q->rx.dport == listen_port && q->rx.port == &wan &&
+	       q->rx.wg == &wg0);
+	/* Installed, the seal notes nothing more; the tick finds the answer
+	 * standing and judges nothing. */
+	queued = 0;
+	sealed();
+	assert(!queued);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && judged == 1 && installs == 1);
+
+	/* Each frame asks: through, under the answer kept and the ruleset
+	 * judged, from the first, a use of the header. */
+	jiffies += 1;
+	assert(frame(q) && q->cookie == (unsigned long)slot + 1 && !asks);
+	assert(cdx_wg_outers[slot].used == jiffies);
+	/* A commit, a table replaced, a chain hooked at prerouting or input:
+	 * the next frame takes the port's own receive, which crosses them,
+	 * and asks the adapter; its answer under the new ruleset lets the
+	 * frames past again. Forward's list is none of theirs. */
+	asks = 0;
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	init_net.nft.base_seq++;
+	assert(!frame(q) && asks == 1);
+	answer(slot, true);
+	assert(frame(q));
+	init_net.xt_seq++;
+	assert(!frame(q));
+	answer(slot, true);
+	assert(frame(q));
+	init_net.nf.hooks_ipv4[NF_INET_PRE_ROUTING] = &list_b;
+	assert(!frame(q));
+	answer(slot, true);
+	assert(frame(q));
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &list_b;
+	assert(!frame(q));
+	answer(slot, true);
+	assert(frame(q));
+	init_net.nf.hooks_ipv4[NF_INET_FORWARD] = &list_b;
+	assert(frame(q));
+	/* Only a ruleset that moved, or an answer that changed, kicks the
+	 * tick: none of those answers did. */
+	kicks = 0;
+	answer(slot, true);
+	assert(!kicks);
+
+	/* A drop rule at input for the peer: the commit declines the next frame
+	 * at once; the answer that holds it kicks the tick, which takes the
+	 * entry and the queue out and keeps the tuple. */
+	init_net.nft.base_seq++;
+	assert(!frame(q));
+	answer(slot, false);
+	assert(kicks == 1 && !frame(q));
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && !entries_live && !queues_live && deletes == 1);
+	assert(held_said == 1 && !s->rxq);
+	/* It goes again: installed again. */
+	init_net.nft.base_seq++;
+	answer(slot, true);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && queues_made == 2);
+	q = s->rxq;
+	assert(frame(q));
+
+	/* An answer past its age, no frame asking: the tick has the tuple
+	 * judged afresh -- a steer's own ask, no use of the header -- and keeps
+	 * the answer, so the next frame goes past at once. One that holds it
+	 * takes the steer out there and then. */
+	used = cdx_wg_outers[slot].used;
+	asks = 0;
+	jiffies += CDX_WG_OUTER_TTL;
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && judged == 2 && !asks && entries_live == 1);
+	assert(cdx_wg_outers[slot].used == used);
+	jiffies += 1;
+	assert(frame(q) && !asks && cdx_wg_outers[slot].used == jiffies);
+	jiffies += CDX_WG_OUTER_TTL;
+	judge_rc = 1;
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && judged == 3 && s->kept && !entries_live);
+	assert(held_said == 2);
+	judge_rc = 0;
+	init_net.nft.base_seq++;
+	answer(slot, true);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && judged == 3);
+	q = s->rxq;
+	assert(frame(q));
+
+	/* A commit, and the tick judges the stale answer; another commit lands
+	 * during its walk, and the adapter's worker answers under what
+	 * replaced it first. The tick's answer, judged under a ruleset no
+	 * longer in force, is dropped, not kept over the worker's: the frames
+	 * go past on the worker's answer at once -- kept over it, they would
+	 * decline until the worker, which judged under what is in force,
+	 * judged again a second on. */
+	init_net.nft.base_seq++;
+	assert(!frame(q));
+	judge_races = true;
+	race_clear = true;
+	used = judged;
+	tick();
+	judge_races = false;
+	assert(judged == used + 1 && s->state == CDX_WG_STEER_INSTALLED && answered_now(slot, true));
+	asks = 0;
+	assert(frame(q) && !asks);
+	/* Likewise when the worker's answer holds the peer: it stands, the
+	 * frames are declined by it, and the tick it kicked takes the steer
+	 * out. */
+	init_net.nft.base_seq++;
+	assert(!frame(q));
+	judge_races = true;
+	race_clear = false;
+	kicks = 0;
+	tick();
+	judge_races = false;
+	assert(kicks == 1 && answered_now(slot, false) && !frame(q));
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && !entries_live && s->kept && held_said == 3);
+	init_net.nft.base_seq++;
+	answer(slot, true);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1);
+	q = s->rxq;
+	assert(frame(q));
+
+	/* The adapter forgets every header -- it unloads, or no device is left:
+	 * the next frame notes the header again and takes the port's own
+	 * receive; the tick judges it at once and keeps the steer. */
+	cdx_wg_outer_forget();
+	assert(!frame(q));
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && rx_slot() >= 0 && judged == 6);
+	slot = rx_slot();
+	assert(frame(q));
+
+	/* A saturating download keeps the adapter's worker and the tick from
+	 * running for seconds at a time (up to thirty measured): nothing but
+	 * the frames renews an answer then. Each answer in use is judged again
+	 * by a frame once it is CDX_WG_OUTER_REFRESH old, before it runs out:
+	 * one frame walks, from softirq, pushing the outer conntrack entry out
+	 * as the packets would have; the rest pass on the answer standing. Ten
+	 * seconds of frames, no worker and no tick: none declined, none asks,
+	 * one walk every CDX_WG_OUTER_REFRESH. */
+	frame_rc = 0;
+	frame_judged = 0;
+	frame_refresh = false;
+	asks = 0;
+	assert(cdx_wg_outers[slot].judged == jiffies);
+	for (i = 0; i < 100; i++) {
+		jiffies += HZ / 10;
+		assert(frame(q));
+	}
+	assert(!asks && frame_judged == 6 && frame_refresh && judged == 6);
+	assert(time_before(jiffies, cdx_wg_outers[slot].judged + CDX_WG_OUTER_REFRESH));
+	/* Two frames at once past that point -- a queue every CPU dequeues:
+	 * the first walks, the second goes by the answer standing. A walk that
+	 * gives no answer leaves the answer standing too, and is tried again
+	 * once a CDX_WG_OUTER_ASK_GAP on, not by every frame. */
+	jiffies = cdx_wg_outers[slot].judged + CDX_WG_OUTER_REFRESH;
+	frame_rc = -EAGAIN;
+	assert(frame(q) && frame_judged == 7);
+	assert(frame(q) && frame_judged == 7);
+	jiffies += CDX_WG_OUTER_ASK_GAP - 1;
+	assert(frame(q) && frame_judged == 7);
+	jiffies += 1;
+	assert(frame(q) && frame_judged == 8);
+	frame_rc = 0;
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	assert(frame(q) && frame_judged == 9 && cdx_wg_outers[slot].judged == jiffies);
+	/* A tunnel quiet past CDX_WG_OUTER_TTL: its next frame judges the
+	 * answer afresh and goes past on it. */
+	jiffies += CDX_WG_OUTER_TTL;
+	assert(frame(q) && frame_judged == 10 && !asks);
+	/* A commit: the next frame judges under what replaced it, there and
+	 * then, and goes past on what it finds -- no pass of the worker's
+	 * waited for. One that comes to hold the peer holds that frame, and
+	 * the tick its answer kicks takes the steer out. */
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	init_net.nft.base_seq++;
+	assert(frame(q) && frame_judged == 11 && !asks);
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	init_net.nft.base_seq++;
+	frame_rc = 1;
+	kicks = 0;
+	assert(!frame(q) && frame_judged == 12 && kicks == 1 && !asks);
+	assert(answered_now(slot, false));
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && !entries_live && s->kept && judged == 6);
+	frame_rc = -EAGAIN;
+	init_net.nft.base_seq++;
+	answer(slot, true);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED);
+	q = s->rxq;
+	assert(frame(q));
+
+	/* A peer no longer sending from the tuple: out, whatever the hooks
+	 * say, held or not. */
+	listen_port = htons(51999);
+	tick();
+	assert(s->state == CDX_WG_STEER_EMPTY && !entries_live && !queues_live);
+	listen_port = htons(51840);
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_INSTALLED);
+	init_net.nft.base_seq++;
+	answer(slot, false);
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD);
+	peer_port = htons(40000);
+	tick();
+	assert(s->state == CDX_WG_STEER_EMPTY && !s->kept);
+	peer_port = htons(51840);
+	/* Noted again while the peer's header still holds the answer that
+	 * keeps it off: the worker holds the tuple, as that answer says, judges
+	 * nothing afresh and installs nothing. */
+	i = installs;
+	used = judged;
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_HELD && installs == i && s->kept && !entries_live);
+	assert(judged == used);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+
+	/* An install that fails backs off; an answer that holds the tuple
+	 * meanwhile holds it, its failures forgotten, and one that clears it
+	 * installs at once. */
+	init_net.nft.base_seq++;
+	answer(slot, true);
+	install_rc = -ENOSPC;
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_FAILED && s->fails == 1);
+	init_net.nft.base_seq++;
+	answer(slot, false);
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && !s->fails);
+	install_rc = 0;
+	init_net.nft.base_seq++;
+	answer(slot, true);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+
+	/* The adapter judges the new tuple's peer held: the worker holds it,
+	 * kept, its answer stored, so the tick judges nothing until it goes
+	 * stale; the adapter's answer that clears it kicks the tick, which
+	 * installs. */
+	cdx_wg_outer_forget();
+	judge_rc = 1;
+	used = judged;
+	asks = 0;
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_HELD && s->kept && judged == used + 1 && !asks);
+	slot = rx_slot();
+	assert(slot >= 0 && cdx_wg_outers[slot].answered && !cdx_wg_outers[slot].clear);
+	judge_rc = 0;
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && judged == used + 1);
+	init_net.nft.base_seq++;
+	answer(slot, true);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+
+	/* No answer to be had now -- a ruleset that moved under every walk, or
+	 * one that moved after the walk that judged it: the tuple waits held,
+	 * not kept, the adapter's worker asked; and a tuple first noted long
+	 * before its answer, for want of an answer alone, says so when it goes
+	 * in (A456). */
+	warned = 0;
+	cdx_wg_outer_forget();
+	judge_rc = -EAGAIN;
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	asks = 0;
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_HELD && !s->kept && asks == 1 && !entries_live);
+	slot = rx_slot();
+	assert(slot >= 0 && !cdx_wg_outers[slot].answered);
+	judge_rc = 0;
+	judge_moves = true;
+	jiffies += CDX_WG_OUTER_ASK_GAP;
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && !s->kept && asks == 2 && !entries_live);
+	assert(!cdx_wg_outers[slot].answered);
+	judge_moves = false;
+	jiffies += 2 * HZ;
+	answer(slot, true);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && warned == 1);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+
+	/* A new tuple's walk overtaken by a commit, and the adapter's worker
+	 * answering under what replaced it that the peer is held: the walk's
+	 * answer is dropped and installs nothing; the worker's stands, and
+	 * the tick keeps the tuple held by it. */
+	cdx_wg_outer_forget();
+	judge_races = true;
+	race_clear = false;
+	i = installs;
+	sealed();
+	work();
+	judge_races = false;
+	slot = rx_slot();
+	assert(s->state == CDX_WG_STEER_HELD && installs == i && !entries_live);
+	assert(slot >= 0 && answered_now(slot, false));
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && s->kept && installs == i);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+
+	/* No adapter to judge it: held, not kept; installed by the first tick
+	 * once one is there again. */
+	cdx_wg_outer_forget();
+	cdx_wg_outer_judge_on(NULL, NULL);
+	used = judged;
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_HELD && !s->kept && judged == used);
+	cdx_wg_outer_judge_on(ask_pass, judge_now);
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && judged == used + 1);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+
+	/* Every outer slot taken: the peer's header has nowhere to be noted,
+	 * so no answer can come, and the tuple waits held. */
+	cdx_wg_outer_forget();
+	for (i = 0; i < CDX_WG_OUTERS; i++) {
+		struct cdx_wg_outer other = { .wg = &wg0, .port = &wan, .saddr = i + 1, .rx = true };
+		unsigned long cookie = 0;
+
+		in_softirq_now = true;
+		rcu_depth++;
+		assert(!cdx_wg_outer_may(&other, &cookie) && cookie);
+		rcu_depth--;
+		in_softirq_now = false;
+	}
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_HELD && rx_slot() < 0 && !entries_live);
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD);
+
+	/* A registration's release drops its tuples, held ones included. */
+	cdx_ft_begin();
+	cdx_wg_steers_drop(&wg0);
+	cdx_ft_end();
+	assert(s->state == CDX_WG_STEER_EMPTY && !entries_live && !queues_live);
+	cdx_wg_outer_forget();
+
+	assert(!rcu_depth && !bh_depth && !transaction);
+	puts("WireGuard steers: steers stand only past hooks that let the peer through, "
+	     "and every frame asks again");
+	return 0;
+}

@@ -82,12 +82,13 @@ static void write_seqcount_end(seqcount_t *s)
 	s->writing = false;
 }
 
-struct mutex {
+/* The slots' lock, taken with bottom halves off. */
+typedef struct {
 	bool held;
-};
-#define DEFINE_MUTEX(name)	struct mutex name = { false }
-static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
-static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+} spinlock_t;
+#define DEFINE_SPINLOCK(name)	spinlock_t name = { false }
+static void spin_lock_bh(spinlock_t *l) { assert(!l->held); bh_depth++; l->held = true; }
+static void spin_unlock_bh(spinlock_t *l) { assert(l->held); l->held = false; bh_depth--; }
 #define lockdep_assert_held(m)	assert((m)->held)
 
 enum { NF_INET_PRE_ROUTING, NF_INET_LOCAL_IN, NF_INET_FORWARD, NF_INET_LOCAL_OUT,
@@ -119,7 +120,26 @@ static bool cdx_wg_stopping;
  * cdx_wg_outer, struct cdx_wg_ruleset and its read and compare from
  * cdx_wg.h. */
 #include "wireguard_outer_hooks_types.inc"
+
+/* The steers' tick, which an answer for a peer's header kicks (judged in
+ * wireguard_rx_hooks.py); never from softirq. */
+static unsigned int steer_kicks;
+static void cdx_wg_steer_kick(void)
+{
+	assert(!in_softirq_now && !bh_depth);
+	steer_kicks++;
+}
+
 #include "wireguard_outer_hooks_production.inc"
+
+/* The header a seal's outer one is noted as: the router's own, sent. */
+static struct cdx_wg_outer sent_as(const struct wg_fastpath_outer *o)
+{
+	return (struct cdx_wg_outer){
+		.wg = o->wg_dev, .port = o->dev, .saddr = o->saddr, .daddr = o->daddr,
+		.sport = o->sport, .dport = o->dport, .mark = o->mark,
+	};
+}
 
 static struct net_device wg0 = { 7 }, wg1 = { 8 }, wan = { 2 }, lan = { 3 };
 static struct nf_hook_entries out_a, out_b, post_a, post_b;
@@ -132,13 +152,39 @@ static void ask_pass(void)
 	asks++;
 }
 
-/* A packet the seal is about to seal, with the template's cookie. */
+/* The adapter's judgement of one header at once: a steer's question and a
+ * steer queue frame's (wireguard_rx_hooks.py), never the seal's. */
+static int judge_now(const struct cdx_wg_outer *o, bool refresh, struct cdx_wg_ruleset *rs)
+{
+	assert(0);
+	return 1;
+}
+
+/* A packet the seal is about to seal, with the template's cookie: in the seal
+ * queue's dequeue, softirq under RCU. */
 static bool seal(const struct wg_fastpath_outer *o, unsigned long *cookie)
 {
 	bool r;
 
 	in_softirq_now = true;
+	rcu_depth++;
 	r = cdx_wg_may_send(o, cookie);
+	rcu_depth--;
+	in_softirq_now = false;
+	assert(!bh_depth);
+	return r;
+}
+
+/* A frame a steer queue is about to take past the port's own receive, with
+ * the queue's cookie: in the queue's dequeue, softirq under RCU. */
+static bool receive(const struct cdx_wg_outer *o, unsigned long *cookie)
+{
+	bool r;
+
+	in_softirq_now = true;
+	rcu_depth++;
+	r = cdx_wg_outer_may(o, cookie);
+	rcu_depth--;
 	in_softirq_now = false;
 	assert(!bh_depth);
 	return r;
@@ -163,14 +209,27 @@ static int judge(unsigned int i, struct cdx_wg_outer *got, bool clear)
 	return live;
 }
 
+/* An answer for header `o` in slot `i`, `clear`, under ruleset `rs` -- the
+ * one in force when NULL -- as a judge that read `o` before gives it. */
+static void answer_for(unsigned int i, const struct cdx_wg_outer *o,
+		       const struct cdx_wg_ruleset *rs, bool clear)
+{
+	struct cdx_wg_ruleset now;
+
+	cdx_wg_ruleset_read(&now);
+	cdx_wg_outer_set(i, o, rs ? rs : &now, clear);
+	assert(!bh_depth);
+}
+
 /* The slot a header is in, -1 for none. */
 static int slot_of(const struct wg_fastpath_outer *o)
 {
+	const struct cdx_wg_outer h = sent_as(o);
 	unsigned int i;
 
 	for (i = 0; i < CDX_WG_OUTERS; i++)
 		if (cdx_wg_outers[i].state == CDX_WG_OUTER_NOTED &&
-		    cdx_wg_outer_same(&cdx_wg_outers[i].outer, o))
+		    cdx_wg_outer_same(&cdx_wg_outers[i].outer, &h))
 			return (int)i;
 	return -1;
 }
@@ -224,7 +283,8 @@ int main(void)
 	rcu_depth--;
 	assert(got.wg == &wg0 && got.port == &wan && got.saddr == peer.saddr &&
 	       got.daddr == peer.daddr && got.sport == peer.sport &&
-	       got.dport == peer.dport && got.mark == peer.mark && used == jiffies);
+	       got.dport == peer.dport && got.mark == peer.mark && !got.rx &&
+	       used == jiffies);
 	assert(judge((unsigned int)s, &got, true) == 1);
 	assert(seal(&peer, &cookie));
 	/* A template rebuilt starts with no cookie: the header is found. */
@@ -255,9 +315,40 @@ int main(void)
 	assert(!seal(&peer, &cookie));
 	judge((unsigned int)s, &got, true);
 	assert(seal(&peer, &cookie));
-	/* A hook list of the other hooks is none of its business. */
+	/* Prerouting's and input's lists are the same ruleset, the steers'
+	 * half of it (A498): a change there asks again too, a walk's worth. */
+	init_net.nf.hooks_ipv4[NF_INET_PRE_ROUTING] = &out_b;
+	assert(!seal(&peer, &cookie));
+	judge((unsigned int)s, &got, true);
+	assert(seal(&peer, &cookie));
+	init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN] = &post_a;
+	assert(!seal(&peer, &cookie));
+	judge((unsigned int)s, &got, true);
+	assert(seal(&peer, &cookie));
+	/* Forward's is none of its business. */
 	init_net.nf.hooks_ipv4[NF_INET_FORWARD] = &out_a;
 	assert(seal(&peer, &cookie));
+	/* An answer judged under a ruleset a commit has replaced since -- a
+	 * walk overtaken, or one of two judges' that comes last -- is dropped,
+	 * not kept over the one judged under the ruleset in force: whatever
+	 * it says. */
+	{
+		struct cdx_wg_ruleset before;
+
+		cdx_wg_ruleset_read(&before);
+		init_net.nft.base_seq++;
+		judge((unsigned int)s, &got, true);
+		answer_for((unsigned int)s, &got, &before, false);
+		assert(seal(&peer, &cookie));
+		judge((unsigned int)s, &got, false);
+		cdx_wg_ruleset_read(&before);
+		init_net.nft.base_seq++;
+		judge((unsigned int)s, &got, true);
+		answer_for((unsigned int)s, &got, &before, false);
+		assert(seal(&peer, &cookie));
+	}
+	/* A sent header's answers are nothing to the steers. */
+	assert(!steer_kicks);
 
 	/* An answer is good for CDX_WG_OUTER_TTL: what the ruleset does not say
 	 * -- the outer conntrack entry -- has to be judged afresh. */
@@ -299,7 +390,7 @@ int main(void)
 	 * leaves it be; so does a late answer. */
 	got.daddr ^= 1;
 	cdx_wg_outer_free((unsigned int)s, &got);
-	cdx_wg_outer_set((unsigned int)s, &got, &(struct cdx_wg_ruleset){ 0 }, true);
+	answer_for((unsigned int)s, &got, NULL, true);
 	assert(slot_of(&peer) == s && !seal(&peer, &cookie));
 
 	/* A header of a device whose registration went is no answer the
@@ -341,11 +432,64 @@ int main(void)
 	assert(!noted() && !seal(&peer, &cookie) && noted() == 1);
 	cdx_wg_outer_forget();
 
+	/* A peer's header -- what a steer queue asks of every frame, the
+	 * seal's turned round (A498) -- takes a slot of its own, even beside
+	 * a sent header of the same fields, and is answered the same way. Its
+	 * answers kick the steers' tick, which installs or holds on them: the
+	 * first, one that differs, one given again after the last stopped
+	 * standing -- another ruleset, past its age -- and no other. */
+	{
+		const struct cdx_wg_outer rx = {
+			.wg = &wg0, .port = &wan, .saddr = peer.daddr, .daddr = peer.saddr,
+			.sport = peer.dport, .dport = peer.sport, .rx = true,
+		};
+		struct cdx_wg_outer tx = rx;
+		struct cdx_wg_ruleset now;
+		unsigned long rx_cookie = 0, tx_cookie = 0, before;
+		int r, answer;
+
+		tx.rx = false;
+		steer_kicks = 0;
+		assert(!receive(&rx, &rx_cookie) && noted() == 1);
+		r = (int)rx_cookie - 1;
+		assert(r >= 0 && cdx_wg_outers[r].outer.rx);
+		assert(!receive(&tx, &tx_cookie) && noted() == 2 && tx_cookie != rx_cookie);
+		assert(judge((unsigned int)r, &got, true) == 1 && got.rx && steer_kicks == 1);
+		assert(receive(&rx, &rx_cookie) && !receive(&tx, &tx_cookie));
+		judge((unsigned int)r, &got, true);
+		assert(steer_kicks == 1);
+		judge((unsigned int)r, &got, false);
+		assert(steer_kicks == 2 && !receive(&rx, &rx_cookie));
+		init_net.nft.base_seq++;
+		judge((unsigned int)r, &got, false);
+		assert(steer_kicks == 3);
+		jiffies += CDX_WG_OUTER_TTL;
+		judge((unsigned int)r, &got, false);
+		assert(steer_kicks == 4);
+		/* An answer for the sent header of the same fields is not the
+		 * received one's. */
+		answer_for((unsigned int)r, &tx, NULL, true);
+		assert(steer_kicks == 4 && !receive(&rx, &rx_cookie));
+		/* A steer's own ask -- from its worker, bottom halves off -- is no
+		 * use of the header; a frame's is. */
+		before = cdx_wg_outers[r].used;
+		jiffies += 5;
+		cdx_wg_ruleset_read(&now);
+		local_bh_disable();
+		assert(cdx_wg_outer_find(&rx, &now, &answer, &used, false) == r &&
+		       answer == CDX_WG_OUTER_HELD && used == cdx_wg_outers[r].judged);
+		local_bh_enable();
+		assert(cdx_wg_outers[r].used == before);
+		assert(!receive(&rx, &rx_cookie) && cdx_wg_outers[r].used == jiffies);
+		cdx_wg_outer_forget();
+	}
+
 	/* A frame declined for want of an answer under the ruleset in force --
 	 * a header just noted, a commit, an answer past its age -- asks the
 	 * adapter for a pass now, rather than at its next interval: at most
 	 * once a CDX_WG_OUTER_ASK_GAP, however many frames it declines. */
-	cdx_wg_outer_judge_on(ask_pass);
+	cdx_wg_outer_judge_on(ask_pass, judge_now);
+	assert(!grace_periods);
 	jiffies += CDX_WG_OUTER_ASK_GAP;
 	cookie = 0;
 	assert(!seal(&peer, &cookie) && asks == 1);
@@ -382,7 +526,7 @@ int main(void)
 	assert(!seal(&other, &cookie2) && !asks);
 	/* The adapter unloading: no seal can still be asking once it returns,
 	 * and none asks after. */
-	cdx_wg_outer_judge_on(NULL);
+	cdx_wg_outer_judge_on(NULL, NULL);
 	assert(grace_periods == 1);
 	cookie = 0;
 	init_net.nft.base_seq++;

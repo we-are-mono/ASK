@@ -1,4 +1,5 @@
-"""A rule on the router's own output holds for the tunnel packets cdx seals.
+"""A rule on the router's own hooks holds for the tunnel packets cdx seals and
+steers.
 
 WireGuard's outer packets are the router's own: in software, wg's send path
 hands each to ip_local_out(), so netfilter's OUTPUT and POSTROUTING hooks see
@@ -21,6 +22,17 @@ Traffic is one paced connection from a bounded LAN process to a sink in this
 process on the WAN host's tunnel address, ended by a stop file. iperf3 would
 not do: its control connection rides the same tunnel, and once the drop
 holds its client waits on the server indefinitely.
+
+The download is the mirror (A498): the peer's outer packets arrive on the WAN
+port and, in software, cross prerouting and input on their way to WireGuard's
+socket; cdx steers them from the port straight to WireGuard. Its case gets a
+paced download from this process to a bounded LAN reader steered -- the
+steer installed, cdx delivering the peer's frames to WireGuard -- then adds a
+drop at the hook the case names for the peer's address and listen port. The
+steer has to be held within the grace -- out, its tuple kept -- the DUT's
+WireGuard has to stop receiving the peer's frames, and the rule's counter
+has to show it saw them; once the table goes, the steer has to come back and
+carry the download again, on the same boot.
 """
 import asyncio
 import json
@@ -28,7 +40,7 @@ import secrets
 
 import pytest
 
-from _flowtable_rig import WAN_IP, command
+from _flowtable_rig import WAN_IP, command, read
 from _flowtable_tcp import software_tx
 from _throughput import SOFTWARE_TX
 from _topology import TARGET_WAN_IF, lan_run, lan_run_python
@@ -107,10 +119,10 @@ def drop_table(hook):
 }}'''
 
 
-async def dropped(r):
+async def dropped(r, table=DROP_TABLE):
     """Packets the drop rule has matched."""
     listing = json.loads((await command(r.target, r.session, "nft", "-j", "list", "table", "inet",
-                                        DROP_TABLE))["stdout"])
+                                        table))["stdout"])
     return sum(expr["counter"]["packets"] for item in listing["nftables"] if "rule" in item
                for expr in item["rule"]["expr"] if "counter" in expr)
 
@@ -203,3 +215,201 @@ async def test_outer_drop_rule_holds(wg_rig, hook):
         f"the tunnel's data still reached its peer past a {hook} drop rule", record)
     assert held["sealed"] <= ALLOWANCE, (f"cdx kept sealing past a {hook} drop rule", record)
     assert matched > 0, (f"the {hook} rule never saw the tunnel's outer packets", record)
+
+
+# ---- the download: the peer's packets, steered past prerouting and input ----
+
+PEER_DROP_TABLE = "ask_wg_peer_drop"
+# The download source's port on the WAN host's tunnel address.
+DOWN_PORT = 49073
+# How long the steer has to be held once the rule is in, and to come back once
+# it is gone: an answer kicks the tick at once, and the tick runs every second
+# anyway; TCP's retransmission backoff decides when the download resumes.
+HOLD_WITHIN, BACK_WITHIN, RESUME_WITHIN = 5.0, 10.0, 30.0
+
+DOWNLOAD = '''
+import json, os, socket, struct, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(({source!r}, 0))
+s.settimeout(10)
+s.connect(({peer!r}, {port}))
+s.settimeout(0.2)
+received = stalls = 0
+start = time.monotonic()
+end = start + {seconds}
+while time.monotonic() < end and not os.path.exists({stop!r}):
+    try:
+        data = s.recv(65536)
+    except TimeoutError:
+        stalls += 1
+        continue
+    if not data:
+        break
+    received += len(data)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+s.close()
+if os.path.exists({stop!r}):
+    os.unlink({stop!r})
+print(json.dumps({{'received': received, 'stalls': stalls, 'seconds': time.monotonic() - start}}))
+'''
+
+
+class Source:
+    """Sends a paced stream down each connection to it until stopped."""
+
+    def __init__(self):
+        self.bytes = 0
+        self.connections = 0
+        self.stopped = asyncio.Event()
+
+    async def serve(self, reader, writer):
+        self.connections += 1
+        block = b'ASK-wireguard-download'.ljust(16384, b'.')
+        loop = asyncio.get_running_loop()
+        start, sent = loop.time(), 0
+        try:
+            while not self.stopped.is_set():
+                writer.write(block)
+                await writer.drain()
+                sent += len(block)
+                self.bytes += len(block)
+                delay = start + sent / RATE - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(min(delay, 0.2))
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+
+def peer_drop_table(hook):
+    return f'''table inet {PEER_DROP_TABLE} {{
+ chain {hook} {{ type filter hook {hook} priority 0; policy accept;
+ ip saddr {WAN_IP} udp sport {LISTEN} counter drop
+ }}
+}}'''
+
+
+async def down_sample(r):
+    """cdx's counts for the tunnel's steer -- what it delivered to WireGuard
+    while installed, how many steers stand and how many are held -- and the
+    frames the DUT's WireGuard device received."""
+    counters = (await wg_counters(r))["wgt0"]
+    # A build without held steers reads none, so a steer that stands past
+    # the rule fails on that, not on the missing count.
+    return {"delivered": counters["delivered"], "to_stack": counters["to_stack"],
+            "steers": counters["steers"], "held": counters.get("steers_held", 0),
+            "dut_rx": int(await read(r.target, r.session, "/sys/class/net/wgt0/statistics/rx_packets"))}
+
+
+async def until(predicate, seconds, what):
+    """Poll `predicate` (a coroutine function returning a value) until it is
+    true, for at most `seconds`; the last value either way."""
+    deadline = asyncio.get_running_loop().time() + seconds
+    while True:
+        value = await predicate()
+        if value[0]:
+            return value[1]
+        assert asyncio.get_running_loop().time() < deadline, (what, value[1])
+        await asyncio.sleep(0.5)
+
+
+@pytest.mark.parametrize("hook", ["input", "prerouting"])
+@pytest.mark.parametrize("wg_rig", [1], ids=["1T"], indirect=True)
+async def test_peer_drop_rule_holds_the_steer(wg_rig, hook):
+    """A drop rule on the hook for the peer's outer packets stops the
+    tunnel's steered download reaching WireGuard, and the steer comes back
+    once it goes (A498)."""
+    r = wg_rig
+    record = {"hook": hook, "rule": peer_drop_table(hook)}
+    cleanup = CleanupStack()
+
+    async def remove_table():
+        await command(r.target, r.session, "nft", "delete", "table", "inet", PEER_DROP_TABLE,
+                      check=False)
+        listed = await command(r.target, r.session, "nft", "list", "table", "inet",
+                               PEER_DROP_TABLE, check=False)
+        assert listed["rc"], ("the drop table outlived the case", listed)
+
+    try:
+        # One a killed run left goes first, and this one whatever happens.
+        await remove_table()
+        cleanup.push(remove_table)
+        source = Source()
+        server = await asyncio.start_server(source.serve, inner(0, 2), DOWN_PORT)
+
+        async def close_server():
+            record["source"] = {"bytes": source.bytes, "connections": source.connections}
+            source.stopped.set()
+            server.close()
+            server.close_clients()
+            await server.wait_closed()
+        cleanup.push(close_server)
+        stop = f"/tmp/ask_wg_hooks_download.{secrets.token_hex(6)}.stop"
+        download = asyncio.create_task(lan_run_python(r.lan, DOWNLOAD.format(
+            source=r.sources[0], peer=inner(0, 2), port=DOWN_PORT, seconds=SECONDS + 30,
+            stop=stop), label="wireguard_hooks_download", timeout=SECONDS + 45))
+
+        async def stop_download():
+            try:
+                await lan_run(r.lan, f"touch {stop}", 5)
+            finally:
+                result = await download
+                record["download"] = {"rc": result.rc, "stdout": result.stdout}
+            return result
+        cleanup.push(stop_download)
+
+        # The connection comes up, its upload -- the acknowledgements -- is
+        # sealed and notes the peer's tuple, and the steer goes in on an
+        # answer that clears it: cdx delivers the peer's frames to WireGuard.
+        initial = await down_sample(r)
+
+        async def steering():
+            now = await down_sample(r)
+            assert not download.done(), ("the download ended before it was steered",
+                                         download.result().stdout)
+            return now["steers"] == 1 and now["delivered"] - initial["delivered"] >= MIN_FRAMES, now
+        record["installed"] = await until(steering, 20, "cdx never steered the download")
+        first = await down_sample(r)
+        await asyncio.sleep(WINDOW)
+        record["steered"] = steered = delta(first, await down_sample(r))
+        assert steered["delivered"] >= MIN_FRAMES and steered["dut_rx"] >= MIN_FRAMES, (
+            "the download was not steered by cdx before the rule", record)
+        assert steered["steers"] == 0 and steered["held"] == 0, ("the steer moved", record)
+
+        await command(r.target, r.session, "nft", peer_drop_table(hook))
+
+        async def holding():
+            now = await down_sample(r)
+            return now["steers"] == 0 and now["held"] == 1, now
+        record["held_state"] = await until(holding, HOLD_WITHIN,
+                                           f"the steer stood past a {hook} drop rule")
+        second = await down_sample(r)
+        await asyncio.sleep(WINDOW)
+        record["dropped"] = held = delta(second, await down_sample(r))
+        record["rule_matched"] = matched = await dropped(r, PEER_DROP_TABLE)
+
+        # The rule goes: the steer comes back, and carries the download again.
+        await remove_table()
+
+        async def back():
+            now = await down_sample(r)
+            return now["steers"] == 1 and now["held"] == 0, now
+        record["back"] = third = await until(back, BACK_WITHIN,
+                                             "the steer did not come back once the rule went")
+
+        async def resumed():
+            now = await down_sample(r)
+            return now["delivered"] - third["delivered"] >= MIN_FRAMES, now
+        record["resumed"] = await until(resumed, RESUME_WITHIN,
+                                        "the steered download did not resume")
+    finally:
+        try:
+            await cleanup.teardown("wireguard peer hooks")
+        finally:
+            r.record(f"wireguard-peer-hooks-{hook}", record)
+    assert held["dut_rx"] <= ALLOWANCE, (
+        f"the peer's frames still reached WireGuard past a {hook} drop rule", record)
+    assert held["delivered"] <= ALLOWANCE and held["steers"] == 0, (
+        f"cdx kept steering past a {hook} drop rule", record)
+    assert matched > 0, (f"the {hook} rule never saw the peer's outer packets", record)

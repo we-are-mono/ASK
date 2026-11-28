@@ -104,6 +104,21 @@ receive processing in Linux. An unrelated policy or a plain allow policy
 still permits hardware decapsulation. Policy changes retire the old flow
 generation and readmission repeats the check.
 
+The outer packets meet the router's own netfilter hooks in software, too:
+those a direction inserts are the router's, and cross output and postrouting
+on their way out; those it strips are the remote's to the router, and cross
+prerouting and input on their way to the tunnel device. So a direction is
+admitted only while every rule there would let every such packet through
+untouched -- judged from the rulesets as later packets of the outer conntrack
+entry, so an ordinary firewall's `ct state established,related accept` passes
+them -- and the recheck on every offer and counter pass retires one a rule
+comes to act on (`outer_refused`, `outer_invalidations`; A472 for the insert,
+A498 for the strip). An insert is held with its tunnel's strip: the strip is
+offered again only by its insert's software traffic (below), so an insert
+admitted alone would leave the download in Linux for the connection's life,
+long after the rule went. The rules are in [architecture.md](architecture.md),
+with the window the hardware sends or takes in past a fresh commit.
+
 The ingress half is also the one Linux never offers again by itself. Its tuple
 names the port below the tunnel, as the hardware needs, and there the software
 fast path sees only the outer packet, which its tuple parser does not accept;
@@ -353,6 +368,8 @@ Beyond the rules a routed flow already satisfies:
 - A tunnel and an IPsec transform may not appear on the same flow.
 - The outer receive packet must be allowed by inbound XFRM policy without a
   transform.
+- The outer packets must pass the router's own hooks untouched: output and
+  postrouting for those inserted, prerouting and input for those stripped.
 - A tunnel the kernel's walk crossed but the adapter's did not reach is refused
   rather than dropped from the description, which would forward with no outer
   header at all.

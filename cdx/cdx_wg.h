@@ -66,17 +66,30 @@ void cdx_wg_tc_note(const struct net_device *dev, unsigned int tc);
 void cdx_wg_tc_publish(void);
 void cdx_wg_tc_forget(void);
 
-/* What the router's own output and postrouting hooks would make of a sealed
- * frame, which goes from the seal queue straight onto a port and crosses
- * neither (cdx_wg.c, "Outer hooks"). Each outer header the seal asks about is
- * noted in one of CDX_WG_OUTERS slots; the flowtable adapter judges every
- * noted one under the ruleset in force (ask_flowtable_outer.c) and says so
- * here, with that ruleset. A frame is sealed only while the answer for its
- * header clears it, the ruleset is still the one judged, and the answer is
- * younger than CDX_WG_OUTER_TTL.
+/* What the router's own hooks would make of the outer packets the fast path
+ * sends and takes in past them (cdx_wg.c, "Outer hooks"): a sealed frame,
+ * which goes from the seal queue straight onto a port and crosses neither
+ * output nor postrouting, and a steered peer datagram, which goes from its
+ * steer queue to WireGuard and crosses neither prerouting nor input. Each
+ * outer header either asks about is noted in one of CDX_WG_OUTERS slots; the
+ * flowtable adapter judges every noted one under the ruleset in force
+ * (ask_flowtable_outer.c) and says so here, with that ruleset. A frame is
+ * sealed, and a datagram taken past the port's own receive, only while the
+ * answer for its header clears it, the ruleset is still the one judged, and
+ * the answer is younger than CDX_WG_OUTER_TTL; and a steer goes in only on an
+ * answer that clears its tuple.
  *
- * An outer header: the WireGuard device it is sent from, the port it leaves
- * by, its IPv4/UDP pair and the mark WireGuard gives it.
+ * The age bounds what an answer read beside the ruleset, which no commit
+ * moves: the outer conntrack entry -- whether there is one, which way it was
+ * opened, whether it saw a reply, its mark, a translation or a helper -- that
+ * `ct state` and `ct mark` rules read. (A set the packet path fills or lets
+ * expire, the walks take as able to go either way, never by what it holds.)
+ * No frame goes by an answer older than that, whoever gave it.
+ *
+ * An outer header: the WireGuard device, the port, the IPv4/UDP pair and the
+ * mark. One the router sends leaves by the port from the device, with the
+ * mark WireGuard gives it; one it receives (`rx`) is a peer's, arriving on
+ * the port for the device, the peer's address and port first, with no mark.
  */
 #define CDX_WG_OUTERS		64
 #define CDX_WG_OUTER_TTL	(3 * HZ)
@@ -87,22 +100,27 @@ struct cdx_wg_outer {
 	__be32 saddr, daddr;
 	__be16 sport, dport;
 	u32 mark;
+	bool rx;
 };
 
 /* A ruleset, as far as telling it changed: nftables' commit counter,
- * x_tables' change count and init_net's output and postrouting hook lists of
- * a family, every one of which a change to the rules there moves -- a commit,
- * a table replaced, a chain, table or program registered or removed. */
+ * x_tables' change count and init_net's prerouting, input, output and
+ * postrouting hook lists of a family, every one of which a change to the
+ * rules there moves -- a commit, a table replaced, a chain, table or program
+ * registered or removed. One ruleset for both ways: a change on either side
+ * asks both again. */
 struct cdx_wg_ruleset {
 	unsigned int nft_seq;
 	unsigned int xt_seq;
+	const void *pre_hooks;
+	const void *in_hooks;
 	const void *out_hooks;
 	const void *post_hooks;
 };
 
-/* The IPv4 one in force, as the seal reads it of every frame. A commit stores
- * its counter before the packet path sees its rules, and pairs that store with
- * this acquire. */
+/* The IPv4 one in force, as the seal and the steer queue read it of every
+ * frame. A commit stores its counter before the packet path sees its rules,
+ * and pairs that store with this acquire. */
 static inline void cdx_wg_ruleset_read(struct cdx_wg_ruleset *rs)
 {
 #if IS_ENABLED(CONFIG_NF_TABLES)
@@ -111,6 +129,8 @@ static inline void cdx_wg_ruleset_read(struct cdx_wg_ruleset *rs)
 	rs->nft_seq = 0;
 #endif
 	rs->xt_seq = nf_xt_seq(&init_net);
+	rs->pre_hooks = rcu_access_pointer(init_net.nf.hooks_ipv4[NF_INET_PRE_ROUTING]);
+	rs->in_hooks = rcu_access_pointer(init_net.nf.hooks_ipv4[NF_INET_LOCAL_IN]);
 	rs->out_hooks = rcu_access_pointer(init_net.nf.hooks_ipv4[NF_INET_LOCAL_OUT]);
 	rs->post_hooks = rcu_access_pointer(init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING]);
 }
@@ -119,38 +139,53 @@ static inline bool cdx_wg_ruleset_eq(const struct cdx_wg_ruleset *a,
 				     const struct cdx_wg_ruleset *b)
 {
 	return a->nft_seq == b->nft_seq && a->xt_seq == b->xt_seq &&
+	       a->pre_hooks == b->pre_hooks && a->in_hooks == b->in_hooks &&
 	       a->out_hooks == b->out_hooks && a->post_hooks == b->post_hooks;
 }
 
 /* The adapter's side, from its worker:
  *
- * cdx_wg_outer_get(): slot `i`'s header into *outer and when a seal last
- * asked about it into *used (jiffies): 1 while its WireGuard device is
- * registered, which keeps the device until rcu_read_unlock(); 0 for a free
- * slot; -ENODEV for one whose device is not registered any more. Under
- * rcu_read_lock().
+ * cdx_wg_outer_get(): slot `i`'s header into *outer and when a frame last
+ * asked about it, or it was noted, into *used (jiffies): 1 while its
+ * WireGuard device is registered, which keeps the device until
+ * rcu_read_unlock(); 0 for a free slot; -ENODEV for one whose device is not
+ * registered any more. Under rcu_read_lock().
  *
- * cdx_wg_outer_set(): slot `i`'s answer, if it still holds `outer`: `clear`,
- * judged under `rs` just now.
+ * cdx_wg_outer_set(): slot `i`'s answer, if it still holds `outer` and `rs`
+ * is still the ruleset in force: `clear`, judged under `rs` just now. One
+ * judged under a ruleset replaced since is dropped, the next pass judging what
+ * replaced it. A received header's first answer, or one that differs from its
+ * last, has the steers' tick look at their tuples now.
  *
  * cdx_wg_outer_free(): slot `i` free again, if it still holds `outer`.
  *
  * cdx_wg_outer_forget(): every slot free, every answer gone: the adapter
  * stopped judging. Every header is declined until it judges again.
  *
- * The last three sleep.
+ * The last three run in process context.
  *
- * And from its load and unload, cdx_wg_outer_judge_on(): `judge` is called,
- * from a seal in softirq, when a frame is declined for want of an answer
- * under the ruleset in force, at most fifty times a second; NULL stops that,
- * and returns once no seal can still be calling the one before. */
+ * And from its load and unload, cdx_wg_outer_judge_on(): `pass` is called
+ * when a frame is declined for want of an answer under the ruleset in force,
+ * from a seal or a steer queue in softirq, or a steer finds none to be had,
+ * from the steers' workers, at most fifty times a second; `judge` judges one
+ * header there and then, under rcu_read_lock(): from a steers' worker that
+ * finds no answer standing for its tuple, with the control mutex held, and
+ * from a steer queue's frame in softirq whose answer stands no more or is
+ * half its age, with `refresh`: frames went past the hooks under the answer
+ * before, so the outer conntrack entry is pushed out as they would have
+ * pushed it. 0 when the hooks let its packets through untouched, else not,
+ * -EAGAIN for a ruleset that moved under every walk, which is no answer; *rs
+ * is the ruleset judged. It must not sleep. NULL for either stops that, and
+ * returns once nothing can still be calling the ones before. */
 int cdx_wg_outer_get(unsigned int i, struct cdx_wg_outer *outer,
 		     unsigned long *used);
 void cdx_wg_outer_set(unsigned int i, const struct cdx_wg_outer *outer,
 		      const struct cdx_wg_ruleset *rs, bool clear);
 void cdx_wg_outer_free(unsigned int i, const struct cdx_wg_outer *outer);
 void cdx_wg_outer_forget(void);
-void cdx_wg_outer_judge_on(void (*judge)(void));
+void cdx_wg_outer_judge_on(void (*pass)(void),
+			   int (*judge)(const struct cdx_wg_outer *o, bool refresh,
+					struct cdx_wg_ruleset *rs));
 
 /* For cdx itself: the egress predicate and the encoder's WireGuard arm. */
 bool cdx_wg_dev_is_open(const struct net_device *dev);

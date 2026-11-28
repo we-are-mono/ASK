@@ -743,6 +743,12 @@ static struct dpa_bp *fman_pool(unsigned int len)
 /* A steer queue's frame the port's own receive runs: not WireGuard's
  * download fast path, nor its checks. */
 static bool cdx_wg_rx_tc(const struct net_device *p) { return true; }
+/* Not asked once tc is: the port's receive takes the frame either way. */
+static bool cdx_wg_may_receive(struct cdx_wg_rxq *q)
+{
+	CHECK(0, "the router's hooks asked of a frame tc already sends the port's way");
+	return false;
+}
 static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd, struct cdx_wg_seq *s)
 {
 	CHECK(0, "a frame the port's receive runs taken by WireGuard's fast path");

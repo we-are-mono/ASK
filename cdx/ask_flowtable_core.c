@@ -2679,6 +2679,24 @@ static int ft_parse(struct cdx_ft_binding *binding,
 			netdev_name(out->out_logical));
 		return ask_refuse(-EOPNOTSUPP);
 	}
+	/* And those a strip takes in are the remote's to the router, which in
+	 * software cross its prerouting and input hooks on their way to the
+	 * tunnel, past which the hardware forwards what they carry. While they
+	 * may not be taken in past them, the tunnel's insert is refused too --
+	 * the strip of this direction's sibling is that tunnel's, built from the
+	 * same hop. Nothing offers a strip again but its insert's software
+	 * traffic (ft_software_reoffers()), so an insert admitted alone would
+	 * keep the download in software for the connection's life, the rule long
+	 * gone; refused, the upload stays on the software fast path, whose
+	 * refresh offers both again about once a second, and both come in on the
+	 * first offer after the rule goes. */
+	if (!ft_tunnel_received_clear(&out->in_tunnel, false) ||
+	    !ft_tunnel_received_clear(&out->out_tunnel, false)) {
+		ft_outer_refused++;
+		ask_dbg(ASK_DBG_DEVICE, "prerouting or input could act on the outer packets %s strips\n",
+			netdev_name(out->in_tunnel.present ? out->in_logical : out->out_logical));
+		return ask_refuse(-EOPNOTSUPP);
+	}
 	/* The route's MTU, and no more than the port carries (ft_port_mtu()):
 	 * what the bridge would drop above it, the hardware punts or is never
 	 * given, as for any path smaller than what may arrive. */
@@ -3084,9 +3102,15 @@ static bool ft_entry_bounded(struct cdx_ft_entry *entry)
 		return false;
 	}
 	/* A rule at output or postrouting that came to act on the outer
-	 * packets its tunnel inserts, which the hardware sends past both; a
-	 * commit under every walk of the question keeps it for this pass. */
-	if (!ft_tunnel_outer_clear(&entry->rule.out_tunnel, true)) {
+	 * packets its tunnel inserts, which the hardware sends past both, or
+	 * at prerouting or input on those it strips, which the hardware takes
+	 * in past both -- or, for an insert, on those its tunnel's strip takes
+	 * in, which nothing would offer again while the insert stands
+	 * (ft_parse()); a commit under every walk of the question keeps it for
+	 * this pass. */
+	if (!ft_tunnel_outer_clear(&entry->rule.out_tunnel, true) ||
+	    !ft_tunnel_received_clear(&entry->rule.in_tunnel, true) ||
+	    !ft_tunnel_received_clear(&entry->rule.out_tunnel, true)) {
 		ft_owner_invalidate(entry->owner, &ft_outer_invalidations);
 		return false;
 	}

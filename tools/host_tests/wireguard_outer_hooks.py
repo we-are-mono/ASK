@@ -14,6 +14,11 @@ the adapter forgot them -- goes to the device's own transmit, which crosses
 the hooks. A frame declined for want of an answer under the ruleset in force
 asks the adapter for a pass now, at most once a CDX_WG_OUTER_ASK_GAP, so that
 a commit costs the seal a walk rather than the adapter's interval.
+
+The same slots hold a peer's header, which a steer queue asks of every frame
+(A498, wireguard_rx_hooks.py): a slot of its own beside a sent header of the
+same fields, one ruleset -- prerouting's and input's hook lists in it -- for
+both ways, and answers that kick the steers' tick when they come or change.
 """
 
 import os
@@ -27,9 +32,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "cdx/cdx_wg.c"
 HEADER = ROOT / "cdx/cdx_wg.h"
 FUNCTIONS = ("cdx_wg_outer_same", "cdx_wg_outer_answer", "cdx_wg_outer_find",
-             "cdx_wg_outer_ask", "cdx_wg_outer_judge_on",
-             "cdx_wg_may_send", "cdx_wg_dev_open_rcu", "cdx_wg_outer_get",
-             "cdx_wg_outer_holds", "cdx_wg_outer_release", "cdx_wg_outer_set",
+             "cdx_wg_outer_ask", "cdx_wg_outer_judge_on", "cdx_wg_outer_holds",
+             "cdx_wg_outer_release", "cdx_wg_outer_store", "cdx_wg_outer_rejudge",
+             "cdx_wg_outer_may", "cdx_wg_may_send", "cdx_wg_dev_open_rcu",
+             "cdx_wg_outer_get", "cdx_wg_outer_set",
              "cdx_wg_outer_free", "cdx_wg_outers_drop", "cdx_wg_outer_forget")
 
 
@@ -61,7 +67,7 @@ def test_the_seal_sends_only_what_the_hooks_let_through(tmp_path):
     declared = re.search(r"^#define CDX_WG_OUTERS\b.*?^static inline bool cdx_wg_ruleset_eq\(.*?^\}\n",
                          header, re.M | re.S)
     assert declared, "the outer headers' declarations in cdx_wg.h"
-    slots = re.search(r"^enum \{\n\tCDX_WG_OUTER_EMPTY,.*?^static DEFINE_MUTEX\(cdx_wg_outer_lock\);\n",
+    slots = re.search(r"^enum \{\n\tCDX_WG_OUTER_EMPTY,.*?^static DEFINE_SPINLOCK\(cdx_wg_outer_lock\);\n",
                       source, re.M | re.S)
     assert slots, "the outer header slots in cdx_wg.c"
     answers = re.search(r"^enum \{\n\tCDX_WG_OUTER_OTHER = -1,.*?^#define CDX_WG_OUTER_ASK_GAP\b.*?\n",

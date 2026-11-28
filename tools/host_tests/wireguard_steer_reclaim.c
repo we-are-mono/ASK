@@ -37,6 +37,7 @@ typedef uint16_t __be16;
 #define IS_ERR(p)		((unsigned long)(p) >= (unsigned long)-4095)
 #define PTR_ERR(p)		((long)(p))
 #define ERR_PTR(e)		((void *)(long)(e))
+#define fallthrough		__attribute__((__fallthrough__))
 
 static unsigned long jiffies = 100000;
 static unsigned int jiffies_to_msecs(unsigned long j) { return (unsigned int)(j * 1000 / HZ); }
@@ -123,7 +124,7 @@ static unsigned int cdx_wg_steer_cpu;
 
 static void cdx_wg_steer_work_fn(struct work_struct *work);
 struct cdx_wg_rxq;
-static struct cdx_wg_rxq *cdx_wg_rxq_create(struct net_device *port, struct net_device *wg,
+static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
 					    bool ordered);
 static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q);
@@ -146,17 +147,27 @@ struct cdx_wg_ops { bool (*owns)(struct net_device *, __be32, __be16, __be32, __
 static const struct cdx_wg_ops bound = { .owns = owns };
 static const struct cdx_wg_ops __rcu *cdx_wg_ops = &bound;
 
+/* What the router's prerouting and input hooks make of a peer's packets:
+ * nothing, here; wireguard_rx_hooks.py judges the steers by them. */
+struct cdx_wg_steer;
+static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s)
+{
+	assert(transaction);
+	return CDX_WG_OUTER_CLEAR;
+}
+
 #include "wireguard_steer_reclaim_production.inc"
 
-static struct cdx_wg_rxq *cdx_wg_rxq_create(struct net_device *port, struct net_device *wg,
+static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
 					    bool ordered)
 {
 	struct cdx_wg_rxq *q = calloc(1, sizeof(*q));
 
-	assert(q && transaction);
-	q->port = port;
-	q->wg = wg;
+	assert(q && transaction && rx->rx);
+	q->rx = *rx;
+	q->port = rx->port;
+	q->wg = rx->wg;
 	q->fq.fqid = 0x100 + queues_made++;
 	queues_live++;
 	return q;

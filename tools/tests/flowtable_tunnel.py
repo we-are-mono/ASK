@@ -39,10 +39,11 @@ from __future__ import annotations
 
 from _flowtable_tunnel import CHANGED_TTL
 
-from _flowtable_tunnel import (MOVED_DEV, MOVED_GATEWAY, MOVED_MAC, Capture, _admit, _announce, _assert_marked, _assert_outer, _assert_tunnel, _both_directions, _carried, _change, _congested, _directions, _ecn_capable, _established, _expected, _insert_phases, _ip_checksum, _marking, _moved_host, _offload_table, _outer_neighbour, _retired, _stripped, _tunnel_counters, _tunnel_record, _tunnel_text, _udp_exchange, _undo)
+from _flowtable_tunnel import (MOVED_DEV, MOVED_GATEWAY, MOVED_MAC, Capture, _admit, _announce, _assert_marked, _assert_outer, _assert_tunnel, _both_directions, _bracketed, _carried, _change, _congested, _directions, _ecn_capable, _established, _expected, _insert_phases, _ip_checksum, _marking, _moved_host, _offload_table, _outer_neighbour, _retired, _stripped, _tunnel_counters, _tunnel_record, _tunnel_text, _udp_exchange, _undo)
 
 
 import asyncio
+import json
 import os
 import subprocess
 
@@ -708,6 +709,177 @@ async def test_change_retires(tunnel_rig):
     assert report == {"echoed": 32, "lost": 0}, report
     _assert_outer(r, capture.packets(), 32, ttl=CHANGED_TTL)
     r.record("tunnel-change", {"before": before, "retired": retired, "flows": flows})
+
+
+INPUT_TABLE = "ask_tunnel_input_drop"
+# Replies sent while the rule stands; each waits out the exchange's two-second
+# timeout, so a few say as much as many.
+HELD_COUNT = 8
+
+
+def _input_drop(r, hook, statement="drop"):
+    """A table acting on the tunnel remote's outer packets at the DUT's own
+    `hook`, counted: dropping them, or the `statement` given."""
+    dut, orch = r.shape.outer
+    if r.shape.mode == "6o4":
+        match = f"ip saddr {orch} ip daddr {dut} ip protocol 41"
+    else:
+        # l4proto looks past the destination options ip6tnl adds.
+        match = f"ip6 saddr {orch} ip6 daddr {dut} meta l4proto 4"
+    return f'''table inet {INPUT_TABLE} {{
+ chain {hook} {{ type filter hook {hook} priority 0; policy accept;
+ {match} counter {statement}
+ }}
+}}'''
+
+
+async def _input_dropped(r):
+    """Packets the drop rule has matched."""
+    listing = json.loads((await command(r.target, r.session, "nft", "-j", "list", "table", "inet",
+                                        INPUT_TABLE))["stdout"])
+    return sum(expr["counter"]["packets"] for item in listing["nftables"] if "rule" in item
+               for expr in item["rule"]["expr"] if "counter" in expr)
+
+
+@pytest.mark.parametrize("hook", ["input", "prerouting"])
+@pytest.mark.parametrize("tunnel_rig", ["6o4/input", "4o6/input"], indirect=True)
+async def test_outer_drop_rule_holds_the_strip(tunnel_rig, hook):
+    """A drop rule on the DUT's own prerouting or input for the tunnel
+    remote's outer packets holds for the download the hardware strips (A498).
+
+    In software the remote's outer packets cross the router's prerouting and
+    input on their way to the tunnel device, and a drop there stops the
+    tunnel's download; the strip takes them off the wire and forwards what
+    they carry past both. So the installed strip has to be retired once the
+    rule is committed -- by the next counter pass at the latest -- and no
+    reply may reach the LAN VM while the rule stands, the rule's own counter
+    showing it saw their outer packets. With the rule gone the strip is
+    readmitted and carries the replies again, on the same boot. The table
+    goes whatever the outcome.
+    """
+    r = tunnel_rig
+    record = {"hook": hook, "rule": _input_drop(r, hook)}
+
+    async def remove_table():
+        await command(r.target, r.session, "nft", "delete", "table", "inet", INPUT_TABLE,
+                      check=False)
+        listed = await command(r.target, r.session, "nft", "list", "table", "inet", INPUT_TABLE,
+                               check=False)
+        assert listed["rc"], ("the drop table outlived the case", listed)
+
+    # One a killed run left goes first, and this one whatever happens.
+    await remove_table()
+    try:
+        await _offload_table(r)
+        flows = await _admit(r)
+        _, strip = _directions(r, flows)
+        record["installed"] = installed = await r.state()
+        await command(r.target, r.session, "nft", _input_drop(r, hook))
+        # The next offer or counter pass finds the hooks could act on the
+        # strip's outer packets, and retires it.
+        record["retired"] = await r.wait(
+            lambda s: strip["cookie"] not in {f["cookie"] for f in s["flows"]}
+            and s["outer_invalidations"] > installed["outer_invalidations"], timeout=15)
+        record["held"] = held = await _udp_exchange(r, HELD_COUNT)
+        record["matched"] = matched = await _input_dropped(r)
+        record["during"] = during = await r.state()
+        await remove_table()
+        record["readmitted"] = await _admit(r)
+        record["after"] = after = await _udp_exchange(r, 16)
+    finally:
+        try:
+            await remove_table()
+        finally:
+            r.record(f"tunnel-input-drop-{hook}", record)
+    assert held == {"echoed": 0, "lost": HELD_COUNT}, (
+        f"replies reached the LAN VM past a {hook} drop rule", record)
+    assert matched >= HELD_COUNT, (f"the {hook} rule never saw the strip's outer packets", record)
+    lan, orch = _bracketed(r.lan_address), _bracketed(r.shape.inner_orch)
+    assert not [f for f in during["flows"] if f["src"].startswith(orch + ":")
+                and f["dst"].startswith(lan + ":")], ("a strip stood past the rule", record)
+    assert after == {"echoed": 16, "lost": 0}, ("the strip did not come back", record)
+
+
+# Phases of the held case's connection: each keeps it moving a few seconds, as
+# the readmitting phases of _insert_phases do.
+HELD_PHASE, HELD_PHASES = 1024, 6
+
+
+@pytest.mark.parametrize("tunnel_rig", ["6o4/held", "4o6/held"], indirect=True)
+async def test_held_strip_keeps_its_insert_off(tunnel_rig):
+    """While a rule at the DUT's prerouting acts on the tunnel remote's outer
+    packets, a TCP connection's strip and its insert both stay in Linux, and
+    both come back to hardware once the rule goes (A498).
+
+    Nothing offers a tunnel's strip again but its insert's software traffic:
+    an insert admitted while the strip is held -- TCP's is, whatever the
+    tunnel's MTU -- would leave the download in Linux for the connection's
+    life, long after the rule went. So the insert is held with it, its
+    upload on the software fast path offering the flow again about once a
+    second, and the first offer after the rule goes takes both in. The rule
+    marks the outer packets rather than dropping them, so the connection keeps
+    moving in software while it stands. The table goes whatever the outcome.
+    """
+    r = tunnel_rig
+    shape = r.shape
+    statement = "meta mark set 0x1"
+    record = {"rule": _input_drop(r, "prerouting", statement)}
+
+    def tcp(state):
+        return {f["cookie"]: f for f in state["flows"] if f["proto"] == "6"}
+
+    async def remove_table():
+        await command(r.target, r.session, "nft", "delete", "table", "inet", INPUT_TABLE,
+                      check=False)
+        listed = await command(r.target, r.session, "nft", "list", "table", "inet", INPUT_TABLE,
+                               check=False)
+        assert listed["rc"], ("the rule's table outlived the case", listed)
+
+    async def run(script, **kwargs):
+        return await lan_run_python(r.lan, script, **kwargs)
+
+    # One a killed run left goes first, and this one whatever happens.
+    await remove_table()
+    back = None
+    try:
+        await _offload_table(r, "tcp")
+        async with GatedTcp(run, source=r.lan_address, sport=shape.sport, peer=shape.inner_orch,
+                            dport=shape.dport, label="flowtable_tunnel_held",
+                            more=(HELD_PHASE,) * HELD_PHASES) as transfer:
+            await transfer.warmed()
+            record["installed"] = installed = await r.wait(lambda s: len(tcp(s)) == 2)
+            await command(r.target, r.session, "nft", _input_drop(r, "prerouting", statement))
+            # The next offer or counter pass retires the connection, its strip
+            # held and its insert with it.
+            record["retired"] = await r.wait(
+                lambda s: not tcp(installed).keys() & tcp(s).keys()
+                and s["outer_invalidations"] > installed["outer_invalidations"], timeout=15)
+            # Offered again about once a second while it moves, and refused
+            # both ways each time.
+            await transfer.measure()
+            await transfer.measure()
+            record["held"] = held = await r.state()
+            record["matched"] = matched = await _input_dropped(r)
+            await remove_table()
+            # Back on the first offer after the rule went: the connection
+            # moves, its upload offering it whole.
+            for _ in range(HELD_PHASES - 2):
+                await transfer.measure()
+                state = await r.state()
+                if len(tcp(state)) == 2:
+                    back = state
+                    break
+            record["back"] = back or await r.state()
+    finally:
+        try:
+            await remove_table()
+        finally:
+            r.record("tunnel-held-strip", record)
+    assert not tcp(held), ("a direction of the connection stood in hardware past the rule",
+                           record)
+    assert matched > 0, ("the rule never saw the remote's outer packets", record)
+    assert back, ("the connection did not come back to hardware once the rule went", record)
+    _assert_tunnel(r, *_directions(r, list(tcp(back).values())))
 
 
 @pytest.mark.parametrize("tunnel_rig", ["6o4/delete"], indirect=True)

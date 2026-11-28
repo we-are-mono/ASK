@@ -1336,13 +1336,17 @@ void ft_wg_reconsider(struct net_device *dev);
 void ft_wg_device_gone(struct net_device *dev);
 void ft_wg_exit(void);
 
-/* ask_flowtable_outer.c: what the router's own output and postrouting hooks
- * make of the outer packets the WireGuard seal and a tunnel's insert send. */
-extern u64 ft_wg_outer_judged, ft_wg_outer_held, ft_wg_outer_freed;
+/* ask_flowtable_outer.c: what the router's own hooks make of the outer packets
+ * the WireGuard seal and a tunnel's insert send, at output and postrouting,
+ * and of those WireGuard's steers and a tunnel's strip take in, at prerouting
+ * and input. */
+extern atomic64_t ft_wg_outer_judged, ft_wg_outer_held;
+extern u64 ft_wg_outer_freed;
 extern u64 ft_outer_refused;
 extern atomic64_t ft_outer_invalidations;
 void ft_wg_outer_kick(void);
 bool ft_tunnel_outer_clear(const struct cdx_ft_tunnel *tunnel, bool installed);
+bool ft_tunnel_received_clear(const struct cdx_ft_tunnel *tunnel, bool installed);
 void ft_tunnel_outer_used(const struct cdx_ft_tunnel *tunnel);
 void ft_outer_init(void);
 void ft_outer_exit(void);

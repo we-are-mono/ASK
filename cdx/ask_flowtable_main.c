@@ -837,7 +837,8 @@ static int ft_stats_show(struct seq_file *seq, void *v)
 	ft_kv(seq, "tc_invalidations", atomic64_read(&ft_tc_invalidations));
 	/* Offers refused, and installed directions retired, because a rule at
 	 * output or postrouting could act on the outer packets their tunnel
-	 * inserts (ask_flowtable_outer.c). */
+	 * inserts, or one at prerouting or input on those it strips -- an
+	 * insert held with its tunnel's strip (ask_flowtable_outer.c). */
 	ft_kv(seq, "outer_refused", READ_ONCE(ft_outer_refused));
 	ft_kv(seq, "outer_invalidations", atomic64_read(&ft_outer_invalidations));
 	/* Frames the software path forwarded unchanged because their header
@@ -905,11 +906,11 @@ static int ft_stats_show(struct seq_file *seq, void *v)
 	ft_xlat_stats(seq);
 	ft_kv(seq, "wifi_refused", atomic64_read(&ft_wifi_refusals));
 	ft_kv(seq, "wg_refused", atomic64_read(&ft_wg_refusals));
-	/* The answers given cdx about WireGuard's outer headers, those of them
-	 * that kept a header's frames off the seal, and the headers freed
-	 * (ask_flowtable_outer.c). */
-	ft_kv(seq, "wg_outer_judged", READ_ONCE(ft_wg_outer_judged));
-	ft_kv(seq, "wg_outer_held", READ_ONCE(ft_wg_outer_held));
+	/* The answers given cdx about WireGuard's outer headers, sent and
+	 * received, those of them that kept a header's frames off the seal or
+	 * a peer's off its steer, and the headers freed (ask_flowtable_outer.c). */
+	ft_kv(seq, "wg_outer_judged", atomic64_read(&ft_wg_outer_judged));
+	ft_kv(seq, "wg_outer_held", atomic64_read(&ft_wg_outer_held));
 	ft_kv(seq, "wg_outer_freed", READ_ONCE(ft_wg_outer_freed));
 	return 0;
 }

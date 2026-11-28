@@ -1553,6 +1553,19 @@ static bool ft_tunnel_outer_clear(const struct cdx_ft_tunnel *tunnel, bool insta
     tunnel_outer_installed = installed;
     return !tunnel->present || tunnel_outer_clear;
 }
+/* And what its prerouting and input hooks make of those a tunnel's strip
+ * takes in (A498), the same way. */
+static bool tunnel_received_clear = true;
+static struct cdx_ft_tunnel last_tunnel_received;
+static unsigned tunnel_received_asks;
+static bool tunnel_received_installed;
+static bool ft_tunnel_received_clear(const struct cdx_ft_tunnel *tunnel, bool installed)
+{
+    tunnel_received_asks++;
+    last_tunnel_received = *tunnel;
+    tunnel_received_installed = installed;
+    return !tunnel->present || tunnel_received_clear;
+}
 /* A counter pass found packets of a direction: the tunnel's outer conntrack
  * entry is pushed out (ask_flowtable_outer.c), which for a direction with no
  * tunnel there does nothing. Counted for the tunnels present. */
@@ -7615,6 +7628,109 @@ static void test_tunnel_outer_hooks(void)
     }
 }
 
+/* The strip's outer packets are the remote's to the router, and in software
+ * cross its prerouting and input hooks on their way to the tunnel; the
+ * hardware forwards what they carry past both (A498). Admission asks of the
+ * tunnel a direction strips, refusing and counting what a rule there could
+ * act on; an installed one is retired on the next offer or counter pass once
+ * one could. The insert of that tunnel goes the same way, its sibling strip
+ * being one nothing else offers again; a direction with no tunnel is never
+ * refused for it. */
+static void test_tunnel_received_hooks(void)
+{
+    struct cdx_ft_rule decoded;
+    u64 refused, retired;
+
+    for (unsigned family = 0; family < 2; family++) {
+        if (family) ip6tnl_in_fixture(); else sit_in_fixture();
+        tunnel_received_clear = false;
+        refused = ft_outer_refused;
+        tunnel_received_asks = 0;
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+        assert(ft_outer_refused == refused + 1 && tunnel_received_asks == 1 &&
+               !tunnel_received_installed);
+        assert(last_tunnel_received.present &&
+               last_tunnel_received.ifindex == (family ? in_ip6tnl.ifindex : in_sit.ifindex) &&
+               last_tunnel_received.lower_ifindex == in.ifindex &&
+               last_tunnel_received.family == (family ? AF_INET6 : AF_INET) &&
+               last_tunnel_received.proto == (family ? IPPROTO_IPIP : IPPROTO_IPV6));
+        tunnel_received_clear = true;
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    }
+    /* A direction with no tunnel at all: nothing stripped, nothing asked. */
+    tunnel_received_clear = false;
+    refused = ft_outer_refused;
+    fixture();
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && !last_tunnel_received.present);
+    assert(ft_outer_refused == refused);
+    /* An insert is refused while its tunnel's strip is held -- its sibling
+     * direction's, which nothing but the insert's software traffic offers
+     * again: admitted alone, it would leave the download in software for
+     * the connection's life. Asked of the very tunnel it inserts. */
+    for (unsigned family = 0; family < 2; family++) {
+        if (family) ip6tnl_out_fixture(); else sit_out_fixture();
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+        assert(ft_outer_refused == refused + family + 1 && !tunnel_received_installed);
+        assert(last_tunnel_received.present &&
+               last_tunnel_received.ifindex == (family ? ip6tnl.ifindex : sit.ifindex) &&
+               last_tunnel_received.lower_ifindex == out.ifindex &&
+               last_tunnel_received.proto == (family ? IPPROTO_IPIP : IPPROTO_IPV6));
+    }
+    tunnel_received_clear = true;
+    sit_out_fixture();
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+
+    /* Installed, and then a rule comes to act on the outer packets: the
+     * offer that finds it in hardware retires the generation, counted, and
+     * so does the counter pass. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        sit_in_fixture(); cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        retired = ft_outer_invalidations;
+        tunnel_received_clear = false;
+        if (pass) {
+            cdx_ft_begin();
+            ft_stats_report(ft_find(&binding, cls.cookie));
+            cdx_ft_end();
+        } else {
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+        }
+        assert(handle.invalid && ft_outer_invalidations == retired + 1);
+        assert(tunnel_received_installed && last_tunnel_received.ifindex == in_sit.ifindex);
+        tunnel_received_clear = true;
+        ft_retire_workfn(NULL);
+        assert(!ft_count);
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    }
+
+    /* So is an installed insert, whose strip -- admitted in the same offer
+     * just before the rule, or after it -- the rule now holds: retired by the
+     * next offer or counter pass, so the flow is offered again, whole, once
+     * the rule goes. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        sit_out_fixture(); cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        retired = ft_outer_invalidations;
+        tunnel_received_clear = false;
+        if (pass) {
+            cdx_ft_begin();
+            ft_stats_report(ft_find(&binding, cls.cookie));
+            cdx_ft_end();
+        } else {
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+        }
+        assert(handle.invalid && ft_outer_invalidations == retired + 1);
+        assert(tunnel_received_installed && last_tunnel_received.ifindex == sit.ifindex &&
+               last_tunnel_received.lower_ifindex == out.ifindex);
+        tunnel_received_clear = true;
+        ft_retire_workfn(NULL);
+        assert(!ft_count);
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    }
+}
+
 /* Devices a direction crosses without the rule naming them: held while it is
  * installed, and retiring it on a change exactly as a named device does. */
 static void test_crossed_devices(void)
@@ -12462,6 +12578,7 @@ int main(void)
     test_tunnel_arrival_retry();
     test_crossed_devices();
     test_tunnel_outer_hooks();
+    test_tunnel_received_hooks();
     test_software_tc();
     test_software_tc_arrival();
     test_mtu_before_admission();

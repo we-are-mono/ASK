@@ -272,6 +272,7 @@ struct nft_port_probe {
 	unsigned int nout;
 	bool bridged;
 	bool local;
+	bool input;
 	u8 l4proto;
 	u16 sport;
 	u16 dport;
@@ -1574,6 +1575,144 @@ static void local_streams(int family)
 	end();
 }
 
+/* ---- input streams ---------------------------------------------------------
+ *
+ * The host's own the other way, as an offload that takes them in in its place
+ * asks (A498): a WireGuard peer's datagrams (UDP) or a tunnel remote's outer
+ * packets, arriving on the port. They cross prerouting and input, with the
+ * port as the input device at both and no output device, and are later
+ * packets of their connection: the NAT tables are not asked. */
+static int ask_input(struct net *net, int family, const struct net_device *in, u8 proto)
+{
+	struct nft_port_probe probe = {
+		.family = family == 4 ? NFPROTO_IPV4 : NFPROTO_IPV6,
+		.in = in,
+		.local = true,
+		.input = true,
+		.l4proto = proto,
+		/* What a forwarded stream's probe reads, and a local one's
+		 * output; an input one's never. */
+		.pre_in = &br0,
+		.bridged = true,
+	};
+	int af = family == 4 ? AF_INET : AF_INET6;
+	int rc;
+
+	assert(inet_pton(af, family == 4 ? peer4 : peer6, &probe.saddr) == 1);
+	assert(inet_pton(af, family == 4 ? local4 : local6, &probe.daddr) == 1);
+	rcu_depth++;
+	rc = nf_xt_port_dependent(net, &probe);
+	rcu_depth--;
+	assert(!bh_depth && !recseq_depth);
+	return rc;
+}
+
+/* One table with one rule at `hook`, policy ACCEPT, asked of an input stream
+ * arriving on eth4. */
+static int input_rule(int family, int hook, struct rule r, u8 proto)
+{
+	int rc;
+
+	begin(family);
+	add(base_chain(&spec, hook, A_ACCEPT), r);
+	filter(&net, &spec);
+	rc = ask_input(&net, family, &eth4, proto);
+	end();
+	return rc;
+}
+
+static void input_streams(int family)
+{
+	const u8 tunnel = family == 4 ? 41 : 4;	/* IPPROTO_IPV6, IPPROTO_IPIP */
+	const char *peer = family == 4 ? peer4 : peer6;
+	const char *other = family == 4 ? "198.51.100.10" : "2001:db8:1::10";
+	struct nf_nat_lookup_hook_priv *pre, *in;
+	struct spec nat = { .family = family };
+
+	/* No table, or only empty ones: through untouched. It has to arrive
+	 * somewhere, and leaves by nothing. */
+	begin(family);
+	assert(ask_input(&net, family, &eth4, 17) == 0);
+	base_chain(&spec, NF_INET_PRE_ROUTING, A_ACCEPT);
+	base_chain(&spec, NF_INET_LOCAL_IN, A_ACCEPT);
+	filter(&net, &spec);
+	assert(ask_input(&net, family, &eth4, 17) == 0);
+	assert(ask_input(&net, family, NULL, 17) == -EINVAL);
+	end();
+
+	/* A drop at prerouting or input for the port it arrives on, or for the
+	 * peer, holds it back; one for another port or address does not. */
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .in = "eth4", .act = A_DROP }, 17) == 1);
+	assert(input_rule(family, NF_INET_PRE_ROUTING,
+			  (struct rule){ .in = "eth4", .act = A_DROP }, 17) == 1);
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .src = peer, .act = A_DROP }, 17) == 1);
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .in = "eth3", .act = A_DROP }, 17) == 0);
+	assert(input_rule(family, NF_INET_PRE_ROUTING,
+			  (struct rule){ .src = other, .act = A_DROP }, 17) == 0);
+	/* Neither hook has an output device: a rule naming one never takes
+	 * it, and one naming none takes it, its inversion not. */
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .out = "eth4", .act = A_DROP }, 17) == 0);
+	assert(input_rule(family, NF_INET_PRE_ROUTING,
+			  (struct rule){ .out = "eth4", .act = A_DROP }, 17) == 0);
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .act = A_DROP }, 17) == 1);
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .inv = IPT_INV_VIA_IN, .act = A_DROP }, 17) == 0);
+	/* Forward, output and postrouting are not on its way. */
+	assert(input_rule(family, NF_INET_FORWARD, (struct rule){ .act = A_DROP }, 17) == 0);
+	assert(input_rule(family, NF_INET_LOCAL_OUT, (struct rule){ .act = A_DROP }, 17) == 0);
+	assert(input_rule(family, NF_INET_POST_ROUTING, (struct rule){ .act = A_DROP }, 17) == 0);
+
+	/* An input policy that drops what no rule accepted first: one that
+	 * accepts the port first lets it through. A match x_tables cannot
+	 * read for the stream -- the conntrack state among them -- may take
+	 * some packets and not others, so accepting on it and dropping the
+	 * rest holds it back. */
+	begin(family);
+	add(base_chain(&spec, NF_INET_LOCAL_IN, A_DROP),
+	    (struct rule){ .in = "eth4", .act = A_ACCEPT });
+	filter(&net, &spec);
+	assert(ask_input(&net, family, &eth4, 17) == 0);
+	end();
+	begin(family);
+	add(base_chain(&spec, NF_INET_LOCAL_IN, A_DROP),
+	    (struct rule){ .match = { "udp" }, .act = A_ACCEPT });
+	filter(&net, &spec);
+	assert(ask_input(&net, family, &eth4, 17) == 1);
+	end();
+	/* A target that changes it, as at output. */
+	assert(input_rule(family, NF_INET_PRE_ROUTING,
+			  (struct rule){ .act = A_TARGET, .to = "MARK" }, 17) == 1);
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .match = { "udp" }, .act = A_TARGET, .to = "LOG" },
+			  17) == 0);
+
+	/* The protocol is the stream's own: UDP for WireGuard, the carried
+	 * family for a tunnel. */
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .proto = 17, .act = A_DROP }, tunnel) == 0);
+	assert(input_rule(family, NF_INET_LOCAL_IN,
+			  (struct rule){ .proto = tunnel, .act = A_DROP }, tunnel) == 1);
+
+	/* The NAT tables translate a connection's first packet; these are
+	 * later ones, whose translation the caller rules out from the entry. */
+	begin(family);
+	pre = nat_core(&net, family, NF_INET_PRE_ROUTING);
+	in = nat_core(&net, family, NF_INET_LOCAL_IN);
+	add(base_chain(&nat, NF_INET_PRE_ROUTING, A_ACCEPT),
+	    (struct rule){ .in = "eth4", .act = A_TARGET, .to = "DNAT" });
+	add(base_chain(&nat, NF_INET_LOCAL_IN, A_DROP),
+	    (struct rule){ .act = A_TARGET, .to = "SNAT" });
+	nat_table(pre, in, &nat);
+	assert(ask_input(&net, family, &eth4, 17) == 0);
+	spec_free(&nat);
+	end();
+}
+
 static void bounds(int family)
 {
 	const char *far = family == 4 ? "10.0.0.1" : "fd00::1";
@@ -1638,6 +1777,7 @@ int main(void)
 		hooks_and_tables(family);
 		prerouting_input(family);
 		local_streams(family);
+		input_streams(family);
 		bounds(family);
 	}
 	meta_ask_ruleset();

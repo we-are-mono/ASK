@@ -701,7 +701,7 @@ def test_tc_and_netdev_chains_keep_bridged_multicast_in_software():
     assert "+\t\tif (!p->bridged) {\n+\t\t\tnft_probe_hook(ctx, NFT_PROBE_FORWARD," in packet
     assert "+\t\tnft_probe_hook(ctx, NFT_PROBE_EGRESS, NULL, p->out[i], i);" in packet
     assert "+\t\tif (ctx->probe->bridged)\n+\t\t\treturn NFT_PROBE_CT_ABSENT;" in walk
-    assert "+\t    (!probe->nout && (probe->local || !probe->bridged)) ||" in walk
+    assert "+\t\t    (!probe->nout && (probe->local || !probe->bridged)) ||" in walk
     assert "+\tif (probe->bridged && !probe->local)\n+\t\treturn 0;" in sections["net/netfilter/core.c"]
     # The bridge's own chains are the caller's: only some of its hooks see a
     # forwarded frame, which the learner asks itself.

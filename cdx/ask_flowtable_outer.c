@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* What the router's own output and postrouting hooks make of the outer
- * packets an offload sends in its place.
+/* What the router's own hooks make of the outer packets an offload sends, and
+ * takes in, in its place.
  */
 #include "ask_flowtable_internal.h"
 #include <net/netfilter/nf_conntrack_helper.h>
@@ -44,8 +44,29 @@
  * neither walked nor refused: the offload takes it that the router runs no
  * virtual server and no labelled networking.
  *
+ * The same offloads take the other way's outer packets in the router's
+ * place. A WireGuard peer's datagrams arrive on the port, and in software
+ * cross prerouting and input on their way to WireGuard's socket; cdx steers
+ * them from the port straight to WireGuard (cdx_wg.c). A 6o4 or 4o6 tunnel's
+ * arrive on the device below it, and cross prerouting and input on their way
+ * to the tunnel; the classifier strips their outer header and forwards what
+ * they carry. A rule at either hook -- a firewall confining who may reach the
+ * router, a policy blocking one peer, a limit -- applies to every one of them
+ * in software, and none offloaded. So the same walks are asked of an input
+ * stream: prerouting and input, on the device the packets arrive on, no
+ * output, as later packets of the same outer conntrack entry, the other way
+ * round when the router opened it -- `ct state established,related accept`
+ * reads as it does for the packets themselves, so an ordinary firewall that
+ * accepts what the router's own traffic opened lets the offload stand. The
+ * conntrack entry, NAT chains and BPF programs are read as for the output
+ * side, at prerouting and input. Netdev ingress chains and tc where the
+ * packets arrive are the offloads' own concern, as on the way out
+ * (cdx_wg_rx_tc(), the tc sample). What else is registered at prerouting or
+ * input untyped -- IPVS's ip_vs_remote_request4(), a security module's -- is
+ * neither walked nor refused, as at output.
+ *
  * An answer holds for the ruleset it was judged under: nftables' commit
- * counter, x_tables' change count and the two hook lists (struct
+ * counter, x_tables' change count and the four hook lists (struct
  * cdx_wg_ruleset), all read before the walk and again after it, a change in
  * between being no answer at all. Such a walk is tried again, up to
  * FT_OUTER_TRIES times, since a commit that lands in it -- an fw4 reload, a
@@ -58,12 +79,14 @@
 
 /* An outer packet: the family and protocol of its header (IPPROTO_UDP for
  * WireGuard, IPPROTO_IPV6 or IPPROTO_IPIP for a tunnel), its addresses, a
- * UDP one's ports, the mark it is sent with, the device it is sent from --
- * the tunnel's, which postrouting sees as the input -- and the one it leaves
- * by. */
+ * UDP one's ports, the mark it carries, and its devices. One the router
+ * sends is sent from `in` -- the tunnel's device, which postrouting sees as
+ * the input -- and leaves by `out`; one it receives (`input`) arrives on
+ * `in`, and has no `out`. */
 struct ft_outer {
 	u8 family;
 	u8 proto;
+	bool input;
 	union nf_inet_addr saddr;
 	union nf_inet_addr daddr;
 	__be16 sport;
@@ -86,21 +109,28 @@ static void ft_outer_ruleset(u8 family, struct cdx_wg_ruleset *rs)
 	rs->nft_seq = 0;
 #endif
 	rs->xt_seq = nf_xt_seq(&init_net);
+	rs->pre_hooks = rcu_access_pointer(hooks[NF_INET_PRE_ROUTING]);
+	rs->in_hooks = rcu_access_pointer(hooks[NF_INET_LOCAL_IN]);
 	rs->out_hooks = rcu_access_pointer(hooks[NF_INET_LOCAL_OUT]);
 	rs->post_hooks = rcu_access_pointer(hooks[NF_INET_POST_ROUTING]);
 }
 
 /* Whether a netfilter BPF program runs at the family's output or postrouting
- * hook, as ft_mr_bpf_hooked() asks of the forwarding ones: nothing reads one,
- * and nothing reports one attached. Under RCU. */
-static bool ft_outer_bpf_hooked(u8 family)
+ * hook -- or, for an `input` packet, at its prerouting or input one -- as
+ * ft_mr_bpf_hooked() asks of the forwarding ones: nothing reads one, and
+ * nothing reports one attached. Under RCU. */
+static bool ft_outer_bpf_hooked(u8 family, bool input)
 {
-	static const u8 hooks[] = { NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING };
+	static const u8 ways[2][2] = {
+		{ NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING },
+		{ NF_INET_PRE_ROUTING, NF_INET_LOCAL_IN },
+	};
+	const u8 *hooks = ways[input];
 	const struct nf_hook_entries *e;
 	struct nf_hook_ops **ops;
 	unsigned int i, j;
 
-	for (i = 0; i < ARRAY_SIZE(hooks); i++) {
+	for (i = 0; i < ARRAY_SIZE(ways[0]); i++) {
 		if (family == AF_INET6)
 			e = rcu_dereference(init_net.nf.hooks_ipv6[hooks[i]]);
 		else
@@ -203,9 +233,11 @@ static int ft_outer_walk(const struct ft_outer *o, bool refresh,
 		.saddr = o->saddr,
 		.daddr = o->daddr,
 		.in = o->in,
-		.out = out,
-		.nout = 1,
+		/* What it arrives on is all an input packet's walk reads. */
+		.out = o->input ? NULL : out,
+		.nout = o->input ? 0 : 1,
 		.local = true,
+		.input = o->input,
 		.l4proto = o->proto,
 		.sport = o->sport,
 		.dport = o->dport,
@@ -217,7 +249,7 @@ static int ft_outer_walk(const struct ft_outer *o, bool refresh,
 
 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "outer packet judged outside RCU");
 	ft_outer_ruleset(o->family, rs);
-	if (ft_outer_bpf_hooked(o->family))
+	if (ft_outer_bpf_hooked(o->family, o->input))
 		return 1;
 	rc = ft_outer_conntrack(o, refresh, &ct);
 	if (rc)
@@ -232,11 +264,12 @@ static int ft_outer_walk(const struct ft_outer *o, bool refresh,
 	return rc;
 }
 
-/* Whether the router's output and postrouting hooks let every packet of `o`
- * through untouched: 0 when they do, 1 when they may not, negative when it
- * could not be told -- -ENOENT for no conntrack entry, -EAGAIN for a ruleset
- * that moved during every one of FT_OUTER_TRIES walks -- which callers take
- * as 1. *rs is the ruleset judged. Under RCU. */
+/* Whether the router's output and postrouting hooks -- for an input packet,
+ * its prerouting and input ones -- let every packet of `o` through untouched:
+ * 0 when they do, 1 when they may not, negative when it could not be told --
+ * -ENOENT for no conntrack entry, -EAGAIN for a ruleset that moved during
+ * every one of FT_OUTER_TRIES walks -- which callers take as 1. *rs is the
+ * ruleset judged. Under RCU. */
 static int ft_outer_judge(const struct ft_outer *o, bool refresh,
 			  struct cdx_wg_ruleset *rs)
 {
@@ -250,20 +283,38 @@ static int ft_outer_judge(const struct ft_outer *o, bool refresh,
 
 /* ---- WireGuard ---------------------------------------------------------------
  *
- * cdx notes each outer header its seal asks about (cdx_wg_may_send()) and
- * seals only on an answer from here. While a WireGuard device is registered,
- * this worker looks at every slot each FT_WG_OUTER_INTERVAL: a header noted
- * since is judged, one whose answer is HZ old or whose ruleset moved is judged
- * again, one no seal has asked about for FT_WG_OUTER_IDLE is freed, and so is
- * one whose device is not registered any more. A seal that declines a frame
- * for want of an answer under the ruleset in force -- a header noted, a
- * commit -- has cdx call ft_wg_outer_kick() (cdx_wg_outer_judge_on()), so the
- * frames a commit declines are those of a walk, not of an interval. An answer
- * for an outer pair with no conntrack entry yet holds the header off but is
- * not kept: the router's packets in software make the entry, and the next
- * pass judges it. Once no device is registered, or at unload, cdx forgets
- * every header, which keeps the seal off all of them until a pass judges
- * again.
+ * cdx notes each outer header its seal asks about (cdx_wg_may_send()), and
+ * each peer's its steers and steer queues ask about (cdx_wg_may_receive()),
+ * and seals, steers and takes a steered datagram past the port's own receive
+ * only on an answer from here: a sent header judged at output and
+ * postrouting, from the device out of the port, a received one at prerouting
+ * and input, on the port. While a WireGuard device is registered, this worker
+ * looks at every slot each FT_WG_OUTER_INTERVAL: a header noted since is
+ * judged, one whose answer is HZ old or whose ruleset moved is judged again,
+ * one no frame has asked about for FT_WG_OUTER_IDLE since it was noted is
+ * freed, and so is one whose device is not registered any more. A frame
+ * declined for want of an answer under the ruleset in force -- a header
+ * noted, a commit -- has cdx call ft_wg_outer_kick() (cdx_wg_outer_judge_on()),
+ * as does a steer that cannot have one, so the frames a commit declines are
+ * those of a walk, not of an interval. A steer's worker that finds no answer
+ * standing for its tuple -- every new tuple -- has it judged in its own pass
+ * instead (ft_wg_outer_judge_now()), and installs on that answer; and a steer
+ * queue's frame whose answer stands no more, or is half its age, has its
+ * header judged there and then, so that an answer in use never waits on this
+ * worker, which a saturating download starves. cdx keeps any judge's answer
+ * only while the ruleset it was judged under is in force
+ * (cdx_wg_outer_store()). An answer for an outer pair with no conntrack
+ * entry yet holds the header off but is not kept: the router's packets in
+ * software make the entry, and the next pass judges it. Once no device is
+ * registered, or at unload, cdx forgets every header, which keeps the seal
+ * and the steers off all of them until a pass judges again.
+ *
+ * Each answer this worker gives again pushes the outer conntrack entry out if
+ * a frame asked about the header since its answer before: frames that went
+ * past the hooks under it, which the entry never saw; so does each a frame
+ * has judged. The asks before a header's first answer were all declined, and
+ * went through the hooks, and conntrack, in software; a steer's own asks
+ * carry no packet at all, and the answers given to them push nothing.
  */
 #define FT_WG_OUTER_INTERVAL	(HZ / 4)
 #define FT_WG_OUTER_IDLE	(10 * HZ)
@@ -279,15 +330,70 @@ static struct ft_wg_outer_seen {
 	bool valid;
 } ft_wg_outer_seen[CDX_WG_OUTERS];
 
-/* Answers given, and of them those that kept a header's frames off the seal;
- * headers freed. For /proc. */
-u64 ft_wg_outer_judged, ft_wg_outer_held, ft_wg_outer_freed;
+/* Answers given, by this worker and to the steers' own question, and of them
+ * those that kept a header's frames off the seal or the steer; headers freed.
+ * For /proc. */
+atomic64_t ft_wg_outer_judged = ATOMIC64_INIT(0), ft_wg_outer_held = ATOMIC64_INIT(0);
+u64 ft_wg_outer_freed;
 
 static bool ft_wg_outer_same(const struct cdx_wg_outer *a, const struct cdx_wg_outer *b)
 {
 	return a->wg == b->wg && a->port == b->port && a->saddr == b->saddr &&
 	       a->daddr == b->daddr && a->sport == b->sport &&
-	       a->dport == b->dport && a->mark == b->mark;
+	       a->dport == b->dport && a->mark == b->mark && a->rx == b->rx;
+}
+
+/* The outer packets header `o` stands for: a peer's arrive on the port for
+ * the device; the router's own leave by it from the device. */
+static void ft_wg_outer_of(const struct cdx_wg_outer *o, struct ft_outer *outer)
+{
+	*outer = (struct ft_outer){
+		.family = AF_INET,
+		.proto = IPPROTO_UDP,
+		.input = o->rx,
+		.saddr.ip = o->saddr,
+		.daddr.ip = o->daddr,
+		.sport = o->sport,
+		.dport = o->dport,
+		.mark = o->mark,
+		.in = o->rx ? o->port : o->wg,
+		.out = o->rx ? NULL : o->port,
+	};
+}
+
+/* An answer given, one that keeps its header's frames off or not. */
+static void ft_wg_outer_counted(int rc)
+{
+	atomic64_inc(&ft_wg_outer_judged);
+	if (rc)
+		atomic64_inc(&ft_wg_outer_held);
+}
+
+/* Header `o` judged here and now, as this worker would judge it, for cdx: a
+ * steer whose worker found no answer standing -- every new tuple's case
+ * (cdx_wg_steer_hooks()); waiting for this worker's pass and the steers' tick
+ * that its answer kicks cost a tunnel's first steer some two seconds under a
+ * saturating download. And a steer queue's frame whose answer stands no more
+ * or is half its age (cdx_wg_outer_rejudge()): under such a load this unbound
+ * worker went as long as thirty seconds without a pass, every answer in use
+ * running out meanwhile. With `refresh`, the outer conntrack entry is pushed
+ * out, as the frames that went past the hooks would have pushed it; a steer's
+ * question carries no packet and pushes nothing. Under RCU, from process
+ * context with cdx's control mutex held or from softirq; the walks are both
+ * made for either (nft_port_dependent(), nf_xt_port_dependent()), and this
+ * does not sleep. */
+static int ft_wg_outer_judge_now(const struct cdx_wg_outer *o, bool refresh,
+				 struct cdx_wg_ruleset *rs)
+{
+	struct ft_outer outer;
+	int rc;
+
+	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "outer header judged outside RCU");
+	ft_wg_outer_of(o, &outer);
+	rc = ft_outer_judge(&outer, refresh, rs);
+	if (rc != -EAGAIN)
+		ft_wg_outer_counted(rc);
+	return rc;
 }
 
 static void ft_wg_outer_fn(struct work_struct *work)
@@ -305,31 +411,24 @@ static void ft_wg_outer_fn(struct work_struct *work)
 		struct cdx_wg_ruleset now, rs;
 		struct cdx_wg_outer o;
 		unsigned long used = 0;
-		bool judge = false;
+		bool judge = false, again = false;
 		int live, rc = 0;
 
 		rcu_read_lock();
 		live = cdx_wg_outer_get(i, &o, &used);
 		if (live > 0) {
 			cdx_wg_ruleset_read(&now);
-			judge = !seen->valid || !ft_wg_outer_same(&seen->outer, &o) ||
-				!cdx_wg_ruleset_eq(&seen->rs, &now) ||
+			again = seen->valid && ft_wg_outer_same(&seen->outer, &o);
+			judge = !again || !cdx_wg_ruleset_eq(&seen->rs, &now) ||
 				!time_before(jiffies, seen->judged + FT_OUTER_REJUDGE);
 		}
 		if (judge) {
-			const struct ft_outer outer = {
-				.family = AF_INET,
-				.proto = IPPROTO_UDP,
-				.saddr.ip = o.saddr,
-				.daddr.ip = o.daddr,
-				.sport = o.sport,
-				.dport = o.dport,
-				.mark = o.mark,
-				.in = o.wg,
-				.out = o.port,
-			};
+			struct ft_outer outer;
 
-			rc = ft_outer_judge(&outer, time_after(used, seen->judged), &rs);
+			ft_wg_outer_of(&o, &outer);
+			/* Frames asked since the answer before this one. */
+			rc = ft_outer_judge(&outer, again && time_after(used, seen->judged),
+					    &rs);
 		}
 		rcu_read_unlock();
 		/* A walk can take a while: one slot's at a time. */
@@ -357,9 +456,7 @@ static void ft_wg_outer_fn(struct work_struct *work)
 		*seen = (struct ft_wg_outer_seen){
 			.outer = o, .rs = rs, .judged = jiffies, .valid = rc != -ENOENT,
 		};
-		ft_wg_outer_judged++;
-		if (rc)
-			ft_wg_outer_held++;
+		ft_wg_outer_counted(rc);
 	}
 	queue_delayed_work(system_unbound_wq, &ft_wg_outer_work, FT_WG_OUTER_INTERVAL);
 }
@@ -372,11 +469,12 @@ void ft_wg_outer_kick(void)
 }
 
 /* Load, once a WireGuard device can register: cdx asks for a pass from here
- * on (ft_wg_outer_kick()). Every failure past this point unwinds through
+ * on (ft_wg_outer_kick()), and its steers for a header judged at once
+ * (ft_wg_outer_judge_now()). Every failure past this point unwinds through
  * ft_outer_exit(). */
 void ft_outer_init(void)
 {
-	cdx_wg_outer_judge_on(ft_wg_outer_kick);
+	cdx_wg_outer_judge_on(ft_wg_outer_kick, ft_wg_outer_judge_now);
 }
 
 /* ---- tunnels -----------------------------------------------------------------
@@ -384,15 +482,21 @@ void ft_outer_init(void)
  * The outer header a 6o4 or 4o6 direction's insert writes is the tunnel
  * device's, the same for every flow through it, and the hardware sends the
  * result past output and postrouting for as long as the entry is installed.
- * So admission asks of the tunnel (ft_parse()), and the recheck of an
+ * The outer header a direction's strip removes is the remote's, the same for
+ * every flow through the tunnel too, and the hardware takes the packets it
+ * arrives on past prerouting and input. So admission asks of the tunnel
+ * (ft_parse()), each way the direction carries it -- and of an insert, the
+ * way its tunnel's strip carries it too, since nothing offers that strip again
+ * while the insert stands -- and the recheck of an
  * installed direction asks again (ft_entry_bounded()), on every offer and
  * counter pass: a rule that comes to act on the outer packets retires the
- * direction within a pass, and until then the hardware sends past it. The
- * answer for a tunnel is kept, for FT_TUNNEL_OUTER_SLOTS tunnels at a time,
- * while its ruleset stands and for at most FT_OUTER_REJUDGE, so that a table
- * of flows through one tunnel costs one walk a second. An answer for no
- * conntrack entry is not kept: the router's next packet in software makes
- * one, and the offer that follows is judged afresh.
+ * direction within a pass, and until then the hardware sends, or takes in,
+ * past it. The answer for a tunnel is kept, each way, for
+ * FT_TUNNEL_OUTER_SLOTS of them at a time, while its ruleset stands and for
+ * at most FT_OUTER_REJUDGE, so that a table of flows through one tunnel costs
+ * one walk a second each way. An answer for no conntrack entry is not kept:
+ * the router's next packet in software makes one, and the offer that follows
+ * is judged afresh.
  *
  * The outer entry is generic to conntrack -- ten minutes, unless a policy
  * says otherwise -- and the hardware's packets never reach it: each counter
@@ -414,6 +518,8 @@ void ft_outer_init(void)
 static struct ft_tunnel_outer {
 	u8 family;
 	u8 proto;
+	/* The packets the strip takes in, not those the insert sends. */
+	bool input;
 	union nf_inet_addr local;
 	union nf_inet_addr remote;
 	int ifindex;
@@ -433,45 +539,48 @@ u64 ft_outer_refused;
 atomic64_t ft_outer_invalidations = ATOMIC64_INIT(0);
 
 static bool ft_tunnel_outer_is(const struct ft_tunnel_outer *c,
-			       const struct cdx_ft_tunnel *t)
+			       const struct cdx_ft_tunnel *t, bool input)
 {
-	return c->valid && c->family == t->family && c->proto == t->proto &&
+	return c->valid && c->input == input &&
+	       c->family == t->family && c->proto == t->proto &&
 	       nf_inet_addr_cmp(&c->local, &t->local) &&
 	       nf_inet_addr_cmp(&c->remote, &t->remote) &&
 	       c->ifindex == t->ifindex && c->lower_ifindex == t->lower_ifindex;
 }
 
-/* The kept answer for `tunnel`, or NULL. ft_tunnel_outer_lock held. */
-static struct ft_tunnel_outer *ft_tunnel_outer_find(const struct cdx_ft_tunnel *tunnel)
+/* The kept answer for `tunnel`'s packets one way, or NULL.
+ * ft_tunnel_outer_lock held. */
+static struct ft_tunnel_outer *ft_tunnel_outer_find(const struct cdx_ft_tunnel *tunnel,
+						    bool input)
 {
 	unsigned int i;
 
 	lockdep_assert_held(&ft_tunnel_outer_lock);
 	for (i = 0; i < FT_TUNNEL_OUTER_SLOTS; i++)
-		if (ft_tunnel_outer_is(&ft_tunnel_outers[i], tunnel))
+		if (ft_tunnel_outer_is(&ft_tunnel_outers[i], tunnel, input))
 			return &ft_tunnel_outers[i];
 	return NULL;
 }
 
-/* The outer packets `tunnel` inserts, from the tunnel device out of the port
- * below it. */
-static void ft_tunnel_outer_of(const struct cdx_ft_tunnel *tunnel, struct ft_outer *o)
+/* The outer packets `tunnel` inserts, from the tunnel's local address to its
+ * remote; or with `input`, those it strips, the other way. */
+static void ft_tunnel_outer_of(const struct cdx_ft_tunnel *tunnel, bool input,
+			       struct ft_outer *o)
 {
 	*o = (struct ft_outer){
 		.family = tunnel->family,
 		.proto = tunnel->proto,
-		.saddr = tunnel->local,
-		.daddr = tunnel->remote,
+		.input = input,
+		.saddr = input ? tunnel->remote : tunnel->local,
+		.daddr = input ? tunnel->local : tunnel->remote,
 	};
 }
 
-/* Whether the outer packets `tunnel` inserts would pass the router's output
- * and postrouting hooks untouched, as a direction through it carries them in
- * hardware: asked by admission, and with `installed` by the recheck of a
- * direction the hardware carries, which a ruleset that moved under every walk
- * leaves installed while the tunnel's last answer cleared it within
- * FT_TUNNEL_OUTER_KEEP. Process context; sleeps. */
-bool ft_tunnel_outer_clear(const struct cdx_ft_tunnel *tunnel, bool installed)
+/* ft_tunnel_outer_clear() and ft_tunnel_received_clear(): the outer packets
+ * one way, with the devices they cross: sent from the tunnel device out of
+ * the one below it, or arriving on the one below it. */
+static bool ft_tunnel_outer_judged(const struct cdx_ft_tunnel *tunnel, bool input,
+				   bool installed)
 {
 	struct ft_tunnel_outer *c;
 	struct cdx_wg_ruleset now, rs;
@@ -482,11 +591,11 @@ bool ft_tunnel_outer_clear(const struct cdx_ft_tunnel *tunnel, bool installed)
 	might_sleep();
 	if (!tunnel->present)
 		return true;
-	ft_tunnel_outer_of(tunnel, &o);
+	ft_tunnel_outer_of(tunnel, input, &o);
 	mutex_lock(&ft_tunnel_outer_lock);
 	rcu_read_lock();
 	ft_outer_ruleset(tunnel->family, &now);
-	c = ft_tunnel_outer_find(tunnel);
+	c = ft_tunnel_outer_find(tunnel, input);
 	if (c && cdx_wg_ruleset_eq(&c->rs, &now) &&
 	    time_before(jiffies, c->judged + FT_OUTER_REJUDGE)) {
 		clear = c->clear;
@@ -494,9 +603,14 @@ bool ft_tunnel_outer_clear(const struct cdx_ft_tunnel *tunnel, bool installed)
 	}
 	/* Compared, never followed past this section: either may be on its way
 	 * out, and an answer for a device that went is never asked for. */
-	o.in = dev_get_by_index_rcu(&init_net, tunnel->ifindex);
-	o.out = dev_get_by_index_rcu(&init_net, tunnel->lower_ifindex);
-	rc = o.in && o.out ? ft_outer_judge(&o, false, &rs) : 1;
+	if (input) {
+		o.in = dev_get_by_index_rcu(&init_net, tunnel->lower_ifindex);
+		rc = o.in ? ft_outer_judge(&o, false, &rs) : 1;
+	} else {
+		o.in = dev_get_by_index_rcu(&init_net, tunnel->ifindex);
+		o.out = dev_get_by_index_rcu(&init_net, tunnel->lower_ifindex);
+		rc = o.in && o.out ? ft_outer_judge(&o, false, &rs) : 1;
+	}
 	clear = !rc;
 	if (rc == -EAGAIN) {
 		clear = installed && c && c->clear &&
@@ -512,6 +626,7 @@ bool ft_tunnel_outer_clear(const struct cdx_ft_tunnel *tunnel, bool installed)
 		*c = (struct ft_tunnel_outer){
 			.family = tunnel->family,
 			.proto = tunnel->proto,
+			.input = input,
 			.local = tunnel->local,
 			.remote = tunnel->remote,
 			.ifindex = tunnel->ifindex,
@@ -531,10 +646,30 @@ out:
 	return clear;
 }
 
+/* Whether the outer packets `tunnel` inserts would pass the router's output
+ * and postrouting hooks untouched, as a direction through it carries them in
+ * hardware: asked by admission, and with `installed` by the recheck of a
+ * direction the hardware carries, which a ruleset that moved under every walk
+ * leaves installed while the tunnel's last answer cleared it within
+ * FT_TUNNEL_OUTER_KEEP. Process context; sleeps. */
+bool ft_tunnel_outer_clear(const struct cdx_ft_tunnel *tunnel, bool installed)
+{
+	return ft_tunnel_outer_judged(tunnel, false, installed);
+}
+
+/* Whether the outer packets `tunnel` strips would pass the router's
+ * prerouting and input hooks untouched, as a direction through it takes them
+ * in in hardware: asked as ft_tunnel_outer_clear() is. */
+bool ft_tunnel_received_clear(const struct cdx_ft_tunnel *tunnel, bool installed)
+{
+	return ft_tunnel_outer_judged(tunnel, true, installed);
+}
+
 /* A counter pass found packets of a direction through `tunnel`: its outer
  * conntrack entry's timeout pushed out, as they would have pushed it in
- * software, at most once a FT_OUTER_REJUDGE while the tunnel's answer is
- * kept. Process context; sleeps. */
+ * software, at most once a FT_OUTER_REJUDGE while an answer for the tunnel
+ * is kept, either way: inserted or stripped, they are the one entry's.
+ * Process context; sleeps. */
 void ft_tunnel_outer_used(const struct cdx_ft_tunnel *tunnel)
 {
 	struct nft_probe_conntrack ct;
@@ -544,9 +679,9 @@ void ft_tunnel_outer_used(const struct cdx_ft_tunnel *tunnel)
 	might_sleep();
 	if (!tunnel->present)
 		return;
-	ft_tunnel_outer_of(tunnel, &o);
+	ft_tunnel_outer_of(tunnel, false, &o);
 	mutex_lock(&ft_tunnel_outer_lock);
-	c = ft_tunnel_outer_find(tunnel);
+	c = ft_tunnel_outer_find(tunnel, false) ?: ft_tunnel_outer_find(tunnel, true);
 	if (!c || !time_before(jiffies, c->refreshed + FT_OUTER_REJUDGE)) {
 		rcu_read_lock();
 		ft_outer_conntrack(&o, true, &ct);
@@ -558,11 +693,11 @@ void ft_tunnel_outer_used(const struct cdx_ft_tunnel *tunnel)
 }
 
 /* Unload: no pass from here on, nothing kept, and cdx keeps the seal off every
- * header -- it outlives this module. Asking for a pass stops first: cdx's
- * seal would call into this text. */
+ * header -- it outlives this module. Asking for a pass or a judgement stops
+ * first: cdx's seal and steers would call into this text. */
 void ft_outer_exit(void)
 {
-	cdx_wg_outer_judge_on(NULL);
+	cdx_wg_outer_judge_on(NULL, NULL);
 	disable_delayed_work_sync(&ft_wg_outer_work);
 	cdx_wg_outer_forget();
 	mutex_lock(&ft_tunnel_outer_lock);

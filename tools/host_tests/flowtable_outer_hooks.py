@@ -15,6 +15,14 @@ the rules say. For WireGuard it judges every header cdx noted, and gives cdx
 the answer with the ruleset it holds under; for a tunnel, admission and the
 recheck of an installed direction ask it, and the answer is kept per tunnel
 for as long as its ruleset stands and HZ at most.
+
+The other way is the mirror (A498): a WireGuard peer's datagrams, which cdx
+steers from the port straight to WireGuard, and a tunnel remote's outer
+packets, whose header the classifier strips, cross prerouting and input in
+software. The same walks are asked of them as an input stream -- arriving on
+the port, no output, later packets of the same outer entry, the reply way
+round when the router opened it -- with BPF programs looked for at those two
+hooks, and their answers kept apart from the sent packets'.
 """
 
 import os
@@ -75,9 +83,17 @@ def test_admission_and_the_recheck_ask_of_a_tunnel():
     parse = core[core.index("static int ft_parse("):core.index("static bool ft_same_key(")]
     assert re.search(r"if \(!ft_tunnel_outer_clear\(&out->out_tunnel, false\)\) \{\s*"
                      r"ft_outer_refused\+\+;", parse)
+    # The strip's outer packets, at prerouting and input (A498), asked of a
+    # strip and of the insert whose sibling it is; flowtable.c proves the
+    # refusals and the retirements.
+    assert re.search(r"if \(!ft_tunnel_received_clear\(&out->in_tunnel, false\) \|\|\s*"
+                     r"!ft_tunnel_received_clear\(&out->out_tunnel, false\)\) \{\s*"
+                     r"ft_outer_refused\+\+;", parse)
     start = core.index("static bool ft_entry_bounded(")
     bounded = core[start:core.index("static int ft_delta_read(", start)]
-    assert re.search(r"if \(!ft_tunnel_outer_clear\(&entry->rule\.out_tunnel, true\)\) \{\s*"
+    assert re.search(r"if \(!ft_tunnel_outer_clear\(&entry->rule\.out_tunnel, true\) \|\|\s*"
+                     r"!ft_tunnel_received_clear\(&entry->rule\.in_tunnel, true\) \|\|\s*"
+                     r"!ft_tunnel_received_clear\(&entry->rule\.out_tunnel, true\)\) \{\s*"
                      r"ft_owner_invalidate\(entry->owner, &ft_outer_invalidations\);", bounded)
     wg = _code(ROOT / "cdx/ask_flowtable_wg.c")
     assert wg.count("ft_wg_outer_kick();") == 2

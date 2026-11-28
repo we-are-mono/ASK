@@ -2,9 +2,10 @@
 
 Every outer tuple the seal reports becomes a policer-less, enqueue-only
 classifier entry on the WAN port -- a "steer" -- that hands the peer's
-datagrams straight to WireGuard, past the exception policer
-(CDX_EXPT_ETH_RATELIMIT), PREROUTING/INPUT, conntrack and rp_filter
-(cdx/cdx_wg.c). A changed listen port, a roamed endpoint or a removed peer
+datagrams straight to WireGuard (cdx/cdx_wg.c), past the exception policer
+(CDX_EXPT_ETH_RATELIMIT) and the IP stack: routing, conntrack, and
+PREROUTING/INPUT where those are said to let the peer's packets through
+(A498, flowtable_wireguard_hooks.py). A changed listen port, a roamed endpoint or a removed peer
 raises no netdev event, and a steer that went only with its device's
 registration kept its unpoliced path to WireGuard after the endpoint, peer and
 firewall decision that justified it (A474). cdx now asks WireGuard every
