@@ -53,6 +53,12 @@ of an update, and the hardware SA carries the ports and was addressed by
 a route looked up with the mark, so deleting and adding the state is
 what programs new ones.
 
+A frame whose state is no longer valid, on a bundle cached before the
+state was deleted, is dropped before anything is done for it and
+counted as XfrmOutStateInvalid, as the software transform drops it:
+neither way on to SEC checks the state again, and the driver would hand
+it to a hardware SA context it may already have torn down.
+
 A state with a handle is received through SEC and nothing else: SEC
 keeps its anti-replay window, and xfrm's copy of it is refreshed from
 SEC but never written back. xfrm_input() hands its ESP to the driver,
@@ -86,18 +92,18 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
  drivers/crypto/caam/pdb.h |  12 +-
  include/net/netns/xfrm.h  |   3 +
- include/net/xfrm.h        |  21 ++++
+ include/net/xfrm.h        |  21 +++
  net/ipv4/Kconfig          |   6 +
  net/ipv4/ip_output.c      |  24 +++-
  net/ipv6/Kconfig          |   6 +
- net/ipv6/ip6_output.c     |  21 +++-
+ net/ipv6/ip6_output.c     |  21 ++-
  net/ipv6/output_core.c    |   8 ++
  net/xfrm/xfrm_device.c    |  45 ++++++-
- net/xfrm/xfrm_input.c     |  41 +++++++
- net/xfrm/xfrm_output.c    | 248 ++++++++++++++++++++++++++++++++++++++
- net/xfrm/xfrm_state.c     | 202 +++++++++++++++++++++++++++++++
- net/xfrm/xfrm_user.c      |  27 +++++
- 13 files changed, 651 insertions(+), 13 deletions(-)
+ net/xfrm/xfrm_input.c     |  41 ++++++
+ net/xfrm/xfrm_output.c    | 262 ++++++++++++++++++++++++++++++++++++++
+ net/xfrm/xfrm_state.c     | 202 +++++++++++++++++++++++++++++
+ net/xfrm/xfrm_user.c      |  27 ++++
+ 13 files changed, 665 insertions(+), 13 deletions(-)
 
 diff --git a/drivers/crypto/caam/pdb.h b/drivers/crypto/caam/pdb.h
 index 4b1bcf53f7ac8..1669e0d267e35 100644
@@ -499,7 +505,7 @@ index 58c153af6fcc6..0584b9a837cf6 100644
  			XFRM_INC_STATS(net, LINUX_MIB_XFRMINSTATEMISMATCH);
  			goto drop_unlock;
 diff --git a/net/xfrm/xfrm_output.c b/net/xfrm/xfrm_output.c
-index 262eea7bdea30..2d63b9f4b4f25 100644
+index 262eea7bdea30..98a6038c325e5 100644
 --- a/net/xfrm/xfrm_output.c
 +++ b/net/xfrm/xfrm_output.c
 @@ -644,6 +644,102 @@ static int xfrm_dev_direct_output(struct sock *sk, struct xfrm_state *x,
@@ -733,7 +739,7 @@ index 262eea7bdea30..2d63b9f4b4f25 100644
  int xfrm_output(struct sock *sk, struct sk_buff *skb)
  {
  	struct net *net = dev_net(skb_dst(skb)->dev);
-@@ -767,6 +984,37 @@ int xfrm_output(struct sock *sk, struct sk_buff *skb)
+@@ -767,6 +984,51 @@ int xfrm_output(struct sock *sk, struct sk_buff *skb)
  			return -EHOSTUNREACH;
  		}
  
@@ -748,6 +754,20 @@ index 262eea7bdea30..2d63b9f4b4f25 100644
 +		 * backs this up for a frame sent elsewhere after this point.
 +		 */
 +		{
++			/* Neither way on to SEC checks the state again:
++			 * xfrm_output_one() skips a packet-offloaded state's
++			 * checks, and tunnel mode goes straight to the device.
++			 * A frame on a bundle cached before its state was
++			 * deleted would be handed to a hardware SA context the
++			 * driver may already have torn down (or reused), so it
++			 * is refused here, as the software transform refuses
++			 * it, before anything is done for it. */
++			if (unlikely(READ_ONCE(x->km.state) != XFRM_STATE_VALID)) {
++				XFRM_INC_STATS(net, LINUX_MIB_XFRMOUTSTATEINVALID);
++				kfree_skb(skb);
++				return -EINVAL;
++			}
++
 +			/* The driver hands SEC the frame with the first state
 +			 * of its sec_path and nothing else, so a bundle of more
 +			 * than one transform would leave with one applied. */
