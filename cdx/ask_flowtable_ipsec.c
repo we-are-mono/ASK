@@ -780,7 +780,7 @@ DECLARE_WORK(ft_ipsec_follow, ft_ipsec_follow_work);
 static void ft_ipsec_mark(struct ft_ipsec_watch *watch)
 {
 	watch->stale = true;
-	schedule_work(&ft_ipsec_follow);
+	queue_work(cdx_ctl_wq, &ft_ipsec_follow);
 }
 
 /* Find a watch by the identity it was created with, never by its address.
@@ -2318,7 +2318,7 @@ static void ft_ipsec_stats_work(struct work_struct *work)
 	cdx_ft_end();
 	if (more) {
 		ft_ipsec_sample_paths();
-		schedule_delayed_work(&ft_ipsec_stats, FT_IPSEC_STATS_PERIOD);
+		queue_delayed_work(cdx_ctl_wq, &ft_ipsec_stats, FT_IPSEC_STATS_PERIOD);
 	}
 }
 
@@ -2671,7 +2671,7 @@ static int ft_xdo_state_add(CDX_XDO_DEV(dev) struct xfrm_state *x,
 	spin_unlock_bh(&ft_ipsec_retired_lock);
 	/* Nothing if the accounting pass is already queued, and otherwise the
 	 * start of it: the pass stops itself once no SA is owned. */
-	schedule_delayed_work(&ft_ipsec_stats, FT_IPSEC_STATS_PERIOD);
+	queue_delayed_work(cdx_ctl_wq, &ft_ipsec_stats, FT_IPSEC_STATS_PERIOD);
 	/* The opaque owner, not the sixteen-bit handle: it identifies this SA
 	 * for as long as it lives, whereas a handle becomes reusable the
 	 * moment the SA is deleted. cdx_ipsec_sa_handle() still answers for
@@ -2986,7 +2986,7 @@ static void ft_ipsec_follow_work(struct work_struct *work)
 			 * the peer resolved waits for an event, as before. */
 			if (!resolved && listed &&
 			    ft_ipsec_peer_resolved(dev, family, &local, &peer, &route))
-				schedule_work(&ft_ipsec_follow);
+				queue_work(cdx_ctl_wq, &ft_ipsec_follow);
 			if (!reported && family == AF_INET6)
 				netdev_warn(dev,
 					    "cdx: IPsec SA to %pI6c could not follow its peer (%d); its tunnel keeps emitting to %pM\n",
@@ -3034,7 +3034,7 @@ static void ft_xdo_state_delete(CDX_XDO_DEV(dev) struct xfrm_state *x)
 		atomic_dec(&ft_ipsec_retiring);
 		return;
 	}
-	schedule_work(&ft_ipsec_retire);
+	queue_work(cdx_ctl_wq, &ft_ipsec_retire);
 }
 
 /* Nothing left to do: delete has already queued the hardware retirement, and

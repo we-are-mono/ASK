@@ -430,7 +430,7 @@ void ft_invalidate_work(struct work_struct *work)
 	if (cdx_ft_recover()) {
 		cdx_ft_end();
 		if (!READ_ONCE(ft_stopping))
-			schedule_delayed_work(&ft_work, HZ);
+			queue_delayed_work(cdx_ctl_wq, &ft_work, HZ);
 		return;
 	}
 	list_for_each_entry(binding, &ft_bindings, list) {
@@ -630,7 +630,7 @@ static void ft_port_stopped(struct net_device *dev)
 	} else {
 		ft_stopped_all = true;
 	}
-	schedule_work(&ft_stopped_work);
+	queue_work(cdx_ctl_wq, &ft_stopped_work);
 out:
 	spin_unlock_bh(&ft_stopped_lock);
 }
@@ -1726,7 +1726,7 @@ static int ft_egress_drain(struct net_device *dev)
 	 * that would retry it; so ask for a pass and wait for it rather than
 	 * for one that nothing may be running. */
 	if (ft_ipsec_rebuild_pending(dev)) {
-		schedule_work(&ft_ipsec_follow);
+		queue_work(cdx_ctl_wq, &ft_ipsec_follow);
 		flush_work(&ft_ipsec_follow);
 		if (ft_ipsec_rebuild_pending(dev))
 			return -EAGAIN;
@@ -1787,8 +1787,8 @@ static void ft_egress_restarted(void)
 	ft_mc_kick_all();
 	ft_mr_kick();
 	ft_ipsec_all_moved();
-	schedule_work(&ft_ipsec_follow);
-	schedule_delayed_work(&ft_rearm_work, 0);
+	queue_work(cdx_ctl_wq, &ft_ipsec_follow);
+	queue_delayed_work(cdx_ctl_wq, &ft_rearm_work, 0);
 }
 
 const struct cdx_ft_egress_ops ft_egress_ops = {

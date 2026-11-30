@@ -352,7 +352,7 @@ static bool ft_xlat_retire(struct ft_xlat_owner *o)
 	if (list_empty(&o->retiring))
 		list_add_tail(&o->retiring, &ft_xlat_retiring);
 	if (!ft_xlat_closing)
-		mod_delayed_work(system_unbound_wq, &ft_xlat_work, 0);
+		mod_delayed_work(cdx_ctl_wq, &ft_xlat_work, 0);
 	return marked;
 }
 
@@ -606,7 +606,7 @@ bool ask_xlat_offer(const struct ask_xlat_flow *flow)
 	ft_xlat_offers++;
 	/* Queued under the lock unregistration closes the queue under, so
 	 * nothing queues the worker once that has cancelled it. */
-	mod_delayed_work(system_unbound_wq, &ft_xlat_work, 0);
+	mod_delayed_work(cdx_ctl_wq, &ft_xlat_work, 0);
 out:
 	spin_unlock_bh(&ft_xlat_lock);
 	return queued;
@@ -1235,7 +1235,7 @@ static void ft_xlat_workfn(struct work_struct *work)
 	spin_lock_bh(&ft_xlat_lock);
 	ft_xlat_ninflight = 0;
 	if (!ft_xlat_closing && (more || retry || retiring))
-		mod_delayed_work(system_unbound_wq, &ft_xlat_work, retry ? FT_XLAT_RETRY : 0);
+		mod_delayed_work(cdx_ctl_wq, &ft_xlat_work, retry ? FT_XLAT_RETRY : 0);
 	spin_unlock_bh(&ft_xlat_lock);
 	cdx_ft_end();
 }

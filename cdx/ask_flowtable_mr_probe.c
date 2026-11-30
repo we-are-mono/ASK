@@ -171,7 +171,7 @@ static void ft_mr_confirm_seen(u8 family, const union nf_inet_addr *src,
 	 * judged by rules confirmations are not armed for, and the worker has
 	 * to re-arm them. */
 	if (!ft_mr_ruleset_current()) {
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 		return;
 	}
 	/* One MFC entry per (S,G) in the table this learner reads, so one
@@ -193,7 +193,7 @@ static void ft_mr_confirm_seen(u8 family, const union nf_inet_addr *src,
 				break;
 			if (ft_mr_watch_complete(w)) {
 				WRITE_ONCE(w->news, true);
-				schedule_work(&ft_mr_work);
+				queue_work(cdx_ctl_wq, &ft_mr_work);
 			}
 			break;
 		}
@@ -952,7 +952,7 @@ enum ft_mr_state ft_mr_admit(struct ft_mr_group *g,
 	/* A commit since the pass began: confirmations are not good for it,
 	 * and the next pass re-arms them. */
 	if (!ft_mr_ruleset_current()) {
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 		return FT_MR_UNCONFIRMED;
 	}
 	if (!g->watch || !READ_ONCE(ft_mr_gen_open) ||
@@ -990,7 +990,7 @@ static void ft_mr_ruleset_fn(struct work_struct *work)
 		ft_mr_kick();
 	if (!ft_mr_ruleset_current() || !READ_ONCE(ft_mr_gen_open) ||
 	    nf_xt_seq(&init_net) != READ_ONCE(ft_mr_xt_seen))
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 	if (READ_ONCE(ft_mr_count))
-		schedule_delayed_work(&ft_mr_ruleset, FT_MR_RULESET_INTERVAL);
+		queue_delayed_work(cdx_ctl_wq, &ft_mr_ruleset, FT_MR_RULESET_INTERVAL);
 }

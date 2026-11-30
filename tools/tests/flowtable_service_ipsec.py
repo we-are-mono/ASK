@@ -187,7 +187,17 @@ async def test_sa_recovery(ipsec_service, direction, allocation_failure):
             balanced(after, initial["errors"])
             unchanged(initial, after, [0, 1], flows)
             assert after["rearms"] == initial["rearms"]
-            assert (after["installs"], after["deletes"]) == (before["installs"] + 4, before["deletes"] + 4)
+            # The SA's four directions out and back in. An offer that finds
+            # RTNL held -- the tc sample, for one, takes it every second --
+            # is busy, and for a flow software does not offer again, as an XFRM
+            # policy keeps these, retires its generation so fresh traffic
+            # retries both directions (ft_rule_callback()): an installed
+            # sibling goes, and both come back. That is one install and one
+            # delete more for each busy offer at most, and nothing else may
+            # cycle them.
+            churned = after["installs"] - before["installs"] - 4
+            assert after["deletes"] - before["deletes"] - 4 == churned and \
+                0 <= churned <= after["busy"] - before["busy"], (before, after)
             # The hardware proof's identities held for its whole burst, longer
             # than a health-check period: nothing reapplied the policy since.
             assert await attempts(r) == initial_attempts

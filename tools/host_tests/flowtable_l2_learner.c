@@ -275,11 +275,13 @@ struct delayed_work {
     unsigned long delay;
 };
 #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .fn = f }
-static int system_wq_;
-#define system_wq (&system_wq_)
+/* cdx's control queue, the only one the learner's worker may go on. */
+static int cdx_ctl_wq_;
+#define cdx_ctl_wq (&cdx_ctl_wq_)
 static unsigned long kicks;
 static inline bool mod_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
 {
+    assert(wq == cdx_ctl_wq);
     w->queued = true;
     w->delay = delay;
     kicks++;

@@ -573,9 +573,10 @@ hands cdx the answer with the ruleset it holds under: nftables' commit
 counter, x_tables' change count and the four hook lists (prerouting, input,
 output, postrouting), which the seal compares with the live ones per frame.
 A declined frame takes the device's own transmit (`cdx_wg_seal_slow()`). That
-worker is unbound work, which a saturating download kept from running for
-seconds at a time (passes 1 to 5 s apart, once 30 s), every answer in use
-running out meanwhile, so a frame does not wait on it: one whose answer stands
+worker is process context: under a saturating download its passes started up
+to 3.2 s late as nice-0 work on the shared unbound queue and 2.2 s late on
+cdx's control queue (below), while an answer lasts three seconds, so a frame
+does not wait on it: one whose answer stands
 no more -- a header just noted, a commit, its age -- or is half its three
 seconds old judges its header itself, from softirq (`cdx_wg_outer_rejudge()`),
 one frame a header at most every 20 ms, and goes by what it found; the frames
@@ -597,11 +598,12 @@ retires the direction -- `stats_ms` later at most, a second by default and up
 to half the flowtable timeout (fifteen seconds at the default thirty) if
 raised; with `stats_ms` at 0, until Netfilter's own counter request for the
 flow, every three or four seconds at the default timeout. Those bounds hold
-only while the counter pass runs on time: it is unbound work
-(`ft_stats_work`), and under a load that starves unbound work -- a saturating
-WireGuard download kept such work from running for seconds at a time, once
-for thirty -- the window lasts until the pass actually runs (A504). Nothing
-tells the adapter of a commit, so no pass can be asked for on one. A commit
+only while the counter pass runs on time (`ft_stats_work`): under a
+saturating WireGuard download it started up to 2.7 s late as nice-0 work on
+the shared unbound queue (A504), and 1.5 s late on cdx's control queue, at
+high priority (below), the share of the CPU softirq leaves to process context
+(A506). Nothing tells the
+adapter of a commit, so no pass can be asked for on one. A commit
 under every walk of a recheck keeps the direction for that pass while the
 tunnel's last answer, one that cleared it, is under five seconds old. So in a
 stream of commits that never lets a walk finish, a drop rule committed among
@@ -661,9 +663,10 @@ saw a reply, its mark, a translation or a helper -- that `ct state` and `ct
 mark` rules read, and the device names (`iifname`/`oifname`) rules match --
 the port's, and on the way out the WireGuard device's -- which a rename
 changes without a commit. Renewing it cannot be left to the adapter's worker:
-a saturating download starved that unbound work item,
-and the tick, for up to 30 s, every answer in use running out meanwhile and
-its frames sent the port's way. So a steered frame, as a sealed one does,
+under a saturating download its passes started up to 3.2 s late on the shared
+unbound queue and 2.2 s late on cdx's control queue, and the tick's 2.6 s and
+1.5 s, past an answer's life, its frames then sent the port's way. So a
+steered frame, as a sealed one does,
 judges its own header, there and then from softirq (`cdx_wg_outer_rejudge()`),
 when the answer it found stands no more -- a commit, its age -- or is half its
 life old: one frame a header, at most once every 20 ms, the rest going by the
@@ -684,8 +687,9 @@ A strip is refused at admission and retired by the recheck on every offer and
 counter pass (`outer_refused`, `outer_invalidations`), exactly as an insert
 is, its answer kept apart from the insert's -- and with the insert's window: a
 rule committed against a strip's outer packets is taken in past until the
-next counter pass, `stats_ms` later at most while that pass runs on time, and
-as late as it actually runs under a load that starves unbound work (A504).
+next counter pass, `stats_ms` later at most while that pass runs on time;
+under a saturating download it started up to 1.5 s late on cdx's control
+queue, 2.7 s on the shared one before (A504, A506).
 The tunnel's insert goes with
 it, refused and retired while the strip is held: nothing offers a strip again
 but its insert's software traffic (`ft_software_reoffers()`), so an insert
@@ -864,6 +868,39 @@ Binding and dependency publication/removal follow this same exclusion. An empty
 binding still watches its device, and installed egress dependencies are watched
 even if that device has no ingress binding. Unrelated devices are ignored.
 
+Every work item that puts the hardware in line with what Linux decided runs on
+cdx's control queue (`cdx_ctl_wq`): all of the adapter's -- offers made again,
+the counter pass and its rechecks, retirement, the learners -- and cdx's
+WireGuard steers and their tick, the restart after an unproven deletion and a
+policer rewrite not yet confirmed. Under a saturating download every CPU is in
+softirq, NAPI's mostly at the exit of the portals' interrupts, on top of
+whatever task they interrupted, and process context gets what that leaves. On
+the kernel's shared queues such work ran at nice 0, sharing that remainder
+with ksoftirqd and every other task on its CPU. Measured with four WireGuard
+tunnels saturating the PERF image (the WQLAT diagnostic: from when an item was
+due to when it started), control items started up to 3.4 s late there, bound
+and unbound workers alike, and no CPU was idle for a moment during any wait
+over a second: the outer worker 3.2 s, the tc sample 3.1 s, the counter pass
+that retires a direction for a new rule 2.7 s (A504), the steers' tick 2.6 s,
+a steer's install 428 ms, its tunnel's frames on the miss path meanwhile
+(A456). The control queue is unbound and `WQ_HIGHPRI` (nice -20), in a pool
+only high-priority unbound queues share: an item takes its CPU at the running
+task's next preemption point. Under the same load the install started at most
+3 ms late, the counter pass, the tick and the tc sample 1.5 s, the outer
+worker 2.2 s: the late ones waited together with no CPU idle and then ran back
+to back on one worker, which is the share softirq leaves, no more (A506).
+Neither lock lends a nice-0 holder of the transaction or RTNL a waiter's
+priority, and a worker the pool adds still comes from kthreadd, at nice 0.
+It has no rescuer: with one, a flush of an item on
+it would wait on the whole queue as lockdep sees it -- the egress drain
+flushes the retirement under RTNL, which the tc sample and the learners take
+on it -- and the invalidation's and the stopped-port sweep's flush of
+Netfilter's own queues would warn. An item that cannot have RTNL or the
+transaction by trying comes back after a while, never at once, or at nice -20
+it would spin on the holder's CPU. Work that only frees, samples counters or
+refills a pool stays on the shared queues (`tools/host_tests/control_queue.py`
+names each file and why).
+
 ## Dependency retirement and recovery
 
 Selective retirement invalidates a shared handle, stopping Linux's cached lookup
@@ -969,10 +1006,10 @@ Wi-Fi VAP's drain. The retirement worker also looks at no more than 256 of
 Linux's deferred deletions a run (`FT_RETIRE_VISIT_BATCH`), going on next run
 where it stopped: after a route change most name entries the walk has already
 retired, which unlink nothing, and one run went through all of them in 1.3 s
-(A402). It queues itself on the unbound workqueue: queued per CPU, it stayed
-on the CPU that first queued it, and where the softirq of traffic the change
-sent to software filled that CPU, each 15 ms batch held the transaction for up
-to a second (A402). A binding's release takes its batches from the binding's
+(A402). It queues itself on cdx's control queue, which is unbound: queued per
+CPU, it stayed on the CPU that first queued it, and where the softirq of
+traffic the change sent to software filled that CPU, each 15 ms batch held the
+transaction for up to a second (A402). A binding's release takes its batches from the binding's
 own list of entries: found by walking every entry instead, past the other
 bindings' still in place, the first of a table's two releases cost the square
 of the table -- three times the second at 10,000 flows. A batch leaves its

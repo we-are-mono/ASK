@@ -500,15 +500,17 @@ static void cdx_ft_let_waiters(void) { assert(!ctrl && !ft_mr_lock); }
 static void dev_hold(struct net_device *d) { d->refs++; }
 static void dev_put(struct net_device *d) { assert(d->refs); d->refs--; }
 static void mr_cache_put(struct mr_mfc *c) { assert(c->refs); c->refs--; }
-static void schedule_work(struct work_struct *w) { w->queued = true; }
-static void schedule_delayed_work(struct work_struct *w, unsigned delay)
-{ w->queued = true; }
+/* cdx's control queue, the only one the learner's work may go on. */
+static int cdx_ctl_wq_storage;
+#define cdx_ctl_wq ((void *)&cdx_ctl_wq_storage)
+static void queue_work(void *wq, struct work_struct *w) { assert(wq == cdx_ctl_wq); w->queued = true; }
+static void queue_delayed_work(void *wq, struct work_struct *w, unsigned long delay)
+{ assert(wq == cdx_ctl_wq); w->queued = true; }
 /* The ruleset poll moved to when a settling ruleset will have settled. */
 static unsigned long ruleset_delay;
-#define system_wq NULL
 static void mod_delayed_work(void *wq, struct work_struct *w, unsigned long delay)
 {
-    assert(w == &ft_mr_ruleset);
+    assert(wq == cdx_ctl_wq && w == &ft_mr_ruleset);
     w->queued = true;
     ruleset_delay = delay;
 }
@@ -526,8 +528,8 @@ static void cancel_work_sync(struct work_struct *w)
     w->queued = false;
     /* A worker already past its stopping check can rearm during the drain. */
     if (simulate_rearm) {
-        schedule_delayed_work(&ft_mr_stats, FT_MR_STATS_INTERVAL);
-        schedule_delayed_work(&ft_mr_ruleset, FT_MR_RULESET_INTERVAL);
+        queue_delayed_work(cdx_ctl_wq, &ft_mr_stats, FT_MR_STATS_INTERVAL);
+        queue_delayed_work(cdx_ctl_wq, &ft_mr_ruleset, FT_MR_RULESET_INTERVAL);
     }
 }
 /* The bridged learner, as the routed worker reaches it: every call takes

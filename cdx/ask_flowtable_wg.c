@@ -36,8 +36,12 @@ static DEFINE_MUTEX(ft_wg_lock);
 static bool ft_wg_stopping;
 unsigned int ft_wg_registered;
 atomic64_t ft_wg_refusals = ATOMIC64_INIT(0);
+/* A pass that could not have RTNL: soon, but not at once. At nice -20 on
+ * cdx's control queue, queued again at once, it would spin on the CPU of the
+ * holder it waits for -- a notifier's caller, which still holds RTNL. */
+#define FT_WG_RETRY	(HZ / 20)
 static void ft_wg_work_fn(struct work_struct *work);
-static DECLARE_WORK(ft_wg_work, ft_wg_work_fn);
+static DECLARE_DELAYED_WORK(ft_wg_work, ft_wg_work_fn);
 
 /* Running, as the backend's queues are only worth building for a device that
  * can take a packet, and a WireGuard device by its link kind. */
@@ -84,7 +88,7 @@ void ft_wg_reconsider(struct net_device *dev)
 out:
 	mutex_unlock(&ft_wg_lock);
 	if (changed)
-		schedule_work(&ft_wg_work);
+		queue_delayed_work(cdx_ctl_wq, &ft_wg_work, 0);
 }
 
 /* The device is going. Nothing may follow the pointer after this returns; the
@@ -107,7 +111,7 @@ void ft_wg_device_gone(struct net_device *dev)
 	}
 	mutex_unlock(&ft_wg_lock);
 	if (changed)
-		schedule_work(&ft_wg_work);
+		queue_delayed_work(cdx_ctl_wq, &ft_wg_work, 0);
 }
 
 /* Take every entry that forwards through @dev out of hardware before its
@@ -232,7 +236,7 @@ static void ft_wg_work_fn(struct work_struct *work)
 				ft_wg_unclaim(claimed, wdev);
 				mutex_unlock(&ft_wg_lock);
 			}
-			schedule_work(&ft_wg_work);
+			queue_delayed_work(cdx_ctl_wq, &ft_wg_work, FT_WG_RETRY);
 			return;
 		}
 
@@ -331,7 +335,7 @@ void ft_wg_exit(void)
 	mutex_lock(&ft_wg_lock);
 	ft_wg_stopping = true;
 	mutex_unlock(&ft_wg_lock);
-	cancel_work_sync(&ft_wg_work);
+	cancel_delayed_work_sync(&ft_wg_work);
 
 	list_for_each_entry_safe(w, tmp, &ft_wg_watches, list) {
 		if (w->wdev) {

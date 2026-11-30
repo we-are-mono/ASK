@@ -602,9 +602,10 @@ static int (__rcu *cdx_wg_outer_judge_now)(const struct cdx_wg_outer *o, bool re
 /* The age past which a frame judges the answer it goes by again itself
  * (cdx_wg_outer_rejudge()): half of CDX_WG_OUTER_TTL. The adapter's worker
  * gives an answer again once it is a second old, so while the worker keeps
- * its pace no frame walks. It does not keep it under every load: a saturating
- * download kept that unbound worker from running for up to thirty seconds,
- * every answer running out in use meanwhile and its frames declined. The
+ * its pace no frame walks. It does not keep it under every load: under a
+ * saturating download its passes started up to 3.2 s late at nice 0 on the
+ * shared unbound queue and 2.2 s late at nice -20 on cdx's control queue
+ * (cdx_ctl_wq), while an answer rejudged at a second lasts three. The
  * frames that go by an answer renew it instead, well before it runs out --
  * one walk a header every CDX_WG_OUTER_REFRESH at most. */
 #define CDX_WG_OUTER_REFRESH	(CDX_WG_OUTER_TTL / 2)
@@ -732,8 +733,9 @@ static int cdx_wg_outer_store(unsigned int i, const struct cdx_wg_outer *outer,
 /* Slot `i`'s answer for header `o`, judged by a frame that goes by it: one
  * that stands no more -- a header just noted, a commit, its age -- or one
  * past CDX_WG_OUTER_REFRESH. The adapter's worker cannot be relied on to give
- * it in time, nor the steers' tick, both unbound work a saturating download
- * starves; the frames that need the answer can. One frame a slot judges, at
+ * it in time, nor the steers' tick, both process context, which a saturating
+ * download leaves only what its softirq does not take (cdx_ctl_wq); the
+ * frames that need the answer can. One frame a slot judges, at
  * most once a CDX_WG_OUTER_ASK_GAP, whichever claims it, and decides itself
  * by what it judged; the frames meanwhile, and every frame while no adapter
  * is loaded or the walk gives no answer, go by `r`, the answer they found:
@@ -1223,11 +1225,12 @@ static void cdx_wg_steer_note(struct net_device *wg, const struct wg_fastpath_tx
 	WRITE_ONCE(s->dport, tx->sport);
 	WRITE_ONCE(s->noted, jiffies);
 	smp_store_release(&s->state, CDX_WG_STEER_PENDING);
-	/* Not this CPU's worker: it seals the tunnel, and under load its
-	 * softirq can keep a bound worker from running for as long as it
-	 * lasts, every packet back on the miss path meanwhile (A456, as the
-	 * flow retirement found, A402). */
-	queue_work(system_unbound_wq, &cdx_wg_steer_work);
+	/* On cdx's control queue, at high priority and on whichever CPU has
+	 * room: every packet of the peer's takes the miss path until the
+	 * worker runs, which under a saturating download started up to 428 ms
+	 * late at nice 0 on the shared unbound queue, 3 ms on this one (A456;
+	 * cdx_ctl_wq). */
+	queue_work(cdx_ctl_wq, &cdx_wg_steer_work);
 }
 
 #define cdx_wg_count(q, f)	this_cpu_inc((q)->pc->f)
@@ -1950,8 +1953,10 @@ static int cdx_wg_steer_install(struct cdx_wg_steer *s, struct cdx_wg_dev *w,
  * where packets arrive instead of handing them to a worker on another, equally
  * busy CPU (wg_fastpath_rx_inline()). Only a tunnel that delivered since the
  * last tick counts, so an idle one leaves its CPU to the workers. Runs every
- * second while a steer is installed; reads the queues under RCU, as the
- * statistics do. ponytail: one-second hysteresis, no traffic weighting. */
+ * second while a steer is installed, on cdx's control queue: the CPUs it
+ * looks for are those a saturating download keeps in softirq, where the
+ * shared queues' nice-0 work waits longest; reads the queues under RCU, as
+ * the statistics do. ponytail: one-second hysteresis, no traffic weighting. */
 static void cdx_wg_inline_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(cdx_wg_inline_work, cdx_wg_inline_fn);
 
@@ -1986,7 +1991,7 @@ static void cdx_wg_inline_fn(struct work_struct *work)
 	cdx_wg_rx_inline(cpumask_weight(&cpus) >= num_online_cpus());
 	WRITE_ONCE(cdx_wg_raw_auto, cpumask_weight(&cpus) >= 2);
 	if (installed && !READ_ONCE(cdx_wg_stopping))
-		schedule_delayed_work(&cdx_wg_inline_work, HZ);
+		queue_delayed_work(cdx_ctl_wq, &cdx_wg_inline_work, HZ);
 }
 
 /* How long a FAILED slot waits for its next install: a second after its
@@ -2110,7 +2115,7 @@ static void cdx_wg_steer_late(const struct cdx_wg_steer *s)
  * sends on any more is taken out; one the router's prerouting or input hooks
  * could act on is held, and a HELD one installed once they are said not to; a
  * FAILED slot whose wait is over is installed again (the steer section above).
- * On the unbound workqueue for the install worker's reason (A456); and at once
+ * On cdx's control queue for the install worker's reason (A456); and at once
  * on an answer for a peer's packets (cdx_wg_steer_kick()). */
 #define CDX_WG_STEER_TICK	HZ
 static void cdx_wg_steer_tick_fn(struct work_struct *work);
@@ -2119,7 +2124,7 @@ static DECLARE_DELAYED_WORK(cdx_wg_steer_tick, cdx_wg_steer_tick_fn);
 static void cdx_wg_steer_kick(void)
 {
 	if (!READ_ONCE(cdx_wg_stopping))
-		mod_delayed_work(system_unbound_wq, &cdx_wg_steer_tick, 0);
+		mod_delayed_work(cdx_ctl_wq, &cdx_wg_steer_tick, 0);
 }
 
 static void cdx_wg_steer_tick_fn(struct work_struct *work)
@@ -2185,10 +2190,10 @@ static void cdx_wg_steer_tick_fn(struct work_struct *work)
 		installed = true;
 	}
 	if (held && !READ_ONCE(cdx_wg_stopping)) {
-		queue_delayed_work(system_unbound_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);
+		queue_delayed_work(cdx_ctl_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);
 		/* The inline tick runs while a steer is installed. */
 		if (installed)
-			schedule_delayed_work(&cdx_wg_inline_work, HZ);
+			queue_delayed_work(cdx_ctl_wq, &cdx_wg_inline_work, HZ);
 	}
 	cdx_ft_end();
 }
@@ -2255,8 +2260,8 @@ static void cdx_wg_steer_work_fn(struct work_struct *work)
 		cdx_wg_steer_late(s);
 	}
 	if (!READ_ONCE(cdx_wg_stopping)) {
-		schedule_delayed_work(&cdx_wg_inline_work, HZ);
-		queue_delayed_work(system_unbound_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);
+		queue_delayed_work(cdx_ctl_wq, &cdx_wg_inline_work, HZ);
+		queue_delayed_work(cdx_ctl_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);
 	}
 	cdx_ft_end();
 }

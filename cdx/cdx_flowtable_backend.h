@@ -496,6 +496,18 @@ void cdx_ft_assert_not_held(void);
  * waiting for it have had it, up to a bound. Sleeps. */
 void cdx_ft_let_waiters(void);
 
+/* cdx's control queue, for every work item that puts the hardware in line
+ * with what Linux decided: the adapter's, the WireGuard steers', the restart
+ * after an unproven deletion, a policer rewrite (cdx_flowtable_backend.c says
+ * why). Unbound and high priority, without a rescuer. An item on it that
+ * cannot have RTNL or the transaction by trying comes back after a while,
+ * never at once: at nice -20 it would spin on the CPU of the holder it waits
+ * for. Allocated first at cdx's load, destroyed last at its unload; each owner
+ * cancels its own items before. */
+extern struct workqueue_struct *cdx_ctl_wq;
+int cdx_ctl_init(void);
+void cdx_ctl_exit(void);
+
 /* All operations below require a transaction unless explicitly stated.
  * Claim is exclusive. Release requires zero live directions, but CDX keeps any retired hardware
  * storage and its failure latch, which only CDX's own datapath restart clears.

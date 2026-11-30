@@ -110,6 +110,8 @@ static void cdx_module_deinit(void)
 	deinits++;
 }
 static int cdx_check_fman_firmware(void) { return step(); }
+static int cdx_ctl_init(void) { return step(); }
+static void cdx_ctl_exit(void) { }
 static int cdx_init_device(void) { return step(); }
 static int cdx_flowtable_guard_init(void) { return step(); }
 static void cdx_flowtable_guard_exit(void) { }

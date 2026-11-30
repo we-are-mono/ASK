@@ -28,7 +28,7 @@ def test_wifi_adapter(tmp_path):
                source.index("static void ft_wifi_work_fn(struct work_struct *work);")]
         # The work item's forward declaration is the kernel's, not a type.
         + "static void ft_wifi_work_fn(struct work_struct *work);\n"
-        + "static struct work_struct ft_wifi_work;\n"
+        + "static struct delayed_work ft_wifi_work;\n"
         + "\n".join(function(source, name) for name in [
             "ft_wifi_is_vap",
             "ft_wifi_reconsider",

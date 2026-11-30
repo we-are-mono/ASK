@@ -455,7 +455,10 @@ static void mutex_unlock(int *m) { assert(*m); *m = 0; }
 #define spin_unlock mutex_unlock
 #define DEFINE_SPINLOCK(x) int x
 #define DEFINE_MUTEX(x) int x
-static void schedule_work(int *w) { (void)w; works++; }
+/* cdx's control queue, the only one the learner's work may go on. */
+static int cdx_ctl_wq_storage;
+#define cdx_ctl_wq (&cdx_ctl_wq_storage)
+static void queue_work(int *wq, int *w) { assert(wq == cdx_ctl_wq); (void)w; works++; }
 
 /* Whether any byte differs from c. The learner uses it to ask whether a
  * membership named a source at all, which is what tells (S,G) from (*,G). */
@@ -527,8 +530,9 @@ struct cdx_ft_counters;
 static unsigned long jiffies;
 static int ft_mc_refresh;
 static unsigned refresh_rearms;
-static void schedule_delayed_work(int *w, unsigned long delay)
+static void queue_delayed_work(int *wq, int *w, unsigned long delay)
 {
+    assert(wq == cdx_ctl_wq);
     (void)w;
     (void)delay;
     refresh_rearms++;

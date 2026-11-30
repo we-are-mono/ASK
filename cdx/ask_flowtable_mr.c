@@ -247,7 +247,7 @@ void ft_mr_kick(void)
 	if (READ_ONCE(ft_mr_stopping))
 		return;
 	WRITE_ONCE(ft_mr_recheck, true);
-	schedule_work(&ft_mr_work);
+	queue_work(cdx_ctl_wq, &ft_mr_work);
 }
 
 /* ---- the contract's tests, each answerable on its own ------------------ */
@@ -1203,13 +1203,13 @@ int ft_mr_fib_event(unsigned long event, struct fib_notifier_info *info)
 	if (IS_ERR(ev)) {
 		ft_mr_lost_event(info->family == RTNL_FAMILY_IP6MR ?
 				 AF_INET6 : AF_INET);
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 		return NOTIFY_DONE;
 	}
 	spin_lock_bh(&ft_mr_queue_lock);
 	list_add_tail(&ev->list, &ft_mr_queue);
 	spin_unlock_bh(&ft_mr_queue_lock);
-	schedule_work(&ft_mr_work);
+	queue_work(cdx_ctl_wq, &ft_mr_work);
 	return NOTIFY_DONE;
 }
 
@@ -1599,7 +1599,7 @@ void ft_mr_device_gone(struct net_device *dev)
 	}
 	mutex_unlock(&ft_mr_lock);
 	if (changed && !READ_ONCE(ft_mr_stopping))
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 }
 
 /* Whether a group's installed chain may have a listener on `dev`. `listener[]`
@@ -1643,7 +1643,7 @@ static unsigned int ft_mr_egress_mark(const struct net_device *dev)
 		marked++;
 	}
 	if (marked && !ft_mr_stopping)
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 	mutex_unlock(&ft_mr_lock);
 	return marked;
 }
@@ -1700,7 +1700,7 @@ int ft_mr_egress_drain(const struct net_device *dev)
 	mutex_unlock(&ft_mr_lock);
 	cdx_ft_end();
 	if (kick && !READ_ONCE(ft_mr_stopping))
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 	return rc;
 }
 
@@ -1941,7 +1941,7 @@ static void ft_mr_capped_room(void)
 		clear_bit(idx, &ft_mr_capped);
 		set_bit(idx, &ft_mr_resync_pending);
 	}
-	schedule_work(&ft_mr_work);
+	queue_work(cdx_ctl_wq, &ft_mr_work);
 }
 
 static void ft_mr_work_fn(struct work_struct *work)
@@ -2367,7 +2367,7 @@ again:
 
 	/* What the budgets left undecided or unapplied is the next run's. */
 	if ((more || backlog) && !READ_ONCE(ft_mr_stopping))
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 
 	/* The forwarding check exists while a group is watched; the ruleset is
 	 * followed while any group exists, and a settling one is looked at
@@ -2375,23 +2375,23 @@ again:
 	ft_mr_confirm_sync();
 	if (ft_mr_count && !READ_ONCE(ft_mr_stopping)) {
 		if (READ_ONCE(ft_mr_gen_open))
-			schedule_delayed_work(&ft_mr_ruleset,
-					      FT_MR_RULESET_INTERVAL);
+			queue_delayed_work(cdx_ctl_wq, &ft_mr_ruleset,
+					   FT_MR_RULESET_INTERVAL);
 		else
-			mod_delayed_work(system_wq, &ft_mr_ruleset,
+			mod_delayed_work(cdx_ctl_wq, &ft_mr_ruleset,
 					 ft_mr_ruleset_wait());
 		/* A port walk a commit interrupted is asked again a short while
 		 * on, not at once: a commit being prepared can take a while to
 		 * land, and asking in a loop meanwhile would spin the worker. */
 		if (READ_ONCE(ft_mr_probe_again))
-			mod_delayed_work(system_wq, &ft_mr_ruleset,
+			mod_delayed_work(cdx_ctl_wq, &ft_mr_ruleset,
 					 FT_MR_RULESET_APPLYING);
 	}
 	/* And while a family stays capped, which ft_mr_capped_room() may have
 	 * left to a run an interval on. */
 	if ((ft_mr_count || READ_ONCE(ft_mr_resync_pending) ||
 	     READ_ONCE(ft_mr_capped)) && !READ_ONCE(ft_mr_stopping))
-		schedule_delayed_work(&ft_mr_stats, FT_MR_STATS_INTERVAL);
+		queue_delayed_work(cdx_ctl_wq, &ft_mr_stats, FT_MR_STATS_INTERVAL);
 }
 
 /* The periodic half of the counter fold. /proc does the other half on read, so
@@ -2423,8 +2423,8 @@ static void ft_mr_stats_fn(struct work_struct *work)
 	cdx_ft_end();
 	if ((ft_mr_count || READ_ONCE(ft_mr_resync_pending) ||
 	     READ_ONCE(ft_mr_capped)) && !READ_ONCE(ft_mr_stopping)) {
-		schedule_work(&ft_mr_work);
-		schedule_delayed_work(&ft_mr_stats, FT_MR_STATS_INTERVAL);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
+		queue_delayed_work(cdx_ctl_wq, &ft_mr_stats, FT_MR_STATS_INTERVAL);
 	}
 }
 
@@ -2505,13 +2505,13 @@ void ft_mc_switched(void)
 	mutex_lock(&ft_mc_lock);
 	if (!ft_mc_stopping) {
 		WRITE_ONCE(ft_mc_recheck, true);
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 	}
 	mutex_unlock(&ft_mc_lock);
 	mutex_lock(&ft_mr_lock);
 	if (!ft_mr_stopping) {
 		WRITE_ONCE(ft_mr_recheck, true);
-		schedule_work(&ft_mr_work);
+		queue_work(cdx_ctl_wq, &ft_mr_work);
 	}
 	mutex_unlock(&ft_mr_lock);
 }

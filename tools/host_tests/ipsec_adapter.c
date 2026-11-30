@@ -1017,9 +1017,12 @@ static int xfrm_state_check_expire(struct xfrm_state *x)
  * period out, never at once: installs come in bursts. */
 static int ft_ipsec_stats;
 static unsigned stats_scheduled;
-static void schedule_delayed_work(int *work, unsigned long delay)
+/* cdx's control queue, the only one the adapter's work may go on. */
+static int cdx_ctl_wq_storage;
+#define cdx_ctl_wq (&cdx_ctl_wq_storage)
+static void queue_delayed_work(int *wq, int *work, unsigned long delay)
 {
-	assert(work == &ft_ipsec_stats && delay == FT_IPSEC_STATS_PERIOD);
+	assert(wq == cdx_ctl_wq && work == &ft_ipsec_stats && delay == FT_IPSEC_STATS_PERIOD);
 	stats_scheduled++;
 }
 
@@ -1032,8 +1035,9 @@ static void ft_ipsec_retire_sa(u16 handle) { if (handle) retired_handles++; }
 static int ft_ipsec_follow;
 static int ft_ipsec_retire;
 static unsigned works_scheduled, retires_scheduled;
-static void schedule_work(int *work)
+static void queue_work(int *wq, int *work)
 {
+	assert(wq == cdx_ctl_wq);
 	if (work == &ft_ipsec_follow)
 		works_scheduled++;
 	else if (work == &ft_ipsec_retire)

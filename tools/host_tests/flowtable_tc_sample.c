@@ -95,11 +95,12 @@ struct delayed_work {
     unsigned long delay;
 };
 #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .fn = f }
-static int unbound;
-static int *const system_unbound_wq = &unbound;
+/* cdx's control queue, the only one the sampler may go on. */
+static int control;
+static int *const cdx_ctl_wq = &control;
 static bool queue_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
 {
-    assert(wq == system_unbound_wq);
+    assert(wq == cdx_ctl_wq);
     if (w->disabled || w->queued)
         return false;
     w->queued = true;
@@ -108,7 +109,7 @@ static bool queue_delayed_work(int *wq, struct delayed_work *w, unsigned long de
 }
 static bool mod_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
 {
-    assert(wq == system_unbound_wq);
+    assert(wq == cdx_ctl_wq);
     if (w->disabled)
         return false;
     w->queued = true;

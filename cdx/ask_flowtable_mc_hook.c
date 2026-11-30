@@ -237,7 +237,7 @@ static bool ft_mc_record(const struct ft_mc_seen *seen)
 	slot->superseded = false;
 	ft_mc_observed++;
 	recorded = true;
-	schedule_work(&ft_mc_work);
+	queue_work(cdx_ctl_wq, &ft_mc_work);
 out:
 	spin_unlock(&ft_mc_ring_lock);
 	return recorded;

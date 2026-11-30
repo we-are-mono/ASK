@@ -301,9 +301,10 @@ static int ft_outer_judge(const struct ft_outer *o, bool refresh,
  * instead (ft_wg_outer_judge_now()), and installs on that answer; and a
  * frame, sealed or steered, whose answer stands no more, or is half its age,
  * has its header judged there and then, so that an answer in use never waits
- * on this worker, which a saturating download starves. cdx keeps any judge's
- * answer only while the ruleset it was judged under is in force
- * (cdx_wg_outer_store()). An answer for an outer pair with no conntrack
+ * on this worker, which a saturating download leaves only what its softirq
+ * does not take of a CPU, even on cdx's control queue (cdx_ctl_wq). cdx
+ * keeps any judge's answer only while the ruleset it was judged under is in
+ * force (cdx_wg_outer_store()). An answer for an outer pair with no conntrack
  * entry yet holds the header off but is not kept: the router's packets in
  * software make the entry, and the next pass judges it. Once no device is
  * registered, or at unload, cdx forgets every header, which keeps the seal
@@ -375,10 +376,11 @@ static void ft_wg_outer_counted(int rc)
  * that its answer kicks cost a tunnel's first steer some two seconds under a
  * saturating download. And a frame, sealed or steered, whose answer stands no
  * more or is half its age (cdx_wg_outer_rejudge()): under such a load this
- * unbound worker went as long as thirty seconds without a pass, every answer
- * in use running out meanwhile. With `refresh`, the outer conntrack entry is
- * pushed out, as the frames that went past the hooks would have pushed it; a
- * steer's question carries no packet and pushes nothing. Under RCU, from
+ * worker's passes started up to 3.2 s late on the shared unbound queue and
+ * 2.2 s late on cdx's control queue, while an answer lasts three. With
+ * `refresh`, the outer conntrack entry is pushed out, as the frames that went
+ * past the hooks would have pushed it; a steer's question carries no packet
+ * and pushes nothing. Under RCU, from
  * process context with cdx's control mutex held or from softirq; the walks
  * are both made for either (nft_port_dependent(), nf_xt_port_dependent()),
  * and this does not sleep. */
@@ -462,14 +464,14 @@ static void ft_wg_outer_fn(struct work_struct *work)
 		};
 		ft_wg_outer_counted(rc);
 	}
-	queue_delayed_work(system_unbound_wq, &ft_wg_outer_work, FT_WG_OUTER_INTERVAL);
+	queue_delayed_work(cdx_ctl_wq, &ft_wg_outer_work, FT_WG_OUTER_INTERVAL);
 }
 
 /* A WireGuard device was registered: a pass now, and from there on while one
  * is; or a seal declined a frame for want of an answer. Any context. */
 void ft_wg_outer_kick(void)
 {
-	mod_delayed_work(system_unbound_wq, &ft_wg_outer_work, 0);
+	mod_delayed_work(cdx_ctl_wq, &ft_wg_outer_work, 0);
 }
 
 /* Load, once a WireGuard device can register: cdx asks for a pass from here

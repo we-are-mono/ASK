@@ -378,6 +378,12 @@ static int __init cdx_module_init(void)
 		printk(KERN_ERR "%s: Error allocating cdx_info structure\n", __func__);
 		return (-ENOMEM);
 	}
+	/* Before anything that can queue on it; its teardown registered first,
+	 * so it runs last, after every owner has cancelled its own items. */
+	rc = cdx_ctl_init();
+	if (rc)
+		goto exit;
+	register_cdx_deinit_func(cdx_ctl_exit);
 	rc = cdx_init_device();
 	if (rc != 0) {
 		printk("%s::cdx_init_device failed\n", __func__);

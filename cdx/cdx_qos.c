@@ -200,7 +200,7 @@ static int cdx_plcr_commit(t_Handle h_FmPcd, t_FmPcdPlcrProfileParams *params,
 			what, n);
 	sync->dirty = true;
 	if (!cdx_plcr_stopped)
-		queue_delayed_work(system_wq, &cdx_plcr_reconcile,
+		queue_delayed_work(cdx_ctl_wq, &cdx_plcr_reconcile,
 				   msecs_to_jiffies(CDX_PLCR_RETRY_MS));
 	return CDX_PLCR_DEFERRED;
 }

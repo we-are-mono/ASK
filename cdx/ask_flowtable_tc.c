@@ -305,14 +305,14 @@ static void ft_tc_workfn(struct work_struct *work)
 	}
 again:
 	if (ft_tc_wanted())
-		queue_delayed_work(system_unbound_wq, &ft_tc_work, FT_TC_INTERVAL);
+		queue_delayed_work(cdx_ctl_wq, &ft_tc_work, FT_TC_INTERVAL);
 }
 
 /* A binding, or a WireGuard registration, appeared: a sample now, rather than
  * at the next interval, and the passes from there on. Any context. */
 void ft_tc_kick(void)
 {
-	mod_delayed_work(system_unbound_wq, &ft_tc_work, 0);
+	mod_delayed_work(cdx_ctl_wq, &ft_tc_work, 0);
 }
 
 /* Unload, before the learners' own exits: the worker kicks them. Disabled, so

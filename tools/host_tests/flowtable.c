@@ -1242,7 +1242,7 @@ static bool work_queued_invalidate, work_queued_retire, work_queued_rearm, work_
             work_queued_settle;
 /* A rearm asked for at once, as CDX's restart does, rather than retried. */
 static unsigned rearm_kicks;
-static void schedule_delayed_work(int *work, unsigned delay)
+static void delayed_work_queued(int *work, unsigned long delay)
 {
     if (work == &ft_rearm_work && !delay) { rearm_kicks++; work_queued_rearm = true; return; }
     if (work == &ft_rearm_work) { assert(delay == HZ); rearm_retries++; work_queued_rearm = true; return; }
@@ -1253,28 +1253,31 @@ static void schedule_delayed_work(int *work, unsigned delay)
 static unsigned neigh_scheduled, dev_stats_scheduled, stopped_scheduled, follow_scheduled,
                 settle_scheduled;
 static int ft_ipsec_retire, ft_ipsec_follow, ft_ipsec_stats;
-/* The retirement work goes to the unbound workqueue, never to the CPU that
- * queued it, where the softirq load of the traffic it retires could starve it
- * of everything but a sliver of that CPU with the transaction held (A402). */
-static int system_unbound_wq_stub;
-#define system_unbound_wq (&system_unbound_wq_stub)
-static bool queueing_unbound;
-static void schedule_work(int *work);
+/* Every work item of the adapter's goes on cdx's control queue: unbound, so
+ * never kept on the CPU that queued it, where the softirq load of the traffic
+ * the retirement retires could starve it of everything but a sliver of that
+ * CPU with the transaction held (A402), and at high priority, not at nice 0
+ * behind every other task there (A504). */
+static int cdx_ctl_wq_stub;
+#define cdx_ctl_wq (&cdx_ctl_wq_stub)
+static void work_queued(int *work);
 static bool queue_work(int *wq, int *work)
 {
-    assert(wq == system_unbound_wq && work == &ft_retire_work);
-    queueing_unbound = true;
-    schedule_work(work);
-    queueing_unbound = false;
+    assert(wq == cdx_ctl_wq);
+    work_queued(work);
     return true;
 }
-/* The counter pass, queued stats_ms ahead on the unbound workqueue. */
+/* The counter pass, queued stats_ms ahead. */
 static int ft_stats_work;
 static unsigned stats_queued;
 static unsigned long stats_delay;
 static bool queue_delayed_work(int *wq, int *work, unsigned long delay)
 {
-    assert(wq == system_unbound_wq && work == &ft_stats_work);
+    assert(wq == cdx_ctl_wq);
+    if (work != &ft_stats_work) {
+        delayed_work_queued(work, delay);
+        return true;
+    }
     stats_queued++;
     stats_delay = delay;
     return true;
@@ -1290,7 +1293,7 @@ static unsigned xlat_work_kicks;
 static unsigned long xlat_work_delay;
 static bool mod_delayed_work(int *wq, int *work, unsigned long delay)
 {
-    assert(wq == system_unbound_wq && work == &ft_xlat_work);
+    assert(wq == cdx_ctl_wq && work == &ft_xlat_work);
     xlat_work_kicks++;
     xlat_work_delay = delay;
     return true;
@@ -1309,7 +1312,7 @@ static void cdx_ft_let_waiters(void)
     if (turn)
         turn();
 }
-static void schedule_work(int *work)
+static void work_queued(int *work)
 {
     if (work == &ft_mr_work) { mroute_kicks++; return; }
     if (work == &ft_stopped_work) { stopped_scheduled++; return; }
@@ -1321,7 +1324,7 @@ static void schedule_work(int *work)
     }
     assert(work == &ft_retire_work || work == &ft_dev_stats_work);
     if (work == &ft_dev_stats_work) { dev_stats_scheduled++; work_queued_dev_stats = true; }
-    else { assert(queueing_unbound); neigh_scheduled++; work_queued_retire = true; }
+    else { neigh_scheduled++; work_queued_retire = true; }
 }
 /* Which devices native cleanup was asked for, in order, and how many of those
  * calls ran under RTNL -- the stopped-port sweep's are all expected to. */
@@ -11205,9 +11208,9 @@ static void bind_while_loading(void)
         cls.command = FLOW_CLS_REPLACE;
         assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, bound_to(&block, &in)) == 0);
         assert(ft_count == 1 && live_hw == 1);
-        queue_work(system_unbound_wq, &ft_retire_work);
-        schedule_delayed_work(&ft_work, 0);
-        schedule_delayed_work(&ft_rearm_work, HZ);
+        queue_work(cdx_ctl_wq, &ft_retire_work);
+        queue_delayed_work(cdx_ctl_wq, &ft_work, 0);
+        queue_delayed_work(cdx_ctl_wq, &ft_rearm_work, HZ);
     } else if (!registered_qos_class) {
         assert(bind_device_direct(&out, FLOW_BLOCK_BIND) == 0 && ft_bound == 2);
     }

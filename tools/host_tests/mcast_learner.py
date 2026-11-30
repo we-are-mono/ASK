@@ -298,7 +298,7 @@ def test_every_bridge_decision_asks_the_flows_again():
     assert "f->dirty = true;" in function(source, "ft_mc_touch")
     refresh = function(source, "ft_mc_refresh_fn")
     assert "f->dirty = true;" in refresh
-    assert "schedule_work(&ft_mc_work);" in refresh
+    assert "queue_work(cdx_ctl_wq, &ft_mc_work);" in refresh
     # And the refresh runs while any flow exists, installed or not.
     assert "READ_ONCE(ft_mc_flow_count)" in refresh
     assert "READ_ONCE(ft_mc_flow_count)" in function(source, "ft_mc_work_fn")

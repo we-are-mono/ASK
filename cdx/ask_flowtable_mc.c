@@ -210,7 +210,7 @@ void ft_mc_kick_all(void)
 	if (READ_ONCE(ft_mc_stopping))
 		return;
 	WRITE_ONCE(ft_mc_recheck, true);
-	schedule_work(&ft_mc_work);
+	queue_work(cdx_ctl_wq, &ft_mc_work);
 }
 
 static u8 ft_mc_family(const struct br_ip *addr)
@@ -656,7 +656,7 @@ bool ft_mc_route_publish(struct ft_mc_route *r,
 		 * of it recorded while nothing named it has to be recorded
 		 * again. */
 		ft_mc_forget_seen();
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 	}
 	mutex_unlock(&ft_mc_lock);
 	spin_lock_bh(&ft_mc_route_lock);
@@ -697,7 +697,7 @@ bool ft_mc_route_withdraw(struct ft_mc_route *r,
 		}
 	}
 	if (!ft_mc_stopping)
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 	mutex_unlock(&ft_mc_lock);
 	spin_lock_bh(&ft_mc_route_lock);
 	counted = r->stats.packets || r->stats.bytes;
@@ -760,7 +760,7 @@ void ft_mc_taps_publish(const struct ft_mc_tap *taps, unsigned int n,
 		}
 		ft_mc_tap_count = n;
 		ft_mc_taps_overflow = overflow;
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 	}
 	mutex_unlock(&ft_mc_lock);
 }
@@ -1946,7 +1946,7 @@ bool ft_mc_evict_discard(u8 family)
 	/* Its frames reach the CPU again, and one recorded while the entry
 	 * dropped them has to be able to be recorded again. */
 	ft_mc_forget_seen();
-	schedule_work(&ft_mc_work);
+	queue_work(cdx_ctl_wq, &ft_mc_work);
 	mutex_unlock(&ft_mc_lock);
 	cdx_mc_group_del(&hw);
 	dev_put(in);
@@ -2360,10 +2360,10 @@ static void ft_mc_work_fn(struct work_struct *work)
 		ft_mc_hook_sync(false);
 	/* What the hook recorded while this pass drained is the next one's. */
 	if (recorded && !READ_ONCE(ft_mc_stopping))
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 	/* The refresh runs while any flow exists; see ft_mc_refresh_fn(). */
 	if (READ_ONCE(ft_mc_flow_count) && !READ_ONCE(ft_mc_stopping))
-		schedule_delayed_work(&ft_mc_refresh, FT_MC_REFRESH_INTERVAL);
+		queue_delayed_work(cdx_ctl_wq, &ft_mc_refresh, FT_MC_REFRESH_INTERVAL);
 }
 
 /* How far a hardware entry's counters moved from a baseline, or false for a
@@ -2543,8 +2543,8 @@ static void ft_mc_refresh_fn(struct work_struct *work)
 	if (READ_ONCE(ft_mc_stopping))
 		return;
 	if (READ_ONCE(ft_mc_flow_count)) {
-		schedule_work(&ft_mc_work);
-		schedule_delayed_work(&ft_mc_refresh, FT_MC_REFRESH_INTERVAL);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
+		queue_delayed_work(cdx_ctl_wq, &ft_mc_refresh, FT_MC_REFRESH_INTERVAL);
 	}
 }
 
@@ -2599,7 +2599,7 @@ bool ft_mc_swdev_obj(unsigned long event,
 			ft_mc_drop_port(port);
 			mutex_unlock(&ft_mc_lock);
 			if (!READ_ONCE(ft_mc_stopping))
-				schedule_work(&ft_mc_work);
+				queue_work(cdx_ctl_wq, &ft_mc_work);
 		}
 		return false;
 	}
@@ -2622,7 +2622,7 @@ bool ft_mc_swdev_obj(unsigned long event,
 		ft_mc_membership(bridge, port, &mdb->group, adding, host);
 	mutex_unlock(&ft_mc_lock);
 	if (!ft_mc_stopping)
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 	return taken;
 }
 
@@ -2802,7 +2802,7 @@ void ft_mc_device_gone(struct net_device *dev, bool unregistering)
 out:
 	mutex_unlock(&ft_mc_lock);
 	if (changed && !READ_ONCE(ft_mc_stopping))
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 }
 
 /* Mark every flow on the bridge `dev` is, or is a port of, to be asked of the
@@ -2843,7 +2843,7 @@ void ft_mc_bridge_changed(struct net_device *dev)
 	}
 	mutex_unlock(&ft_mc_lock);
 	if (marked && !READ_ONCE(ft_mc_stopping))
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 }
 
 /* A device changed its master: a port joined or left a bridge -- `left`, when
@@ -2882,7 +2882,7 @@ void ft_mc_port_moved(struct net_device *dev, struct net_device *left)
 	}
 	mutex_unlock(&ft_mc_lock);
 	if (marked && !READ_ONCE(ft_mc_stopping))
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 }
 
 /* Whether a flow's installed chain may have a copy on `dev`: a port the bridge
@@ -2925,7 +2925,7 @@ unsigned int ft_mc_egress_mark(const struct net_device *dev)
 		marked++;
 	}
 	if (marked && !ft_mc_stopping)
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 	mutex_unlock(&ft_mc_lock);
 	return marked;
 }
@@ -2974,7 +2974,7 @@ int ft_mc_egress_drain(const struct net_device *dev)
 		f->egress_stale = false;
 	}
 	if (kick && !ft_mc_stopping)
-		schedule_work(&ft_mc_work);
+		queue_work(cdx_ctl_wq, &ft_mc_work);
 	mutex_unlock(&ft_mc_lock);
 	cdx_ft_end();
 	return rc;

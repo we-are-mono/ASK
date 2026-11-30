@@ -102,10 +102,22 @@ static void atomic64_inc(atomic64_t *a) { a->v++; }
 static long long atomic64_read(const atomic64_t *a) { return a->v; }
 
 struct work_struct { int dummy; };
-#define DECLARE_WORK(n, fn) static struct work_struct n
+struct delayed_work { struct work_struct work; };
+#define HZ 250
 static int work_pending;
-static void schedule_work(struct work_struct *w) { (void)w; work_pending++; }
-static void cancel_work_sync(struct work_struct *w) { (void)w; work_pending = 0; }
+/* How long the last queueing asked the worker to wait. */
+static unsigned long work_delay;
+/* cdx's control queue, the only one the adapter's work may go on. */
+static int cdx_ctl_wq_storage;
+#define cdx_ctl_wq (&cdx_ctl_wq_storage)
+static void queue_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
+{
+	assert(wq == cdx_ctl_wq);
+	(void)w;
+	work_pending++;
+	work_delay = delay;
+}
+static void cancel_delayed_work_sync(struct delayed_work *w) { (void)w; work_pending = 0; }
 
 #define GFP_KERNEL 0
 static int alloc_fail;
@@ -628,13 +640,14 @@ static void test_admission_backoff(void)
 
 	admission_fail = 1;
 	reconsider(ap);
-	assert(work_pending);
+	assert(work_pending && !work_delay);
 	work_pending = 0;
 	ft_wifi_work_fn(NULL);
 	/* Nothing registered, and the worker asked to be run again rather than
-	 * dropping the device. */
+	 * dropping the device -- after a while: at once, at nice -20, it would
+	 * spin on the CPU of the RTNL holder it waits for. */
 	assert(vaps_live == 0);
-	assert(work_pending);
+	assert(work_pending && work_delay == FT_WIFI_RETRY);
 	drain();
 	assert(vaps_live == 1);
 

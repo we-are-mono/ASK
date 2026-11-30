@@ -113,7 +113,7 @@ def test_the_fib_handler_only_queues():
         assert forbidden not in body, (
             f"{forbidden} cannot be reached from an atomic chain holding RTNL")
     assert "GFP_ATOMIC" in body, "the only allocation flag available here"
-    assert "schedule_work(&ft_mr_work)" in body, "the worker does the rest"
+    assert "queue_work(cdx_ctl_wq, &ft_mr_work)" in body, "the worker does the rest"
     # And it holds what it queues, because by the time the worker runs the
     # entry may be deleted and the device unregistered.
     assert "mr_cache_hold" in body
@@ -681,10 +681,10 @@ def test_a_group_is_carried_only_where_linux_forwards_it():
     assert "return FT_MR_UNCONFIRMED;" in admit and "ft_mr_watch_complete(g->watch)" in admit
     # A ruleset commit is looked for while any group exists, and a settling
     # ruleset when it will have settled.
-    assert "schedule_delayed_work(&ft_mr_ruleset,\n\t\t\t\t\t      FT_MR_RULESET_INTERVAL)" in worker
-    assert "mod_delayed_work(system_wq, &ft_mr_ruleset,\n\t\t\t\t\t ft_mr_ruleset_wait())" in worker
+    assert "queue_delayed_work(cdx_ctl_wq, &ft_mr_ruleset,\n\t\t\t\t\t   FT_MR_RULESET_INTERVAL)" in worker
+    assert "mod_delayed_work(cdx_ctl_wq, &ft_mr_ruleset,\n\t\t\t\t\t ft_mr_ruleset_wait())" in worker
     poll = function(source, "ft_mr_ruleset_fn")
-    assert "!READ_ONCE(ft_mr_gen_open)" in poll and "schedule_work(&ft_mr_work)" in poll
+    assert "!READ_ONCE(ft_mr_gen_open)" in poll and "queue_work(cdx_ctl_wq, &ft_mr_work)" in poll
 
     # The watch goes with its group, and teardown takes the hook down before
     # the worker and the table go, and again after anything the worker did.

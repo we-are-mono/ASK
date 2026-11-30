@@ -46,8 +46,12 @@ static DEFINE_MUTEX(ft_wifi_lock);
 static bool ft_wifi_stopping;
 unsigned int ft_wifi_registered;
 atomic64_t ft_wifi_refusals = ATOMIC64_INIT(0);
+/* A pass that could not have RTNL: soon, but not at once. At nice -20 on
+ * cdx's control queue, queued again at once, it would spin on the CPU of the
+ * holder it waits for -- a notifier's caller, which still holds RTNL. */
+#define FT_WIFI_RETRY	(HZ / 20)
 static void ft_wifi_work_fn(struct work_struct *work);
-static DECLARE_WORK(ft_wifi_work, ft_wifi_work_fn);
+static DECLARE_DELAYED_WORK(ft_wifi_work, ft_wifi_work_fn);
 
 /* Which netdevs are VAPs, and the reason this is policy rather than mechanism.
  *
@@ -123,7 +127,7 @@ void ft_wifi_reconsider(struct net_device *dev)
 out:
 	mutex_unlock(&ft_wifi_lock);
 	if (changed)
-		schedule_work(&ft_wifi_work);
+		queue_delayed_work(cdx_ctl_wq, &ft_wifi_work, 0);
 }
 
 /* This device's hardware address moved, so what was registered for it no
@@ -144,7 +148,7 @@ void ft_wifi_address_changed(struct net_device *dev)
 	}
 	mutex_unlock(&ft_wifi_lock);
 	if (changed)
-		schedule_work(&ft_wifi_work);
+		queue_delayed_work(cdx_ctl_wq, &ft_wifi_work, 0);
 }
 
 /* The device is going. Nothing may follow the pointer after this returns.
@@ -170,7 +174,7 @@ void ft_wifi_device_gone(struct net_device *dev)
 	}
 	mutex_unlock(&ft_wifi_lock);
 	if (changed)
-		schedule_work(&ft_wifi_work);
+		queue_delayed_work(cdx_ctl_wq, &ft_wifi_work, 0);
 }
 
 /* Take every entry that forwards through @dev's VAP out of hardware before its
@@ -306,7 +310,7 @@ static void ft_wifi_work_fn(struct work_struct *work)
 				ft_wifi_unclaim(claimed, vap);
 				mutex_unlock(&ft_wifi_lock);
 			}
-			schedule_work(&ft_wifi_work);
+			queue_delayed_work(cdx_ctl_wq, &ft_wifi_work, FT_WIFI_RETRY);
 			return;
 		}
 
@@ -397,7 +401,7 @@ void ft_wifi_exit(void)
 	mutex_lock(&ft_wifi_lock);
 	ft_wifi_stopping = true;
 	mutex_unlock(&ft_wifi_lock);
-	cancel_work_sync(&ft_wifi_work);
+	cancel_delayed_work_sync(&ft_wifi_work);
 
 	list_for_each_entry_safe(w, tmp, &ft_wifi_watches, list) {
 		if (w->vap) {

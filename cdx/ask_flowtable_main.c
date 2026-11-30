@@ -1179,7 +1179,7 @@ static int __init ask_flowtable_init(void)
 	 * judged against, and no change to count. */
 	ft_mr_xt_seen = nf_xt_seq(&init_net);
 	smp_store_release(&ft_mr_ready, true);
-	schedule_work(&ft_mr_work);
+	queue_work(cdx_ctl_wq, &ft_mr_work);
 	rc = ft_init_fault(6) ? -ENOMEM : register_nexthop_notifier(&init_net, &ft_nexthop_nb, NULL);
 	if (rc)
 		goto fib;

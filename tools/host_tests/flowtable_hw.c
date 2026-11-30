@@ -905,19 +905,40 @@ struct delayed_work {
     unsigned long delay;
 };
 #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .func = (f) }
-#define system_wq NULL
-static bool schedule_delayed_work(struct delayed_work *dwork, unsigned long delay)
+/* cdx's control queue, which the backend allocates (cdx_ctl_init()) and the
+ * only one the restart may go on: unbound and high priority, no rescuer. */
+struct workqueue_struct { unsigned int flags; int max_active; bool live; };
+enum { WQ_UNBOUND = 1, WQ_HIGHPRI = 2, WQ_MEM_RECLAIM = 4, WQ_SYSFS = 8 };
+static struct workqueue_struct control_queue;
+static struct workqueue_struct *alloc_workqueue(const char *name, unsigned int flags,
+                                                int max_active)
 {
+    assert(!strcmp(name, "cdx_ctl") && !control_queue.live);
+    control_queue = (struct workqueue_struct){ flags, max_active, true };
+    return &control_queue;
+}
+static void destroy_workqueue(struct workqueue_struct *wq)
+{
+    assert(wq == &control_queue && wq->live);
+    wq->live = false;
+}
+extern struct workqueue_struct *cdx_ctl_wq;
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork,
+                               unsigned long delay)
+{
+    assert(wq && wq == cdx_ctl_wq && wq->live);
     if (dwork->queued || dwork->disabled)
         return false;
     dwork->queued = true;
     dwork->delay = delay;
     return true;
 }
-bool mod_delayed_work(void *wq, struct delayed_work *dwork, unsigned long delay)
+bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork,
+                      unsigned long delay)
 {
     bool queued = dwork->queued;
 
+    assert(wq && wq == cdx_ctl_wq && wq->live);
     if (dwork->disabled)
         return false;
     dwork->queued = true;
@@ -2243,6 +2264,12 @@ static void test_session_keys(void)
 
 int main(void)
 {
+    /* What cdx's load does first: the control queue, unbound and high
+     * priority, which everything after may queue on. No rescuer: its
+     * queue-wide flush would close a cycle with RTNL. */
+    assert(cdx_ctl_init() == 0 && cdx_ctl_wq == &control_queue);
+    assert(control_queue.flags == (WQ_UNBOUND | WQ_HIGHPRI | WQ_SYSFS) &&
+           !(control_queue.flags & WQ_MEM_RECLAIM) && control_queue.max_active == 0);
     test_tunnel_keys();
     test_session_keys();
     /* The ports carry the address the rule claims as its source. That is not
@@ -2934,5 +2961,8 @@ int main(void)
         rule.qos = expected_qos = 0;
     }
     test_backend();
+    /* Unload's last step, once every item queued on it has been cancelled. */
+    cdx_ctl_exit();
+    assert(!control_queue.live && !cdx_ctl_wq);
     puts("Flowtable hardware: encoding, consuming delete, allocation-free retirement, deferred settle, barrier retry and quiescence passed");
 }

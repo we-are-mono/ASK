@@ -99,7 +99,7 @@ def test_the_tick_is_armed_and_stopped():
     that arms it, before the inline tick it arms in turn."""
     source = _code(SOURCE.read_text())
     work = function(source, "cdx_wg_steer_work_fn")
-    assert "queue_delayed_work(system_unbound_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);" in work
+    assert "queue_delayed_work(cdx_ctl_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);" in work
     exit_ = function(source, "cdx_wg_steers_exit")
     assert exit_.index("cancel_work_sync(&cdx_wg_steer_work);") < \
         exit_.index("cancel_delayed_work_sync(&cdx_wg_steer_tick);") < \

@@ -266,9 +266,12 @@ static void nf_ct_refresh(struct nf_conn *ct, u32 extra)
 struct delayed_work { int queued; unsigned long delay; bool disabled; };
 struct work_struct { int unused; };
 #define DECLARE_DELAYED_WORK(name, fn)	struct delayed_work name = { 0, 0, false }
-static int *system_unbound_wq;
+/* cdx's control queue, the only one the worker may go on. */
+static int cdx_ctl_wq_storage;
+#define cdx_ctl_wq (&cdx_ctl_wq_storage)
 static bool queue_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
 {
+	assert(wq == cdx_ctl_wq);
 	if (w->disabled)
 		return false;
 	w->queued++;

@@ -130,13 +130,24 @@ static unsigned int nf_xt_seq(const struct net *net) { return net->xt_seq; }
  * once -- and the inline tick. */
 struct work_struct { int unused; };
 struct delayed_work { int unused; };
-static int *system_unbound_wq;
+/* All of them on cdx's control queue: the steers' install and tick at nice 0
+ * on the shared queues went seconds late under a saturating download (A456). */
+static int cdx_ctl_wq_storage;
+#define cdx_ctl_wq (&cdx_ctl_wq_storage)
 static unsigned int queued, ticks_armed, kicks;
 static struct work_struct cdx_wg_steer_work;
 static struct delayed_work cdx_wg_steer_tick, cdx_wg_inline_work;
-static bool queue_work(int *wq, struct work_struct *w) { queued++; return true; }
+static bool queue_work(int *wq, struct work_struct *w)
+{
+	assert(wq == cdx_ctl_wq && w == &cdx_wg_steer_work);
+	queued++;
+	return true;
+}
 static bool queue_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
 {
+	assert(wq == cdx_ctl_wq);
+	if (w == &cdx_wg_inline_work)
+		return true;
 	assert(w == &cdx_wg_steer_tick && delay == HZ);
 	ticks_armed++;
 	return true;
@@ -145,13 +156,8 @@ static bool queue_delayed_work(int *wq, struct delayed_work *w, unsigned long de
  * context may. */
 static bool mod_delayed_work(int *wq, struct delayed_work *w, unsigned long delay)
 {
-	assert(w == &cdx_wg_steer_tick && !delay);
+	assert(wq == cdx_ctl_wq && w == &cdx_wg_steer_tick && !delay);
 	kicks++;
-	return true;
-}
-static bool schedule_delayed_work(struct delayed_work *w, unsigned long delay)
-{
-	assert(w == &cdx_wg_inline_work);
 	return true;
 }
 

@@ -694,7 +694,7 @@ static unsigned int ft_l2_hook(void *priv, struct sk_buff *skb,
 	}
 	spin_unlock_bh(&ft_l2_lock);
 	if (!READ_ONCE(ft_l2_stopping))
-		mod_delayed_work(system_wq, &ft_l2_work, 0);
+		mod_delayed_work(cdx_ctl_wq, &ft_l2_work, 0);
 	return NF_ACCEPT;	/* always: this observes, it never diverts */
 }
 
@@ -789,7 +789,7 @@ static void ft_l2_confirm_record(struct sk_buff *skb, int in_ifindex, int out_if
 	if (!ft_l2_ruleset_same(&now, &ft_l2_ruleset)) {
 		if (!READ_ONCE(ft_l2_stopping) && !test_bit(0, &ft_l2_kicked) &&
 		    !test_and_set_bit(0, &ft_l2_kicked))
-			mod_delayed_work(system_wq, &ft_l2_work, 0);
+			mod_delayed_work(cdx_ctl_wq, &ft_l2_work, 0);
 		return;
 	}
 	c.in_ifindex = in_ifindex;
@@ -1684,9 +1684,9 @@ static void ft_l2_workfn(struct work_struct *work)
 	if (READ_ONCE(ft_l2_stopping))
 		return;
 	if (again || retry || ft_l2_rechecking)
-		mod_delayed_work(system_wq, &ft_l2_work, rtnl && !retry ? 0 : FT_L2_RETRY);
+		mod_delayed_work(cdx_ctl_wq, &ft_l2_work, rtnl && !retry ? 0 : FT_L2_RETRY);
 	else if (!list_empty(&ft_l2_list))
-		mod_delayed_work(system_wq, &ft_l2_work, FT_L2_PASS);
+		mod_delayed_work(cdx_ctl_wq, &ft_l2_work, FT_L2_PASS);
 }
 
 /* ---------------------------------------------------------------- events */
@@ -1708,7 +1708,7 @@ static void ft_l2_mark(bool (*match)(const struct ft_l2_pair *p, const void *arg
 	}
 	spin_unlock_bh(&ft_l2_lock);
 	if (any && !READ_ONCE(ft_l2_stopping))
-		mod_delayed_work(system_wq, &ft_l2_work, 0);
+		mod_delayed_work(cdx_ctl_wq, &ft_l2_work, 0);
 }
 
 /* An FDB entry for either station of a pair moved, aged out or was deleted:
@@ -1750,7 +1750,7 @@ void ft_l2_fdb_event(unsigned long event, const u8 *addr, u16 vid,
 	}
 	spin_unlock_bh(&ft_l2_lock);
 	if (moved && !READ_ONCE(ft_l2_stopping))
-		mod_delayed_work(system_wq, &ft_l2_work, 0);
+		mod_delayed_work(cdx_ctl_wq, &ft_l2_work, 0);
 }
 
 static bool ft_l2_names_dev(const struct ft_l2_pair *p, const void *arg)

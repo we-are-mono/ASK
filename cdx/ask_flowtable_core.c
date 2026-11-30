@@ -149,7 +149,7 @@ void ft_invalidate(void)
 		smp_mb__after_atomic();
 	}
 	if (atomic_cmpxchg(&ft_invalid, 0, 1) == 0 || parked)
-		schedule_delayed_work(&ft_work, 0);
+		queue_delayed_work(cdx_ctl_wq, &ft_work, 0);
 }
 
 static struct cdx_ft_entry *ft_find(const struct cdx_ft_binding *binding,
@@ -172,11 +172,13 @@ static atomic_t ft_retire_scan = ATOMIC_INIT(0);
  * that queued it. Queued per CPU, it went on queueing itself on that CPU, and
  * on one the softirq of traffic sent back to software took up, a batch that
  * ran for 15 ms held the transaction for up to 950 ms (A402). The route and
- * policy notifiers queue it too, for what they note (ft_changes_apply()). */
+ * policy notifiers queue it too, for what they note (ft_changes_apply()), and
+ * so does every recheck that retires a direction: on cdx's control queue, as
+ * all of this adapter's work is (cdx_ctl_wq). */
 void ft_retire_kick(void)
 {
 	if (!READ_ONCE(ft_stopping))
-		queue_work(system_unbound_wq, &ft_retire_work);
+		queue_work(cdx_ctl_wq, &ft_retire_work);
 }
 
 /* After a mark, by whichever call made it: counted once, by the call that
@@ -697,7 +699,7 @@ void ft_dev_stats_gone(const struct net_device *dev)
 		}
 	spin_unlock_bh(&ft_dev_stats_lock);
 	if (reap)
-		schedule_work(&ft_dev_stats_work);
+		queue_work(cdx_ctl_wq, &ft_dev_stats_work);
 }
 
 static void ft_dev_stats_reap(struct work_struct *work)
@@ -3228,13 +3230,16 @@ static unsigned int ft_stats_period_ms(void)
 
 /* A pass, a period from now, unless one is already queued: from each install,
  * and from a change of stats_ms. Unload disables the work, so nothing queued
- * from here outlives the module. */
+ * from here outlives the module. On cdx's control queue: the pass is what
+ * retires a direction a new rule or a moved MTU no longer admits, within
+ * stats_ms only while it keeps its pace, which on the shared queues a
+ * saturating download did not let it (A504; cdx_ctl_wq). */
 void ft_stats_kick(void)
 {
 	unsigned int ms = ft_stats_period_ms();
 
 	if (ms && !READ_ONCE(ft_stopping))
-		queue_delayed_work(system_unbound_wq, &ft_stats_work, msecs_to_jiffies(ms));
+		queue_delayed_work(cdx_ctl_wq, &ft_stats_work, msecs_to_jiffies(ms));
 }
 
 /* The shortest period a pass may be asked for: a full table's pass takes a
@@ -3261,7 +3266,7 @@ static int ft_stats_ms_set(const char *val, const struct kernel_param *kp)
 	if (!ms)
 		cancel_delayed_work(&ft_stats_work);
 	else if (READ_ONCE(ft_ready) && !READ_ONCE(ft_stopping))
-		mod_delayed_work(system_unbound_wq, &ft_stats_work, msecs_to_jiffies(ms));
+		mod_delayed_work(cdx_ctl_wq, &ft_stats_work, msecs_to_jiffies(ms));
 	return 0;
 }
 
@@ -3347,7 +3352,7 @@ static void ft_stats_workfn(struct work_struct *work)
 	} while (more);
 	period = msecs_to_jiffies(ft_stats_period_ms());
 	if (left && period && !READ_ONCE(ft_stopping))
-		queue_delayed_work(system_unbound_wq, &ft_stats_work,
+		queue_delayed_work(cdx_ctl_wq, &ft_stats_work,
 				   time_after(began + period, jiffies) ? began + period - jiffies : 0);
 }
 
@@ -3567,7 +3572,7 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 		if (cdx_ft_owed() >= FT_SETTLE_BOUND || ft_stopping)
 			ft_settle();
 		else if (cdx_ft_owed())
-			schedule_work(&ft_settle_work);
+			queue_work(cdx_ctl_wq, &ft_settle_work);
 		break;
 	case FLOW_CLS_STATS:
 		ft_stats_requests++;
@@ -3646,7 +3651,7 @@ void ft_rearm(void)
 	if (cdx_ft_pending()) {
 		cdx_ft_recover();
 		if (cdx_ft_pending()) {
-			schedule_delayed_work(&ft_rearm_work, HZ);
+			queue_delayed_work(cdx_ctl_wq, &ft_rearm_work, HZ);
 			return;
 		}
 	}
@@ -4002,7 +4007,7 @@ static int ft_block_setup(struct net_device *dev, struct flow_block_offload *bo,
 			 * live. A table created by this transaction is empty. */
 			if (atomic_read(&flowtable->rhashtable.nelems)) {
 				atomic_inc(&ft_invalid_seq);
-				schedule_delayed_work(&ft_work, 0);
+				queue_delayed_work(cdx_ctl_wq, &ft_work, 0);
 			}
 			ft_rearm();
 			if (binding->parked)

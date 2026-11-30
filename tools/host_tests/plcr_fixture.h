@@ -99,14 +99,16 @@ struct work_struct { void (*func)(struct work_struct *); };
 struct delayed_work { struct work_struct work; bool pending; unsigned long delay; };
 #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f) } }
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
-#define system_wq ((void *)0)
+/* cdx's control queue, the only one a policer rewrite may go on. */
+static int cdx_ctl_wq_storage;
+#define cdx_ctl_wq ((void *)&cdx_ctl_wq_storage)
 #define HZ 250
 static inline unsigned long msecs_to_jiffies(unsigned int ms) { return (unsigned long)ms * HZ / 1000; }
 static struct delayed_work *work_queued[8];
 static unsigned work_count, work_running;
 static inline bool queue_delayed_work(void *wq, struct delayed_work *dw, unsigned long delay)
 {
-    (void)wq;
+    assert(wq == cdx_ctl_wq);
     if (dw->pending)
         return false;
     assert(work_count < 8);
