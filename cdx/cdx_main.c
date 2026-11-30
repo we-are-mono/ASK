@@ -231,7 +231,7 @@ static int __init cdx_ctrl_init(struct _cdx_info *cdx_info)
 	rc = cdx_subsys_init();
 	cdx_ft_end();
 	if (!rc)
-		wake_up_process(ctrl->timer_thread);
+		cdx_ctrl_timer_start(ctrl);
 	register_cdx_deinit_func(cdx_ctrl_deinit);
 error:
 	return rc;

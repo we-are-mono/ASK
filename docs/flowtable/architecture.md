@@ -1186,7 +1186,11 @@ including TTL/MTU exceptions, can already have incremented these counters.
 Callbacks use deltas; a backwards sample triggers invalidation rather than
 unsigned underflow. Firmware timestamps use 32-bit CDX jiffies, expanded relative
 to current kernel time; supported idle intervals must stay below half that
-clock's range. Linux owns activity refresh and expiry.
+clock's range. Linux owns activity refresh and expiry. The clock the hardware
+stamps a hit with is a word of MURAM a kernel timer sets every 100 ms
+(`cdx_clock_fn()`): set from CDX's timer thread once it held the transaction,
+it stood still for as long as another holder kept that (seconds, A402, A411),
+and a flow that carried traffic all along read as idle for as long.
 
 Linux asks for the counters once a tenth of the offload timeout has passed
 without the flow being refreshed, and (patch 140) once that long has passed

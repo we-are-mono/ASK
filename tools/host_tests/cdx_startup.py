@@ -71,13 +71,23 @@ def test_cdx_timer_tick_is_a_timed_transaction(tmp_path):
     transaction's entry points, around its handlers and wheel moves alike,
     so flowtable_hold_ms times a tick as it times every other holder: a tick
     that keeps the mutex fails the health probe instead of reading as a free
-    transaction the probe waits behind for ever (A478)."""
+    transaction the probe waits behind for ever (A478). The classifier's
+    clock -- the timestamp the hardware writes into each entry it hits, which
+    says when a flow was last used -- is a timer's, not the tick's: the tick
+    set it only once it held the transaction, which a holder can keep for
+    seconds (A402, A411), every hit meanwhile stamped with the time it last
+    did, so a flow carrying traffic read as idle that long."""
     timer = (ROOT / "cdx/cdx_timer.c").read_text()
-    (tmp_path / "cdx_timer_tick.inc").write_text(function(timer, "cdx_ctrl_timer"))
+    clock = re.search(r"^static void cdx_clock_fn\(struct timer_list \*t\);\n"
+                      r"static DEFINE_TIMER\(cdx_clock, cdx_clock_fn\);\n", timer, re.M)
+    assert clock, "the classifier's clock, a timer of cdx_timer.c's"
+    (tmp_path / "cdx_timer_tick.inc").write_text(
+        clock.group() + function(timer, "cdx_clock_fn") + function(timer, "cdx_ctrl_timer"))
     (tmp_path / "cdx_timer.h").write_text((ROOT / "cdx/cdx_timer.h").read_text())
     binary = tmp_path / "cdx_timer_tick"
     run_process([
         os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
+        "-Wno-unused-parameter",
         "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
         str(Path(__file__).with_name("cdx_timer_tick.c")), "-o", str(binary),
     ], check=True)
@@ -86,6 +96,7 @@ def test_cdx_timer_tick_is_a_timed_transaction(tmp_path):
                               "UBSAN_OPTIONS": "halt_on_error=1"})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "CDX timer ticks held through the transaction: 600" in result.stdout, result.stdout
+    assert "CDX classifier clock kept without the tick: 50 stamps" in result.stdout, result.stdout
 
 
 def bare_control_mutex(path, source):

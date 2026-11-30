@@ -1,6 +1,10 @@
 /* Run the production control timer's tick: it holds CDX's control mutex only
  * through the transaction's entry points, so flowtable_hold_ms times a tick as
- * it times every other holder, and the health probe sees one that keeps it. */
+ * it times every other holder, and the health probe sees one that keeps it.
+ * And the classifier's clock, which a timer keeps without the tick or the
+ * transaction: the tick set it only once it held the transaction, which a
+ * holder can keep for seconds, and every hit meanwhile was stamped with the
+ * time it last did. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -86,11 +90,27 @@ static void schedule_timeout_idle(long period)
     ticks++;
 }
 
+/* The classifier's clock: written by its timer alone, in softirq, holding
+ * nothing -- not by the tick, which holds the transaction. */
+static uint32_t stamped;
 void dpa_update_timestamp(uint32_t ts)
 {
-    (void)ts;
-    assert(cdx_info->ctrl.mutex && timed);
+    assert(!cdx_info->ctrl.mutex && !timed);
+    stamped = ts;
     stamps++;
+}
+
+/* The timer that keeps it: armed again from its own callback, never
+ * deferrable, since a flow the hardware carries whole leaves the CPUs idle. */
+struct timer_list { void (*function)(struct timer_list *); unsigned int flags; unsigned long expires; };
+#define DEFINE_TIMER(name, fn) struct timer_list name = { .function = (fn) }
+static unsigned rearms;
+static int mod_timer(struct timer_list *timer, unsigned long expires)
+{
+    assert(timer->function && !timer->flags);
+    timer->expires = expires;
+    rearms++;
+    return 1;
 }
 
 static void __timer_del(TIMER_ENTRY *timer)
@@ -131,10 +151,22 @@ int main(void)
     hlist_add_head(&far.node, &outer[0]);
     stop_after = OUTER_WHEEL_COUNTER;
     assert(cdx_ctrl_timer(&cdx_info->ctrl) == 0);
-    assert(ticks == stop_after && begins == ticks && ends == ticks && stamps == ticks);
+    assert(ticks == stop_after && begins == ticks && ends == ticks && !stamps);
     assert(!cdx_info->ctrl.mutex && !timed);
     /* The due timer ran at every tick, and the far one came inward once. */
     assert(handled == ticks && moved == ticks + 1);
     printf("CDX timer ticks held through the transaction: %u\n", ticks);
+
+    /* The thread never runs again; the clock goes on, a stamp each period,
+     * each the time it is written, holding nothing. */
+    begins = ends = 0;
+    for (unsigned i = 0; i < 50; i++) {
+        cdx_clock.function(&cdx_clock);
+        assert(stamps == i + 1 && stamped == (uint32_t)jiffies);
+        assert(rearms == i + 1 && cdx_clock.expires == jiffies + INNER_WHEEL_PERIOD);
+        jiffies = cdx_clock.expires;
+    }
+    assert(!begins && !ends);
+    printf("CDX classifier clock kept without the tick: %u stamps\n", stamps);
     return 0;
 }

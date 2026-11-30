@@ -130,6 +130,30 @@ void cdx_timer_add(TIMER_ENTRY *timer, cdx_timer_t period)
 
 void dpa_update_timestamp(uint32_t ts);
 
+/*
+ * The classifier's clock: the external timestamp the hardware writes into
+ * each entry it hits, from which the adapter's counter pass says when a flow
+ * was last used (ft_delta_read()) and Netfilter keeps the flow alive. Kept by
+ * a timer, not by the tick below: the tick set it only once it held the
+ * transaction, behind every caller queued for it, which a holder can keep for
+ * seconds (A402, A411), and it is a thread, waiting for its CPU as any other.
+ * Every hit meanwhile was stamped with the time it last set the clock -- a
+ * flow carrying traffic read as idle that long, and past its flowtable
+ * timeout one would be retired in use. The store is one word of MURAM, set up
+ * with the FMan, and needs no lock; a timer makes it from softirq, waiting on
+ * neither. Not deferrable: a flow the hardware carries whole leaves the CPUs
+ * idle. Armed once the subsystems are up (cdx_ctrl_timer_start()), shut down
+ * with the tick.
+ */
+static void cdx_clock_fn(struct timer_list *t);
+static DEFINE_TIMER(cdx_clock, cdx_clock_fn);
+
+static void cdx_clock_fn(struct timer_list *t)
+{
+	dpa_update_timestamp(JIFFIES32);
+	mod_timer(&cdx_clock, jiffies + INNER_WHEEL_PERIOD);
+}
+
 int cdx_ctrl_timer(void *data)
 {
 	struct _cdx_ctrl *ctrl = data;
@@ -158,8 +182,6 @@ int cdx_ctrl_timer(void *data)
 		 * This thread is process context, free to sleep on it.
 		 */
 		cdx_ft_begin();
-
-		dpa_update_timestamp(JIFFIES32);
 
 		// Process inner wheel.
 		// Note that we will never put a node back onto the same linked list.
@@ -203,10 +225,19 @@ int cdx_ctrl_timer(void *data)
 	return 0;
 }
 
+/* The subsystems are up: the clock from now, and the tick. */
+void cdx_ctrl_timer_start(struct _cdx_ctrl *ctrl)
+{
+	cdx_clock_fn(&cdx_clock);
+	wake_up_process(ctrl->timer_thread);
+}
+
 void cdx_ctrl_timer_stop(void)
 {
 	struct _cdx_ctrl *ctrl = &cdx_info->ctrl;
 
+	/* Never armed again once shut down, its own rearm included. */
+	timer_shutdown_sync(&cdx_clock);
 	if (ctrl->timer_thread) {
 		kthread_stop(ctrl->timer_thread);
 		ctrl->timer_thread = NULL;

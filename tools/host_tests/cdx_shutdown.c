@@ -39,6 +39,17 @@ static void kthread_stop(void *thread)
     assert(!rtnl && !cdx_info->ctrl.mutex && !callbacks_released);
     timer_running = false; timer_stops++;
 }
+/* The classifier's clock, a timer that stops with the tick, holding nothing:
+ * its callback takes no lock, but a sync shutdown under one waits for it. */
+struct timer_list { bool shut; };
+static struct timer_list cdx_clock;
+static unsigned clock_shutdowns;
+static void timer_shutdown_sync(struct timer_list *timer)
+{
+    assert(timer == &cdx_clock && !rtnl && !cdx_info->ctrl.mutex && !callbacks_released);
+    timer->shut = true;
+    clock_shutdowns++;
+}
 /* The netdev's ndo_setup_tc has to be given up before anything a tc command
  * would reach is torn down, and before the timer stops taking the same locks a
  * qdisc command would find held. */
@@ -120,12 +131,15 @@ int main(void)
             ports_safe = queues_safe = callbacks_released = freed = false;
             ndo_released = fatal_work_disabled = false; discard_exits = 0;
             sleeps = netlink_operations = port_attempts = queue_attempts = 0;
-            lock_contention = 2; lock_waits = timer_stops = 0;
+            lock_contention = 2; lock_waits = timer_stops = clock_shutdowns = 0;
             timer_running = true; cdx_info->ctrl.timer_thread = &timer_running;
+            cdx_clock.shut = false;
             cdx_module_deinit();
             assert(freed && !rtnl && !cdx_info->ctrl.mutex);
             assert(ndo_released && fatal_work_disabled && discard_exits == 1);
             assert(timer_stops == 1 && !cdx_info->ctrl.timer_thread);
+            /* With the tick, and again, harmlessly, at the normal exit. */
+            assert(cdx_clock.shut && clock_shutdowns >= 1);
             assert(lock_waits == 2 + sleeps && !lock_contention);
             assert(port_attempts == port_failures + 1);
             assert(queue_attempts == queue_failures + 1);
