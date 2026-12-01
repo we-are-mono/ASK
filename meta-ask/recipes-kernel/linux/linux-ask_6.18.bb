@@ -1,11 +1,11 @@
-# The 6.18 kernel line: Linux 6.18.64. What every line shares, the SDK copy
+# The 6.18 kernel line: Linux 6.18.66. What every line shares, the SDK copy
 # among it, is in linux-ask.inc.
 ASK_KERNEL_LINE = "6.18"
 
-LINUX_VERSION = "6.18.64"
+LINUX_VERSION = "6.18.66"
 KERNEL_BRANCH = "linux-6.18.y"
-# v6.18.64, peeled.
-KERNEL_SRCREV = "fd7cfd39c88596fec816639ad83cbf3e9d316372"
+# v6.18.66, peeled.
+KERNEL_SRCREV = "2c7bb1d0212c23234a9f85123eb7a36eecc76776"
 
 require linux-ask.inc
 
@@ -27,7 +27,6 @@ SRC_URI += "\
            file://141-ask-flowtable-teardown-attribution.patch \
            file://142-ask-flowtable-teardown-handback.patch \
            file://143-ask-flowtable-tunnel-path.patch \
-           file://144-ask-flowtable-extend-ct-timeout.patch \
            file://146-xfrm-packet-offload-mixed-family-child-route.patch \
            file://147-netfilter-flowtable-attach-conntrack.patch \
            file://148-netfilter-port-probe.patch \

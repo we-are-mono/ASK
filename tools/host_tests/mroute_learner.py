@@ -859,9 +859,32 @@ def test_legacy_tables_and_tc_are_judged_as_well():
     core = sections["net/netfilter/core.c"]
     assert "+EXPORT_SYMBOL_GPL(nf_xt_port_dependent);" in core
     assert "+\treturn hook ? hook->port_dependent(net, probe) : 0;" in core
-    nat = sections["net/netfilter/nf_nat_core.c"]
-    assert "+\t\t\tnat_ops[i].hook_ops_type = NF_HOOK_OP_NAT;" in nat
-    assert "-struct nf_nat_lookup_hook_priv {" in nat
+    # The walk finds the iptables-legacy NAT tables behind the NAT core's
+    # hooks, typed NF_HOOK_OP_NAT, through their public private data: typed
+    # by Linux in the templates nf_nat_register_fn() copies, the struct in
+    # linux/netfilter.h, and the hook dump expanding them itself (6.18.65 on),
+    # or by patch 148, which moves the struct and has the dump skip them.
+    nat = sections.get("net/netfilter/nf_nat_core.c", "")
+    dump = sections["net/netfilter/nfnetlink_hook.c"]
+    assert "+\tcase NF_HOOK_OP_XTABLES:" in dump
+    proto = (kernel / "net/netfilter/nf_nat_proto.c").read_text()
+    templates = [entry for family in ("ipv4", "ipv6") for entry in re.findall(
+        r"^\t\{\n(.*?)^\t\},$",
+        proto[proto.index(f"static const struct nf_hook_ops nf_nat_{family}_ops[] = {{"):]
+        .split("\n};", 1)[0], re.M | re.S)]
+    typed = [entry for entry in templates if ".hook_ops_type\t= NF_HOOK_OP_NAT," in entry]
+    if typed:
+        # Every hook of either family, or one would be found untyped and the
+        # NAT tables behind it missed.
+        assert len(templates) == 8 and typed == templates, templates
+        assert "struct nf_nat_lookup_hook_priv {" in \
+            (kernel / "include/linux/netfilter.h").read_text()
+        assert "nfnl_hook_dump_nat(" in (kernel / "net/netfilter/nfnetlink_hook.c").read_text()
+        assert "NF_HOOK_OP_NAT" not in nat + dump
+    else:
+        assert "+\t\t\tnat_ops[i].hook_ops_type = NF_HOOK_OP_NAT;" in nat
+        assert "-struct nf_nat_lookup_hook_priv {" in nat
+        assert "+\tcase NF_HOOK_OP_NAT:" in dump
     # What the probe reads under RCU goes only after a grace period: a table
     # registration that fails halfway waits out the readers of the hooks it
     # did register before freeing them, the NAT core's hook ops go by RCU on
@@ -909,8 +932,6 @@ def test_legacy_tables_and_tc_are_judged_as_well():
             _ordered(sections[path], f" \tret = {prefix}_nat_register_lookups(net);",
                      "+\tif (ret < 0) {", "+\t\tsynchronize_rcu();",
                      f" \t\t{prefix}_unregister_table_exit(net, \"nat\");")
-    dump = sections["net/netfilter/nfnetlink_hook.c"]
-    assert "+\tcase NF_HOOK_OP_XTABLES:" in dump and "+\tcase NF_HOOK_OP_NAT:" in dump
     assert "+\tatomic_t xt_seq;" in sections["include/net/netns/netfilter.h"]
     assert "+\tatomic_inc_return_release(&net->nf.xt_seq);" in \
         sections["include/net/netfilter/nf_port_probe.h"]

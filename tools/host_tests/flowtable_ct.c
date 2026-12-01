@@ -100,6 +100,8 @@ static int skb_try_make_writable(struct sk_buff *skb, unsigned int len) { return
 static void flow_offload_refresh(struct nf_flowtable *t, struct flow_offload *flow, bool force)
 { flow->refreshed++; }
 static void nf_flow_encap_pop(struct sk_buff *skb, struct flow_offload_tuple_rhash *t) { }
+/* Set after the encap pop since 6.12.120 and 6.18.66. */
+static void __attribute__((unused)) skb_set_transport_header(struct sk_buff *skb, int offset) { }
 static void nf_flow_nat_ip(const struct flow_offload *flow, struct sk_buff *skb,
                            unsigned int thoff, enum flow_offload_tuple_dir dir,
                            struct iphdr *iph)

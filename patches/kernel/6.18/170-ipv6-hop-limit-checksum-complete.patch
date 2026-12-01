@@ -64,7 +64,7 @@ index d001d6046c280..c548027f6b45b 100644
   * Equivalent to :	flow->v6addrs.src = iph->saddr;
   *			flow->v6addrs.dst = iph->daddr;
 diff --git a/net/ipv6/exthdrs.c b/net/ipv6/exthdrs.c
-index 1cd9e800746bd..e14288bdca257 100644
+index f680df587769c..3e067e2268d41 100644
 --- a/net/ipv6/exthdrs.c
 +++ b/net/ipv6/exthdrs.c
 @@ -470,7 +470,8 @@ static int ipv6_srh_rcv(struct sk_buff *skb, struct inet6_dev *idev)
@@ -88,10 +88,10 @@ index 1cd9e800746bd..e14288bdca257 100644
  		skb_pull(skb, sizeof(struct ipv6hdr));
  		goto looped_back;
 diff --git a/net/ipv6/ip6mr.c b/net/ipv6/ip6mr.c
-index 7b60e4b2a8179..87965f470869d 100644
+index 5a49fb4ae4513..353437f76ea9a 100644
 --- a/net/ipv6/ip6mr.c
 +++ b/net/ipv6/ip6mr.c
-@@ -2095,7 +2095,7 @@ static int ip6mr_prepare_xmit(struct net *net, struct mr_table *mrt,
+@@ -2116,7 +2116,7 @@ static int ip6mr_prepare_xmit(struct net *net, struct mr_table *mrt,
  		return -1;
  
  	ipv6h = ipv6_hdr(skb);
@@ -114,10 +114,10 @@ index 6da3102b7c1b3..8a69812d99328 100644
  	if (nf_dup_ipv6_route(net, skb, gw, oif)) {
  		current->in_nf_duplicate = true;
 diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
-index 96368f839dab6..051b91b88ff24 100644
+index d3cd2a60eeebd..c064305a9ae6c 100644
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -776,7 +776,7 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+@@ -778,7 +778,7 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
  	ip6h = ipv6_hdr(skb);
  	nf_flow_nat_ipv6(flow, skb, dir, ip6h);
  
@@ -127,18 +127,18 @@ index 96368f839dab6..051b91b88ff24 100644
  
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
 diff --git a/net/netfilter/nft_fwd_netdev.c b/net/netfilter/nft_fwd_netdev.c
-index eceab479bd8c4..2ab288a2af52e 100644
+index 84ae30cd208b7..7647e04fdd5eb 100644
 --- a/net/netfilter/nft_fwd_netdev.c
 +++ b/net/netfilter/nft_fwd_netdev.c
-@@ -16,6 +16,7 @@
- #include <net/netfilter/nf_dup_netdev.h>
+@@ -17,6 +17,7 @@
+ #include <net/netfilter/nf_recursion.h>
  #include <net/neighbour.h>
  #include <net/ip.h>
 +#include <net/ipv6.h>
  
  struct nft_fwd_netdev {
  	u8	sreg_dev;
-@@ -143,7 +144,7 @@ static void nft_fwd_neigh_eval(const struct nft_expr *expr,
+@@ -144,7 +145,7 @@ static void nft_fwd_neigh_eval(const struct nft_expr *expr,
  			goto out;
  		}
  
@@ -169,10 +169,10 @@ index 7873b834c3004..9a31adccbd4d6 100644
  	return XT_CONTINUE;
  }
 diff --git a/net/openvswitch/actions.c b/net/openvswitch/actions.c
-index 9d9697cf63298..33122334c910d 100644
+index d5f0b1f0bcd0a..df0993fa4d0ab 100644
 --- a/net/openvswitch/actions.c
 +++ b/net/openvswitch/actions.c
-@@ -1195,7 +1195,8 @@ static int execute_dec_ttl(struct sk_buff *skb, struct sw_flow_key *key)
+@@ -1204,7 +1204,8 @@ static int execute_dec_ttl(struct sk_buff *skb, struct sw_flow_key *key)
  		if (nh->hop_limit <= 1)
  			return -EHOSTUNREACH;
  

@@ -76,7 +76,7 @@ they conflict with modern kernel APIs or clean design, prefer the modern approac
   different toolchains/defines and don't prove the shipped build is clean. A GCC 15
   cross toolchain is fine for compile-only warning checks; it isn't a build.
 - **One checkout builds both kernel lines**, 6.12 (v6.12.118, what OpenWrt ships)
-  and 6.18 (v6.18.64): stock mainline stable from kernel.org, both with the one SDK
+  and 6.18 (v6.18.66): stock mainline stable from kernel.org, both with the one SDK
   copy (`sdk/linux/`, NXP lf-6.18.37-2.1.0's drivers). No NXP kernel tree is
   fetched; NXP's lf-* branches pin only the out-of-tree Wi-Fi driver and firmware.
   `make ask-image LINE=6.12|6.18` picks one (default: the newest); kas reads it as

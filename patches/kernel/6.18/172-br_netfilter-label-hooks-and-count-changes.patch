@@ -37,13 +37,13 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  7 files changed, 62 insertions(+)
 
 diff --git a/include/linux/netfilter.h b/include/linux/netfilter.h
-index f3653481332bb..03568864b4294 100644
+index ace7f671f58ee..0be02a3bc3676 100644
 --- a/include/linux/netfilter.h
 +++ b/include/linux/netfilter.h
-@@ -99,6 +99,12 @@ enum nf_hook_ops_type {
- 	 * its struct nf_nat_lookup_hook_priv.
- 	 */
+@@ -96,6 +96,12 @@ enum nf_hook_ops_type {
  	NF_HOOK_OP_NAT,
+ 	/* An ip_tables or ip6_tables table; priv is its struct xt_table. */
+ 	NF_HOOK_OP_XTABLES,
 +	/* br_netfilter's bridge hooks, which hand frames the bridge forwards
 +	 * between its ports to the iptables, ip6tables and arptables hooks as
 +	 * the bridge-nf-call-* sysctls say. A routed frame leaving through the
@@ -54,10 +54,10 @@ index f3653481332bb..03568864b4294 100644
  
  struct nf_hook_ops {
 diff --git a/include/net/netfilter/nf_port_probe.h b/include/net/netfilter/nf_port_probe.h
-index bd0516c48fe2f..9e59dc5b65f0b 100644
+index 57f3a7a1a3b1d..a48f8bfcb6e89 100644
 --- a/include/net/netfilter/nf_port_probe.h
 +++ b/include/net/netfilter/nf_port_probe.h
-@@ -114,4 +114,31 @@ static inline unsigned int nf_xt_seq(const struct net *net)
+@@ -173,4 +173,31 @@ static inline unsigned int nf_xt_seq(const struct net *net)
  	return atomic_read_acquire(&net->nf.xt_seq);
  }
  
@@ -90,10 +90,10 @@ index bd0516c48fe2f..9e59dc5b65f0b 100644
 +
  #endif /* _NF_PORT_PROBE_H */
 diff --git a/include/net/netns/netfilter.h b/include/net/netns/netfilter.h
-index aa8d6d05927e3..568489969e1b3 100644
+index 7c2c062d3fa08..ba1d7886d165b 100644
 --- a/include/net/netns/netfilter.h
 +++ b/include/net/netns/netfilter.h
-@@ -38,5 +38,11 @@ struct netns_nf {
+@@ -40,5 +40,11 @@ struct netns_nf {
  	 * removal; see nf_xt_changed().
  	 */
  	atomic_t xt_seq;
@@ -180,7 +180,7 @@ index 6544c18febefe..ee68a651553ec 100644
  	brnet->ctl_hdr = register_net_sysctl_sz(net, "net/bridge", table,
  						ARRAY_SIZE(brnf_table));
 diff --git a/net/bridge/br_netlink.c b/net/bridge/br_netlink.c
-index 6d5b2ef5f18d3..2b098e4d1ac37 100644
+index 818b588fdf83e..988e206484632 100644
 --- a/net/bridge/br_netlink.c
 +++ b/net/bridge/br_netlink.c
 @@ -11,6 +11,7 @@
@@ -239,13 +239,13 @@ index cb4855ed95007..41b0079c2ec00 100644
  }
  
 diff --git a/net/netfilter/nfnetlink_hook.c b/net/netfilter/nfnetlink_hook.c
-index e63854239a0fb..a29fd3a4b0208 100644
+index ab4f350541642..0b4e92dacd78d 100644
 --- a/net/netfilter/nfnetlink_hook.c
 +++ b/net/netfilter/nfnetlink_hook.c
-@@ -260,6 +260,7 @@ static int nfnl_hook_dump_one(struct sk_buff *nlskb,
+@@ -258,6 +258,7 @@ static int nfnl_hook_dump_one(struct sk_buff *nlskb,
+ 		ret = nfnl_hook_put_nft_ft_info(nlskb, ctx, seq, ops->priv);
  		break;
  	case NF_HOOK_OP_XTABLES:
- 	case NF_HOOK_OP_NAT:
 +	case NF_HOOK_OP_BR_NETFILTER:
  	case NF_HOOK_OP_UNDEFINED:
  		break;

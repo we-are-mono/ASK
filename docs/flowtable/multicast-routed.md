@@ -515,9 +515,11 @@ accepting policy, `LOG`, `NFLOG` and `TRACE` makes the answer 1 too. The NAT
 tables are found through the NAT core, which runs them for a
 connection's first packet: iptable_nat registers them with the core rather than
 with netfilter. To find them, and the tables behind their hooks whatever
-function runs them -- mangle runs its own through a wrapper -- the patch types
-the NAT core's hooks `NF_HOOK_OP_NAT` and the tables' `NF_HOOK_OP_XTABLES`,
-neither of which userspace sees. A group the rules could tell apart is
+function runs them -- mangle runs its own through a wrapper -- the tables'
+hooks are typed `NF_HOOK_OP_XTABLES` by the patch, and the NAT core's
+`NF_HOOK_OP_NAT`: on 6.18 by Linux itself (6.18.65 on), which also makes the
+core's private data public, on 6.12 by the patch. Userspace sees neither type.
+A group the rules could tell apart is
 `refused-xtables`. A walk past its bounds -- 4096 rules per table, hook and oif,
 32768 per group, 32 nested chains -- counts `mroute_port_probe_errors` and
 refuses it the same way.
