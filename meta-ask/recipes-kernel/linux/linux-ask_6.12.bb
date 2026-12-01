@@ -1,11 +1,11 @@
-# The 6.12 kernel line: Linux 6.12.118, the line OpenWrt ships. What every line
+# The 6.12 kernel line: Linux 6.12.120, the line OpenWrt ships. What every line
 # shares, the SDK copy among it, is in linux-ask.inc.
 ASK_KERNEL_LINE = "6.12"
 
-LINUX_VERSION = "6.12.118"
+LINUX_VERSION = "6.12.120"
 KERNEL_BRANCH = "linux-6.12.y"
-# v6.12.118, peeled (the annotated tag object is c246b196...).
-KERNEL_SRCREV = "b869a5313cbfe7102873d3de318ddb68675146d0"
+# v6.12.120, peeled (the annotated tag object is 365082d7...).
+KERNEL_SRCREV = "fa3ff5a9ce6f5ada4510bda0d8b891018a0be4b7"
 
 require linux-ask.inc
 
@@ -29,7 +29,6 @@ SRC_URI += "\
            file://141-ask-flowtable-teardown-attribution.patch \
            file://142-ask-flowtable-teardown-handback.patch \
            file://143-ask-flowtable-tunnel-path.patch \
-           file://144-ask-flowtable-extend-ct-timeout.patch \
            file://146-xfrm-packet-offload-mixed-family-child-route.patch \
            file://147-netfilter-flowtable-attach-conntrack.patch \
            file://148-netfilter-port-probe.patch \

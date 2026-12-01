@@ -1,4 +1,4 @@
-From ea7fe2b711338d2d820fafba932db2c85f1343e3 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tomaz Zaman <tomaz@mono.si>
 Date: Sat, 10 Oct 2026 21:38:37 +0200
 Subject: [PATCH] ipv6: keep CHECKSUM_COMPLETE valid across hop-limit rewrites
@@ -36,10 +36,10 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  8 files changed, 30 insertions(+), 8 deletions(-)
 
 diff --git a/include/net/ipv6.h b/include/net/ipv6.h
-index 3f3e312bced4..aab96f69538d 100644
+index e87eb9769516a..44b11ef998749 100644
 --- a/include/net/ipv6.h
 +++ b/include/net/ipv6.h
-@@ -910,6 +910,23 @@ static inline int ip6_sk_dst_hoplimit(struct ipv6_pinfo *np, struct flowi6 *fl6,
+@@ -908,6 +908,23 @@ static inline int ip6_sk_dst_hoplimit(struct ipv6_pinfo *np, struct flowi6 *fl6,
  	return hlimit;
  }
  
@@ -64,7 +64,7 @@ index 3f3e312bced4..aab96f69538d 100644
   * Equivalent to :	flow->v6addrs.src = iph->saddr;
   *			flow->v6addrs.dst = iph->daddr;
 diff --git a/net/ipv6/exthdrs.c b/net/ipv6/exthdrs.c
-index 5d1e98ae1818..19d24bf7a959 100644
+index 23dce6f57576a..78d06ac029847 100644
 --- a/net/ipv6/exthdrs.c
 +++ b/net/ipv6/exthdrs.c
 @@ -470,7 +470,8 @@ static int ipv6_srh_rcv(struct sk_buff *skb, struct inet6_dev *idev)
@@ -88,10 +88,10 @@ index 5d1e98ae1818..19d24bf7a959 100644
  		skb_pull(skb, sizeof(struct ipv6hdr));
  		goto looped_back;
 diff --git a/net/ipv6/ip6mr.c b/net/ipv6/ip6mr.c
-index ac0120b75ff2..70f06faa6575 100644
+index c962409a61e10..2bb3d84ca8bf6 100644
 --- a/net/ipv6/ip6mr.c
 +++ b/net/ipv6/ip6mr.c
-@@ -2090,7 +2090,7 @@ static int ip6mr_forward2(struct net *net, struct mr_table *mrt,
+@@ -2112,7 +2112,7 @@ static int ip6mr_forward2(struct net *net, struct mr_table *mrt,
  		goto out_free;
  
  	ipv6h = ipv6_hdr(skb);
@@ -101,7 +101,7 @@ index ac0120b75ff2..70f06faa6575 100644
  	IP6CB(skb)->flags |= IP6SKB_FORWARDED;
  
 diff --git a/net/ipv6/netfilter/nf_dup_ipv6.c b/net/ipv6/netfilter/nf_dup_ipv6.c
-index a8bb04bd94cf..0a84d3cc99c7 100644
+index a8bb04bd94cf2..0a84d3cc99c7b 100644
 --- a/net/ipv6/netfilter/nf_dup_ipv6.c
 +++ b/net/ipv6/netfilter/nf_dup_ipv6.c
 @@ -61,7 +61,7 @@ void nf_dup_ipv6(struct net *net, struct sk_buff *skb, unsigned int hooknum,
@@ -114,10 +114,10 @@ index a8bb04bd94cf..0a84d3cc99c7 100644
  	if (nf_dup_ipv6_route(net, skb, gw, oif)) {
  		__this_cpu_write(nf_skb_duplicated, true);
 diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
-index 89d941523bac..cde4a3f73d7e 100644
+index 769316d879122..309fe401bf9eb 100644
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -753,7 +753,7 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+@@ -780,7 +780,7 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
  	ip6h = ipv6_hdr(skb);
  	nf_flow_nat_ipv6(flow, skb, dir, ip6h);
  
@@ -127,18 +127,18 @@ index 89d941523bac..cde4a3f73d7e 100644
  
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
 diff --git a/net/netfilter/nft_fwd_netdev.c b/net/netfilter/nft_fwd_netdev.c
-index 4bce36c3a6a0..9f7b0a35df99 100644
+index 84ae30cd208b7..7647e04fdd5eb 100644
 --- a/net/netfilter/nft_fwd_netdev.c
 +++ b/net/netfilter/nft_fwd_netdev.c
-@@ -16,6 +16,7 @@
- #include <net/netfilter/nf_dup_netdev.h>
+@@ -17,6 +17,7 @@
+ #include <net/netfilter/nf_recursion.h>
  #include <net/neighbour.h>
  #include <net/ip.h>
 +#include <net/ipv6.h>
  
  struct nft_fwd_netdev {
  	u8	sreg_dev;
-@@ -142,7 +143,7 @@ static void nft_fwd_neigh_eval(const struct nft_expr *expr,
+@@ -144,7 +145,7 @@ static void nft_fwd_neigh_eval(const struct nft_expr *expr,
  			goto out;
  		}
  
@@ -148,7 +148,7 @@ index 4bce36c3a6a0..9f7b0a35df99 100644
  		break;
  		}
 diff --git a/net/netfilter/xt_HL.c b/net/netfilter/xt_HL.c
-index 7873b834c300..9a31adccbd4d 100644
+index 7873b834c3004..9a31adccbd4d6 100644
 --- a/net/netfilter/xt_HL.c
 +++ b/net/netfilter/xt_HL.c
 @@ -12,6 +12,7 @@
@@ -169,10 +169,10 @@ index 7873b834c300..9a31adccbd4d 100644
  	return XT_CONTINUE;
  }
 diff --git a/net/openvswitch/actions.c b/net/openvswitch/actions.c
-index de126616d1cb..2360a89487fb 100644
+index b43a3c9575f09..a116b8de9ecb3 100644
 --- a/net/openvswitch/actions.c
 +++ b/net/openvswitch/actions.c
-@@ -1229,7 +1229,8 @@ static int execute_dec_ttl(struct sk_buff *skb, struct sw_flow_key *key)
+@@ -1243,7 +1243,8 @@ static int execute_dec_ttl(struct sk_buff *skb, struct sw_flow_key *key)
  		if (nh->hop_limit <= 1)
  			return -EHOSTUNREACH;
  

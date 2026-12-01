@@ -54,7 +54,7 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  1 file changed, 36 insertions(+), 11 deletions(-)
 
 diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
-index 4411ac94dab20..434bcaf5dba25 100644
+index c53900e58bc60..8e0b021917362 100644
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
 @@ -341,10 +341,17 @@ static void flow_offload_fixup_tcp(struct ip_ct_tcp *tcp)
@@ -135,9 +135,9 @@ index 4411ac94dab20..434bcaf5dba25 100644
 +	 * cleanup sweep over its device calls this again while the flow waits
 +	 * for its hardware retirement, and a tuple reopened in the meantime has
 +	 * already given the conntrack to a new flow, which the repeat would rob
-+	 * of the only refresh it can get: gc_worker skips conntracks without
-+	 * IPS_OFFLOAD, and the new flow is forwarded in hardware, so no packet
-+	 * reaches the software path to set the bit again.
++	 * of the only refresh it can get: nf_flow_table_extend_ct_timeout()
++	 * skips conntracks without IPS_OFFLOAD, and the new flow is forwarded in
++	 * hardware, so no packet reaches the software path to set the bit again.
 +	 */
 +	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags)) {
 +		clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);

@@ -539,7 +539,7 @@ index 0000000000000..faf9a762bd5c8
 +
 +#endif
 diff --git a/include/net/netns/netfilter.h b/include/net/netns/netfilter.h
-index a6a0bf4a247e5..aa8d6d05927e3 100644
+index 6de1006a48655..981ee78bdddb8 100644
 --- a/include/net/netns/netfilter.h
 +++ b/include/net/netns/netfilter.h
 @@ -3,6 +3,7 @@
@@ -550,10 +550,10 @@ index a6a0bf4a247e5..aa8d6d05927e3 100644
  
  struct proc_dir_entry;
  struct nf_logger;
-@@ -33,5 +34,9 @@ struct netns_nf {
- #if IS_ENABLED(CONFIG_NF_DEFRAG_IPV6)
+@@ -34,5 +35,9 @@ struct netns_nf {
  	unsigned int defrag_ipv6_users;
  #endif
+ 	unsigned int hook_base_seq;
 +	/* Moved by every x_tables table registration, replacement and
 +	 * removal; see nf_xt_changed().
 +	 */
@@ -561,7 +561,7 @@ index a6a0bf4a247e5..aa8d6d05927e3 100644
  };
  #endif
 diff --git a/net/ipv4/netfilter/ip_tables.c b/net/ipv4/netfilter/ip_tables.c
-index 2411ef91d2962..b3b25c95af2e6 100644
+index 4320f67df7baa..b8973e8eabf4d 100644
 --- a/net/ipv4/netfilter/ip_tables.c
 +++ b/net/ipv4/netfilter/ip_tables.c
 @@ -25,6 +25,8 @@
@@ -936,7 +936,7 @@ index 2411ef91d2962..b3b25c95af2e6 100644
  /* Figures out from what hook each rule can be called: returns 0 if
     there are loops.  Puts hook bitmask in comefrom. */
  static int
-@@ -1062,6 +1404,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
+@@ -1063,6 +1405,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
  	oldinfo = xt_replace_table(t, num_counters, newinfo, &ret);
  	if (!oldinfo)
  		goto put_module;
@@ -945,7 +945,7 @@ index 2411ef91d2962..b3b25c95af2e6 100644
  
  	/* Update module usage count based on number of rules */
  	if ((oldinfo->number > oldinfo->initial_entries) ||
-@@ -1715,6 +2059,7 @@ static void __ipt_unregister_table(struct net *net, struct xt_table *table)
+@@ -1716,6 +2060,7 @@ static void __ipt_unregister_table(struct net *net, struct xt_table *table)
  	if (private->number > private->initial_entries)
  		module_put(table_owner);
  	xt_free_table_info(private);
@@ -953,7 +953,7 @@ index 2411ef91d2962..b3b25c95af2e6 100644
  }
  
  int ipt_register_table(struct net *net, const struct xt_table *table,
-@@ -1750,6 +2095,7 @@ int ipt_register_table(struct net *net, const struct xt_table *table,
+@@ -1751,6 +2096,7 @@ int ipt_register_table(struct net *net, const struct xt_table *table,
  		return PTR_ERR(new_table);
  	}
  
@@ -961,7 +961,7 @@ index 2411ef91d2962..b3b25c95af2e6 100644
  	return ret;
  }
  
-@@ -1832,6 +2178,7 @@ static int __init ip_tables_init(void)
+@@ -1833,6 +2179,7 @@ static int __init ip_tables_init(void)
  	if (ret < 0)
  		goto err4;
  
@@ -969,7 +969,7 @@ index 2411ef91d2962..b3b25c95af2e6 100644
  	return 0;
  
  err4:
-@@ -1844,6 +2191,8 @@ static int __init ip_tables_init(void)
+@@ -1845,6 +2192,8 @@ static int __init ip_tables_init(void)
  
  static void __exit ip_tables_fini(void)
  {
@@ -999,7 +999,7 @@ index 625a1ca13b1ba..245b7cd1ae1c0 100644
  	kfree(repl);
  	return ret;
 diff --git a/net/ipv6/netfilter/ip6_tables.c b/net/ipv6/netfilter/ip6_tables.c
-index 551d3ca1036d7..cf28d5c07fe1c 100644
+index fb375ce7f916d..da647525e5fa4 100644
 --- a/net/ipv6/netfilter/ip6_tables.c
 +++ b/net/ipv6/netfilter/ip6_tables.c
 @@ -29,6 +29,8 @@
@@ -1409,7 +1409,7 @@ index 551d3ca1036d7..cf28d5c07fe1c 100644
  /* Figures out from what hook each rule can be called: returns 0 if
     there are loops.  Puts hook bitmask in comefrom. */
  static int
-@@ -1084,6 +1461,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
+@@ -1085,6 +1462,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
  	oldinfo = xt_replace_table(t, num_counters, newinfo, &ret);
  	if (!oldinfo)
  		goto put_module;
@@ -1418,7 +1418,7 @@ index 551d3ca1036d7..cf28d5c07fe1c 100644
  
  	/* Update module usage count based on number of rules */
  	if ((oldinfo->number > oldinfo->initial_entries) ||
-@@ -1729,6 +2108,7 @@ static void __ip6t_unregister_table(struct net *net, struct xt_table *table)
+@@ -1730,6 +2109,7 @@ static void __ip6t_unregister_table(struct net *net, struct xt_table *table)
  	if (private->number > private->initial_entries)
  		module_put(table_owner);
  	xt_free_table_info(private);
@@ -1426,7 +1426,7 @@ index 551d3ca1036d7..cf28d5c07fe1c 100644
  }
  
  int ip6t_register_table(struct net *net, const struct xt_table *table,
-@@ -1764,6 +2144,7 @@ int ip6t_register_table(struct net *net, const struct xt_table *table,
+@@ -1765,6 +2145,7 @@ int ip6t_register_table(struct net *net, const struct xt_table *table,
  		return PTR_ERR(new_table);
  	}
  
@@ -1434,7 +1434,7 @@ index 551d3ca1036d7..cf28d5c07fe1c 100644
  	return ret;
  }
  
-@@ -1847,6 +2228,7 @@ static int __init ip6_tables_init(void)
+@@ -1848,6 +2229,7 @@ static int __init ip6_tables_init(void)
  	if (ret < 0)
  		goto err4;
  
@@ -1442,7 +1442,7 @@ index 551d3ca1036d7..cf28d5c07fe1c 100644
  	return 0;
  
  err4:
-@@ -1859,6 +2241,8 @@ static int __init ip6_tables_init(void)
+@@ -1860,6 +2242,8 @@ static int __init ip6_tables_init(void)
  
  static void __exit ip6_tables_fini(void)
  {
@@ -1485,7 +1485,7 @@ index f0aa4d7ef4998..0ebadc0269480 100644
  ifdef CONFIG_X86_64
  ifndef CONFIG_UML
 diff --git a/net/netfilter/core.c b/net/netfilter/core.c
-index b9f551f02c813..bdf9919b268a8 100644
+index f8346fee36b6b..7bca3b9daa4ac 100644
 --- a/net/netfilter/core.c
 +++ b/net/netfilter/core.c
 @@ -23,6 +23,7 @@
@@ -1496,7 +1496,7 @@ index b9f551f02c813..bdf9919b268a8 100644
  #include <net/netfilter/nf_queue.h>
  #include <net/sock.h>
  
-@@ -684,6 +685,62 @@ EXPORT_SYMBOL_GPL(nf_defrag_v4_hook);
+@@ -698,6 +699,62 @@ EXPORT_SYMBOL_GPL(nf_defrag_v4_hook);
  const struct nf_defrag_hook __rcu *nf_defrag_v6_hook __read_mostly;
  EXPORT_SYMBOL_GPL(nf_defrag_v6_hook);
  
@@ -1586,10 +1586,10 @@ index 109c12fdc57d7..5a6fa297dbd5a 100644
  			if (priv) {
  				nat_ops[i].priv = priv;
 diff --git a/net/netfilter/nf_tables_api.c b/net/netfilter/nf_tables_api.c
-index b4eb8eaefcc16..c3013e062f32a 100644
+index b89e425a6a496..7f7755b4f459b 100644
 --- a/net/netfilter/nf_tables_api.c
 +++ b/net/netfilter/nf_tables_api.c
-@@ -2671,6 +2671,7 @@ static int nf_tables_updchain(struct nft_ctx *ctx, u8 genmask, u8 policy,
+@@ -2669,6 +2669,7 @@ static int nf_tables_updchain(struct nft_ctx *ctx, u8 genmask, u8 policy,
  				h->ops.priority	= basechain->ops.priority;
  				h->ops.priv	= basechain->ops.priv;
  				h->ops.hook	= basechain->ops.hook;
@@ -4125,10 +4125,10 @@ index 0000000000000..aed23d013a534
 +}
 +EXPORT_SYMBOL_GPL(nft_port_dependent);
 diff --git a/net/netfilter/nfnetlink_hook.c b/net/netfilter/nfnetlink_hook.c
-index ade8ee1988b1e..abd08ac814f61 100644
+index 9d9468ec700de..7523f1eb61f52 100644
 --- a/net/netfilter/nfnetlink_hook.c
 +++ b/net/netfilter/nfnetlink_hook.c
-@@ -220,6 +220,8 @@ static int nfnl_hook_dump_one(struct sk_buff *nlskb,
+@@ -219,6 +219,8 @@ static int nfnl_hook_dump_one(struct sk_buff *nlskb,
  	case NF_HOOK_OP_BPF:
  		ret = nfnl_hook_put_bpf_prog_info(nlskb, ctx, seq, ops->priv);
  		break;
@@ -4195,7 +4195,7 @@ index b61dc9c3383ee..8f93d7254d613 100644
  		  struct nft_regs *regs,
  		  const struct nft_pktinfo *pkt)
 diff --git a/net/netfilter/nft_ct.c b/net/netfilter/nft_ct.c
-index 07a879f66fabe..e52b734e75f75 100644
+index 60f15bd3b6d17..50346cf037855 100644
 --- a/net/netfilter/nft_ct.c
 +++ b/net/netfilter/nft_ct.c
 @@ -389,6 +389,7 @@ static int nft_ct_get_init(const struct nft_ctx *ctx,
