@@ -406,11 +406,19 @@ async def _handed_back(r, family):
         await asyncio.sleep(2)
         state = await r.state()
     assert not _rows(r, state), state["flows"]
-    listing = (await command(r.target, r.session, "conntrack", "-L", "-f", family, "-p",
-                             str(r.proto_num), check=False))["stdout"]
+    # The hardware rows go when the adapter deletes the entry; Linux hands the
+    # conntrack back -- clears its offload flag, restores its timeout -- on the
+    # flowtable GC's next pass, which frees the flow (about a second later,
+    # nice-0 work). Until then conntrack lists it [HW_OFFLOAD] with no timeout.
+    while True:
+        listing = (await command(r.target, r.session, "conntrack", "-L", "-f", family, "-p",
+                                 str(r.proto_num), check=False))["stdout"]
+        timeouts = [int(line.split()[2]) for line in listing.splitlines()
+                    if len(line.split()) > 2 and line.split()[2].isdigit()]
+        if timeouts or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(1)
     r.record(f"transit-{r.kind}-handed-back", {"conntrack": listing})
-    timeouts = [int(line.split()[2]) for line in listing.splitlines()
-                if len(line.split()) > 2 and line.split()[2].isdigit()]
     assert timeouts and max(timeouts) <= HANDED_BACK[r.proto_num], listing
 
 
