@@ -1,0 +1,34 @@
+# Tell the OpenWrt fork a new ASK release is tagged, so its ask-release workflow
+# bumps the pin, publishes a snapshot and drafts the release notes (the release
+# itself waits for a human approval there).
+#
+# Fires on every mono-* tag push, including a tag force-pushed to a new commit (the
+# OpenWrt side re-bumps; an unchanged tag is a no-op there). A release that does not
+# list the OpenWrt tree's kernel line in RELEASED_LINES is skipped on that side.
+#
+# SETUP (one-time): repo secret OPENWRT_DISPATCH_TOKEN = a fine-grained token with
+# "Contents: read and write" on we-are-mono/openwrt only (repository_dispatch needs it).
+
+name: Notify OpenWrt of a release
+
+on:
+  push:
+    tags:
+      - "mono-*"
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send repository_dispatch to we-are-mono/openwrt
+        env:
+          GH_TOKEN: ${{ secrets.OPENWRT_DISPATCH_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh api repos/we-are-mono/openwrt/dispatches \
+            -f event_type=ask-release -f "client_payload[tag]=$TAG"
+          echo "dispatched ask-release for $TAG"
