@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tomaz Zaman <tomaz@mono.si>
+Date: Tue, 1 Dec 2026 14:00:00 +0100
+Subject: [PATCH] udhcpc: send the unicast renew from the listening socket
+
+send_renew() unicast its DHCPREQUEST from a socket of its own: bound to
+the lease address and port 68, connected to the server, closed right
+after the write. The kernel looks that socket up before any wildcard
+one, so the server's DHCPACK goes to it rather than to the listening
+socket on *:68, and an ACK which arrives before close() is discarded by
+it. A nearby server's ACK wins that race whenever udhcpc is preempted
+between write() and close(). The client then hears nothing: after
+SIGUSR1 it rebinds by broadcast once -T runs out; at T1 it waits half of
+the remaining lease.
+
+The listening socket is open before the renew is sent (see the comment
+at the top of the main loop). Send the renew from it, with IP_PKTINFO
+making the lease address the source, as bind() did; the socket's
+SO_BINDTODEVICE keeps it on the interface, as the per-send socket's did.
+A release is sent with no socket open and expects no reply: it keeps the
+old path. LISTEN_* move to dhcpc.h, ahead of bcast_or_ucast(), which now
+tells the two apart by the listen mode.
+
+udhcpc6 had the same shape in send_d6_renew(): fix it the same way. Its
+renew is now also kept on the interface for a global server address.
+With no address of ours (-r no), neither its renew nor its release
+dereferences NULL any more: the kernel picks the source address.
+send_to_from() lives in udp_io.o.
+
+Upstream-Status: Pending
+
+Signed-off-by: Tomaz Zaman <tomaz@mono.si>
+---
+ libbb/Kbuild.src             |  2 ++
+ networking/udhcp/common.h    |  7 ++++++
+ networking/udhcp/d6_common.h |  6 +++++
+ networking/udhcp/d6_dhcpc.c  | 19 +++++-----------
+ networking/udhcp/d6_packet.c | 44 +++++++++++++++++++++++++++++++++++-
+ networking/udhcp/dhcpc.c     | 23 +++++++++----------
+ networking/udhcp/dhcpc.h     |  5 ++++
+ networking/udhcp/packet.c    | 44 ++++++++++++++++++++++++++++++++++++
+ 8 files changed, 124 insertions(+), 26 deletions(-)
+
+diff --git a/libbb/Kbuild.src b/libbb/Kbuild.src
+index cb8d2c2..0a25146 100644
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -142,6 +142,8 @@ lib-$(CONFIG_TCPSVD) += udp_io.o
+ lib-$(CONFIG_UDPSVD) += udp_io.o
+ lib-$(CONFIG_TRACEROUTE) += udp_io.o
+ lib-$(CONFIG_TRACEROUTE6) += udp_io.o
++lib-$(CONFIG_UDHCPC) += udp_io.o
++lib-$(CONFIG_UDHCPC6) += udp_io.o
+ 
+ lib-$(CONFIG_LOSETUP) += loop.o
+ lib-$(CONFIG_FEATURE_MOUNT_LOOP) += loop.o
+diff --git a/networking/udhcp/common.h b/networking/udhcp/common.h
+index 3ef371a..002ae82 100644
+--- a/networking/udhcp/common.h
++++ b/networking/udhcp/common.h
+@@ -374,6 +374,13 @@ int udhcp_send_kernel_packet(struct dhcp_packet *dhcp_pkt,
+ 		uint32_t dest_nip, int dest_port,
+ 		const char *ifname) FAST_FUNC;
+ 
++#if ENABLE_UDHCPC
++int udhcp_send_kernel_packet_from_fd(int fd,
++		struct dhcp_packet *dhcp_pkt,
++		uint32_t source_nip,
++		uint32_t dest_nip, int dest_port) FAST_FUNC;
++#endif
++
+ void udhcp_sp_setup(void) FAST_FUNC;
+ void udhcp_sp_fd_set(struct pollfd *pfds, int extra_fd) FAST_FUNC;
+ int udhcp_sp_read(void) FAST_FUNC;
+diff --git a/networking/udhcp/d6_common.h b/networking/udhcp/d6_common.h
+index 3cbfbb8..ad5446e 100644
+--- a/networking/udhcp/d6_common.h
++++ b/networking/udhcp/d6_common.h
+@@ -188,6 +188,12 @@ int FAST_FUNC d6_send_kernel_packet_from_client_data_ifindex(
+ 		struct in6_addr *dst_ipv6, int dest_port
+ );
+ 
++int FAST_FUNC d6_send_kernel_packet_from_fd(int fd,
++		struct d6_packet *d6_pkt, unsigned d6_pkt_size,
++		struct in6_addr *src_ipv6,
++		struct in6_addr *dst_ipv6, int dest_port
++);
++
+ #if defined CONFIG_UDHCP_DEBUG && CONFIG_UDHCP_DEBUG >= 2
+ void FAST_FUNC d6_dump_packet(struct d6_packet *packet);
+ #else
+diff --git a/networking/udhcp/d6_dhcpc.c b/networking/udhcp/d6_dhcpc.c
+index 79cef19..9296a95 100644
+--- a/networking/udhcp/d6_dhcpc.c
++++ b/networking/udhcp/d6_dhcpc.c
+@@ -862,9 +862,11 @@ static NOINLINE int send_d6_renew(struct in6_addr *server_ipv6, struct in6_addr
+ 
+ 	bb_info_msg("sending %s", "renew");
+ 	if (server_ipv6)
+-		return d6_send_kernel_packet_from_client_data_ifindex(
++		/* The reply must reach the socket we listen on (opened
++		 * before a unicast renew is sent): send from it */
++		return d6_send_kernel_packet_from_fd(client_data.sockfd,
+ 			&packet, (opt_ptr - (uint8_t*) &packet),
+-			our_cur_ipv6, CLIENT_PORT6,
++			our_cur_ipv6,
+ 			server_ipv6, SERVER_PORT6
+ 		);
+ 	return d6_mcast_from_client_data_ifindex(&packet, opt_ptr);
+@@ -968,11 +970,6 @@ static NOINLINE int d6_recv_raw_packet(struct in6_addr *peer_ipv6, struct d6_pac
+ 
+ /*** Main ***/
+ 
+-/* Values for client_data.listen_mode */
+-#define LISTEN_NONE   0
+-#define LISTEN_KERNEL 1
+-#define LISTEN_RAW    2
+-
+ /* Values for client_data.state */
+ /* initial state: (re)start DHCP negotiation */
+ #define INIT_SELECTING  0
+@@ -1453,12 +1450,8 @@ int udhcpc6_main(int argc UNUSED_PARAM, char **argv)
+ 			case RENEWING:
+ 				if (packet_num == 0) {
+ 					/* Send an unicast renew request */
+-			/* Sometimes observed to fail (EADDRNOTAVAIL) to bind
+-			 * a new UDP socket for sending inside send_renew.
+-			 * I hazard to guess existing listening socket
+-			 * is somehow conflicting with it, but why is it
+-			 * not deterministic then?! Strange.
+-			 * Anyway, it does recover by eventually failing through
++			/* Can fail, e.g. if our address was removed.
++			 * It does recover by eventually failing through
+ 			 * into INIT_SELECTING state.
+ 			 */
+ 					if (opt & OPT_l)
+diff --git a/networking/udhcp/d6_packet.c b/networking/udhcp/d6_packet.c
+index 142de9b..79ad990 100644
+--- a/networking/udhcp/d6_packet.c
++++ b/networking/udhcp/d6_packet.c
+@@ -156,7 +156,8 @@ int FAST_FUNC d6_send_kernel_packet_from_client_data_ifindex(
+ 	memset(&sa, 0, sizeof(sa));
+ 	sa.sin6_family = AF_INET6;
+ 	sa.sin6_port = htons(source_port);
+-	sa.sin6_addr = *src_ipv6; /* struct copy */
++	if (src_ipv6) /* else (-r no) the kernel picks the address */
++		sa.sin6_addr = *src_ipv6; /* struct copy */
+ 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == -1) {
+ 		msg = "bind(%s)";
+ 		goto ret_close;
+@@ -183,3 +184,44 @@ int FAST_FUNC d6_send_kernel_packet_from_client_data_ifindex(
+ 	}
+ 	return result;
+ }
++
++/* Send from fd, the socket the client listens on (bound to [::]:546 and
++ * to the interface), with src_ipv6 (if any) as the source address.
++ *
++ * Do not send a unicast which expects a reply from a socket of its own,
++ * as d6_send_kernel_packet_from_client_data_ifindex() does: bound to
++ * src_ipv6:546 and connected to the server, that socket is looked up
++ * before the listening one for the server's reply, so a reply which
++ * arrives before it is closed is queued on it, and close() discards it.
++ */
++int FAST_FUNC d6_send_kernel_packet_from_fd(int fd,
++		struct d6_packet *d6_pkt, unsigned d6_pkt_size,
++		struct in6_addr *src_ipv6,
++		struct in6_addr *dst_ipv6, int dest_port)
++{
++	struct sockaddr_in6 from;
++	struct sockaddr_in6 to;
++	int result;
++
++	memset(&from, 0, sizeof(from));
++	if (src_ipv6) {
++		from.sin6_family = AF_INET6;
++		from.sin6_addr = *src_ipv6; /* struct copy */
++	}
++
++	memset(&to, 0, sizeof(to));
++	to.sin6_family = AF_INET6;
++	to.sin6_port = htons(dest_port);
++	to.sin6_addr = *dst_ipv6; /* struct copy */
++
++	d6_dump_packet(d6_pkt);
++	/* IPV6_PKTINFO sets the source address; the socket's device
++	 * binding keeps the packet on the interface, and is the scope
++	 * of a link-local server address.
++	 */
++	result = send_to_from(fd, d6_pkt, d6_pkt_size, /*flags:*/ 0,
++			(struct sockaddr *)&to, (struct sockaddr *)&from, sizeof(to));
++	if (result < 0)
++		bb_simple_perror_msg("sendmsg");
++	return result;
++}
+diff --git a/networking/udhcp/dhcpc.c b/networking/udhcp/dhcpc.c
+index e44086c..ac187a9 100644
+--- a/networking/udhcp/dhcpc.c
++++ b/networking/udhcp/dhcpc.c
+@@ -698,11 +698,19 @@ static int raw_bcast_from_client_data_ifindex(struct dhcp_packet *packet, uint32
+ 
+ static int bcast_or_ucast(struct dhcp_packet *packet, uint32_t ciaddr, uint32_t server)
+ {
+-	if (server)
++	if (server) {
++		/* Renew: the reply must reach the socket we listen on,
++		 * so send from it. Release: no reply, no socket open.
++		 */
++		if (client_data.listen_mode == LISTEN_KERNEL)
++			return udhcp_send_kernel_packet_from_fd(client_data.sockfd,
++				packet, ciaddr,
++				server, SERVER_PORT);
+ 		return udhcp_send_kernel_packet(packet,
+ 			ciaddr, CLIENT_PORT,
+ 			server, SERVER_PORT,
+ 			client_data.interface);
++	}
+ 	return raw_bcast_from_client_data_ifindex(packet, ciaddr);
+ }
+ 
+@@ -978,11 +986,6 @@ static NOINLINE int d4_recv_raw_packet(struct dhcp_packet *dhcp_pkt, int fd)
+ 
+ /*** Main ***/
+ 
+-/* Values for client_data.listen_mode */
+-#define LISTEN_NONE   0
+-#define LISTEN_KERNEL 1
+-#define LISTEN_RAW    2
+-
+ /* Values for client_data.state */
+ /* initial state: (re)start DHCP negotiation */
+ #define INIT_SELECTING  0
+@@ -1495,12 +1498,8 @@ int udhcpc_main(int argc UNUSED_PARAM, char **argv)
+ 			case RENEWING:
+ 				if (packet_num == 0) {
+ 					/* Send an unicast renew request */
+-			/* Sometimes observed to fail (EADDRNOTAVAIL) to bind
+-			 * a new UDP socket for sending inside send_renew.
+-			 * I hazard to guess existing listening socket
+-			 * is somehow conflicting with it, but why is it
+-			 * not deterministic then?! Strange.
+-			 * Anyway, it does recover by eventually failing through
++			/* Can fail, e.g. if our address was removed.
++			 * It does recover by eventually failing through
+ 			 * into INIT_SELECTING state.
+ 			 */
+ 					if (send_renew(server_id, requested_ip) >= 0) {
+diff --git a/networking/udhcp/dhcpc.h b/networking/udhcp/dhcpc.h
+index 19b054b..9ef1f02 100644
+--- a/networking/udhcp/dhcpc.h
++++ b/networking/udhcp/dhcpc.h
+@@ -28,6 +28,11 @@ struct client_data_t {
+ 	smallint state;
+ } FIX_ALIASING;
+ 
++/* Values for client_data.listen_mode */
++#define LISTEN_NONE   0
++#define LISTEN_KERNEL 1
++#define LISTEN_RAW    2
++
+ /* server_config sits in 1st half of bb_common_bufsiz1 */
+ #define client_data (*(struct client_data_t*)(&bb_common_bufsiz1[COMMON_BUFSIZE / 2]))
+ 
+diff --git a/networking/udhcp/packet.c b/networking/udhcp/packet.c
+index f9dc11d..41dce72 100644
+--- a/networking/udhcp/packet.c
++++ b/networking/udhcp/packet.c
+@@ -257,3 +257,47 @@ int FAST_FUNC udhcp_send_kernel_packet(struct dhcp_packet *dhcp_pkt,
+ 	}
+ 	return result;
+ }
++
++#if ENABLE_UDHCPC
++/* Send from fd, the socket the client listens on (bound to *:68 and
++ * to the interface), with source_nip as the source address.
++ *
++ * Do not send a unicast which expects a reply from a socket of its own,
++ * as udhcp_send_kernel_packet() does: bound to source_nip:68 and
++ * connected to the server, that socket is looked up before the
++ * listening one for the server's reply, so a reply which arrives
++ * before it is closed is queued on it, and close() discards it.
++ */
++int FAST_FUNC udhcp_send_kernel_packet_from_fd(int fd,
++		struct dhcp_packet *dhcp_pkt,
++		uint32_t source_nip,
++		uint32_t dest_nip, int dest_port)
++{
++	struct sockaddr_in from;
++	struct sockaddr_in to;
++	unsigned padding;
++	int result;
++
++	memset(&from, 0, sizeof(from));
++	from.sin_family = AF_INET;
++	from.sin_addr.s_addr = source_nip;
++
++	memset(&to, 0, sizeof(to));
++	to.sin_family = AF_INET;
++	to.sin_port = htons(dest_port);
++	to.sin_addr.s_addr = dest_nip;
++
++	udhcp_dump_packet(dhcp_pkt);
++	padding = DHCP_OPTIONS_BUFSIZE - 1 - udhcp_end_option(dhcp_pkt->options);
++	if (padding > DHCP_SIZE - 300)
++		padding = DHCP_SIZE - 300;
++	/* IP_PKTINFO sets the source address; the socket's
++	 * device binding keeps the packet on the interface.
++	 */
++	result = send_to_from(fd, dhcp_pkt, DHCP_SIZE - padding, /*flags:*/ 0,
++			(struct sockaddr *)&to, (struct sockaddr *)&from, sizeof(to));
++	if (result < 0)
++		bb_simple_perror_msg("sendmsg");
++	return result;
++}
++#endif

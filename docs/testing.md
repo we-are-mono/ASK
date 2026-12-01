@@ -537,7 +537,9 @@ that differs from the checkout and checks each selected test's required tools.
 
 Native lifecycle tests use the actual protocol daemons: `flowtable_dhcp.py`
 checks unchanged renewal, renewal after the server loses its lease database,
-and a new WAN lease; `flowtable_slaac.py` checks
+and a new WAN lease; `dhcp_client_renew.py` holds the image's udhcpc in every
+`close()` under strace and checks that a forced renewal still completes from
+the server's unicast ACK (A444); `flowtable_slaac.py` checks
 advertised prefix deprecation, existing sockets and new source selection;
 `flowtable_ike.py` negotiates IKEv2, rekeys a child SA and restarts its owned
 peer. Their DHCP/RA segments and peer daemons are isolated test resources.
