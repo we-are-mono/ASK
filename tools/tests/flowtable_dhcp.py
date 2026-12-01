@@ -1,4 +1,11 @@
-"""Native DHCP renewal preserves mappings; an address change retires them."""
+"""Native DHCP renewal preserves mappings; an address change retires them.
+
+Every run keeps the receive evidence of _receive_evidence.py (A444: a
+renewal's ACK, logged as sent by the server, once in a full suite never
+reached the client). ASK_DHCP_DUT_LOAD=N runs N busy loops on the DUT from
+the unforced renewal on, for reproduction attempts under CPU contention;
+unset, the case runs as it always has.
+"""
 
 import asyncio
 from functools import partial
@@ -17,11 +24,14 @@ from _flowtable_connections import consistent, healthy, peer
 from _flowtable_policy import CONFIG, apply, candidate, stop
 from _flowtable_rig import DPORT, drive
 from _native_process import dut_process
+from _receive_evidence import ReceiveEvidence
 from _topology import TARGET_LAN_IF, TARGET_WAN_IF, TopologyStack, dut_vlan_subif
 
 pytestmark = pytest.mark.requires("udhcpc")
 SERVER, FIRST, SECOND, ENDPOINT = "198.18.112.1", "198.18.112.10", "198.18.112.11", "198.18.113.2"
 PORT = DPORT + 3120
+# The WAN host's standing bench VLAN (_topology.py); its device there is wan3900.
+VID = 3900
 GATEWAY_CONFIG = Path(__file__).resolve().parents[2] / "meta-ask/recipes-ask/config/files/dnsmasq-gateway.conf"
 
 
@@ -50,6 +60,7 @@ async def test_renewal_and_address_change(rig):
 
     with tempfile.TemporaryDirectory(prefix="ask-dhcp-") as directory:
         root = Path(directory)
+        evidence = None
         try:
             await local("ip", "netns", "add", namespace)
             stack.push(partial(local, "ip", "netns", "del", namespace))
@@ -61,7 +72,7 @@ async def test_renewal_and_address_change(rig):
                 await local("ip", "-n", namespace, "link", "set", dev, "up")
             await local("ip", "-n", namespace, "addr", "add", SERVER + "/24", "dev", "eth3")
             await local("ip", "-n", namespace, "addr", "add", ENDPOINT + "/32", "dev", "lo")
-            iface = await dut_vlan_subif(stack, r.target, r.session, parent=TARGET_WAN_IF, vid=3900)
+            iface = await dut_vlan_subif(stack, r.target, r.session, parent=TARGET_WAN_IF, vid=VID)
             result = await console_command(con, "cat", f"/sys/class/net/{iface}/address")
             mac = result["stdout"].strip()
             hosts = root / "hosts"
@@ -118,6 +129,12 @@ root = Path({str(root)!r}); root.mkdir()
 hook = root / 'hook.py'; hook.write_text({hook!r}); hook.chmod(0o700)
 ''')
             stack.push(partial(console_command, con, "rm", "-rf", str(root)))
+            # From before the first DISCOVER, so the initial exchange -- the
+            # same addresses and ports as every renewal's ACK -- is the baseline.
+            evidence = ReceiveEvidence(r, con, stack, prefix="dhcp", root=str(root), parent=TARGET_WAN_IF,
+                                       device=iface, vid=VID, namespace=namespace, peer="eth3",
+                                       lower="wan3900", mac=mac)
+            await evidence.start()
             await dut_process(stack, con, ["udhcpc", "-f", "-n", "-i", iface,
                 "-s", str(root / "hook.py"), "-p", str(root / "client.pid"), "-t", "3", "-T", "2"],
                 base=str(root / "client"))
@@ -134,7 +151,7 @@ print(json.dumps([json.loads(line) for line in path.read_text().splitlines()] if
                     if any(row["new"] == address for row in records[after:]):
                         return records
                     assert server.poll() is None, (root / "server.log").read_text()
-                    assert asyncio.get_running_loop().time() < deadline, records
+                    assert asyncio.get_running_loop().time() < deadline, (records, evidence.pointer())
                     await asyncio.sleep(0.3)
 
             async def renew():
@@ -187,10 +204,22 @@ os.kill(pid, signal.SIGUSR1)
                 # Traffic runs throughout, or the idle flow would age out.
                 previous = len(records)
                 await p.rpc("start", [0], count=0, interval=0.02, allow_loss=True, udp_timeout=0.1)
+                started = asyncio.get_running_loop().time()
                 try:
-                    records = await events(FIRST, previous, timeout=75)
+                    for n in range(int(os.environ.get("ASK_DHCP_DUT_LOAD", "0"))):
+                        await dut_process(stack, con, ["sh", "-c", "while :; do :; done"],
+                                          base=str(root / f"load-{n}"))
+                    # Both snapshots inside the stream, which keeps the flows
+                    # alive for the mapping checks; the first inside its 75 s,
+                    # so what it takes is not added to the window.
+                    await evidence.open("renewal")
+                    records = await events(FIRST, previous,
+                                           timeout=75 - (asyncio.get_running_loop().time() - started))
                 finally:
-                    report = (await p.rpc("stop", [0]))["0"]
+                    try:
+                        await evidence.close("renewal")
+                    finally:
+                        report = (await p.rpc("stop", [0]))["0"]
                 assert [row["event"] for row in records[previous:]] == ["renew"], records
                 assert report["received"] > 0 and report["lost"] == 0, report
                 assert await mapping(p, FIRST) == original
@@ -220,6 +249,8 @@ os.kill(pid, signal.SIGUSR1)
                                             "new_cookies": sorted(replacement)})
         finally:
             try:
+                if evidence:
+                    await evidence.snapshot("end")
                 for name in ("server.log", "echo.log"):
                     if (root / name).exists():
                         r.record("dhcp-" + name, {"text": (root / name).read_text()})

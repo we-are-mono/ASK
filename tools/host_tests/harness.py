@@ -294,6 +294,98 @@ async def test_native_process_cleanup_owns_an_unacknowledged_launch(tmp_path, lo
     assert not stat.exists() or stat.read_text().split()[2] == "Z"
 
 
+async def test_receive_evidence_outlives_a_failed_case_and_leaves_no_capture(monkeypatch, tmp_path):
+    """Captures and snapshots run here as they would on the DUT and the far
+    end, a stand-in tcpdump in place of the real one: the case fails mid
+    window, and every capture is still stopped, collected and indexed, with
+    the step that could not run (no tracefs instance here) recorded, not
+    raised."""
+    import subprocess
+    import sys
+    from ask_orch.artifacts import artifact_dir
+    from ask_orch.uart import RunResult
+    import _receive_evidence
+
+    bin_dir, pids = tmp_path / "bin", tmp_path / "pids"
+    bin_dir.mkdir()
+    (bin_dir / "tcpdump").write_text(
+        "#!/bin/sh\n"
+        "out=''\n"
+        "while [ $# -gt 0 ]; do [ \"$1\" = -w ] && out=\"$2\"; shift; done\n"
+        "printf pcap > \"$out\"\n"
+        f"echo $$ >> {pids}\n"
+        "echo 'tcpdump: listening on stand-in' >&2\n"
+        "exec sleep 60\n")
+    (bin_dir / "tcpdump").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("ASK_TEST_RUN_DIR", str(tmp_path / "artifacts"))
+    root = tmp_path / "dut"
+    root.mkdir()
+
+    class Console:
+        session = None
+
+        def run(self, command, timeout=20):
+            done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=timeout)
+            return RunResult(command, done.stdout + done.stderr, done.returncode)
+
+        def python(self, source, timeout=20):
+            done = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True,
+                                  timeout=timeout)
+            return {"rc": done.returncode, "stdout": done.stdout + done.stderr}
+
+    class Target:
+        async def fs_read(self, session, path, max_bytes=1 << 20):
+            try:
+                data = Path(path).read_bytes()[:max_bytes]
+            except OSError as error:
+                return {"errno": error.errno, "content_hex": ""}
+            return {"errno": 0, "content_hex": data.hex(), "size": len(data)}
+
+        async def capture_start(self, session):
+            return "window"
+
+        async def capture_stop(self, session, capture):
+            return {"complete": True, "error": None, "splats": []}
+
+    def record(name, data):
+        (artifact_dir() / f"{name}.json").write_text(json.dumps(data))
+
+    r = SimpleNamespace(target=Target(), session=None, record=record)
+    stack = CleanupStack()
+    evidence = _receive_evidence.ReceiveEvidence(
+        r, Console(), stack, prefix="dhcp", root=str(root), parent="lo", device="lo.3900", vid=3900,
+        namespace="absent", peer="lo", lower="lo", mac="02:00:00:00:00:01")
+    evidence.trace = str(tmp_path / "no-tracefs" / "instance")
+    evidence.wan_exec = []
+    with pytest.raises(AssertionError, match="renewal lost"):
+        try:
+            await evidence.start()
+            await evidence.open("renewal")
+            raise AssertionError("renewal lost", evidence.pointer())
+        finally:
+            try:
+                await evidence.close("renewal")
+            finally:
+                await stack.teardown()
+
+    started = pids.read_text().split()
+    assert len(started) == 3, started
+    for pid in started:
+        stat = Path(f"/proc/{pid}/stat")
+        assert not stat.exists() or stat.read_text().split()[2] == "Z", pid
+    artifacts = artifact_dir()
+    for name in ("dhcp-dut-lo.pcap", "dhcp-dut-lo.3900.pcap", "dhcp-wan-lo.pcap"):
+        assert (artifacts / name).read_bytes() == b"pcap", name
+    index = json.loads((artifacts / "dhcp-evidence.json").read_text())
+    assert [error["step"] for error in index["errors"]] == ["drop trace"], index["errors"]
+    assert all("listening on" in capture["report"] for capture in index["captures"].values()), index
+    for label in ("renewal-before", "renewal-after"):
+        snapshot = json.loads((artifacts / f"dhcp-counters-{label}.json").read_text())
+        assert snapshot["dut"]["netdev"]["lo"]["rx_packets"] >= 0, snapshot
+    assert (artifacts / "dhcp-dmesg-renewal.json").exists()
+
+
 async def test_partial_setup_and_failed_undo_still_release_other_resources():
     stack = CleanupStack()
     released = []
