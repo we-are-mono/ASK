@@ -44,6 +44,7 @@ import pytest_asyncio
 from ask_orch.artifacts import artifact_dir
 from ask_orch.counters import kernel_rx_packets
 from ask_orch.uart import Console
+from _flowtable_jumbo import lan_mtu_once
 from _flowtable_rig import (HEALTH_BASELINE, Rig, command, console_command, read, release_latch,
                             stop_boot_daemon)
 from _flowtable_tcp import cpu, cpu_delta, software_tx
@@ -148,22 +149,6 @@ TWO_TAGS = "vlanport-trunk"
 LAN_BASE_MTU = 1500
 
 
-def _lan_nic_mtu(lan, mtu):
-    """The LAN VM's NIC at `mtu`, its link up again for five seconds running.
-    An ixgbe MTU change resets the port and retrains the link, which on this
-    bench's 10GBASE-T link has taken from seconds to over three minutes."""
-    result = lan.run(f"ip link set dev {LAN_NIC} mtu {mtu}")
-    assert result.rc == 0, result.stdout
-    started, stable = time.monotonic(), 0
-    while time.monotonic() < started + 300:
-        up = lan.run(f"cat /sys/class/net/{LAN_NIC}/operstate").stdout.strip() == "up"
-        stable = stable + 1 if up else 0
-        if stable >= 5:
-            return
-        time.sleep(1)
-    raise AssertionError(f"{LAN_NIC} stayed down after its MTU went to {mtu}")
-
-
 @pytest.fixture(scope="module", autouse=True)
 def lan_two_tags(lan, request):
     """A full-size frame with two tags is a tag longer than the LAN VM's port
@@ -178,10 +163,10 @@ def lan_two_tags(lan, request):
         yield
         return
     try:
-        _lan_nic_mtu(lan, LAN_BASE_MTU + 4)
+        lan_mtu_once(lan, LAN_BASE_MTU + 4)
         yield
     finally:
-        _lan_nic_mtu(lan, LAN_BASE_MTU)
+        lan_mtu_once(lan, LAN_BASE_MTU)
 
 
 async def _segment(r, stack, shape):

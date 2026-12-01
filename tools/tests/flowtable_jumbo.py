@@ -24,7 +24,6 @@ import asyncio
 import json
 import os
 import socket
-import time
 
 import pytest
 
@@ -42,6 +41,7 @@ from _flowtable_jumbo import (
     jumbo_burst,
     jumbo_path,
     lan_mtu,
+    lan_mtu_once,
     lan_route,
     linux_fragments,
     links_up,
@@ -87,17 +87,6 @@ def mtus_of(lan, wan):
     return {TARGET_LAN_IF: lan, TARGET_WAN_IF: wan}
 
 
-def _lan_mtu_once(lan, mtu):
-    """Set the LAN client's NIC MTU and wait for its link to come back."""
-    lan.run(f"ip link set dev {LAN_NIC} mtu {mtu}")
-    probe = f"cat /sys/class/net/{LAN_NIC}/operstate"
-    for _ in range(80):
-        if lan.run(probe).stdout.strip() == "up":
-            return
-        time.sleep(0.25)
-    raise AssertionError(f"{LAN_NIC} stayed down after its MTU went to {mtu}")
-
-
 @pytest.fixture(scope="module", autouse=True)
 def lan_jumbo(lan):
     """Every case here runs the LAN client at JUMBO, so its NIC goes there once
@@ -106,12 +95,12 @@ def lan_jumbo(lan):
     from one. The cases' own lan_mtu() calls then find it already set."""
     old = int(lan.run(f"cat /sys/class/net/{LAN_NIC}/mtu").stdout.strip())
     if old != JUMBO:
-        _lan_mtu_once(lan, JUMBO)
+        lan_mtu_once(lan, JUMBO)
     try:
         yield
     finally:
         if old != JUMBO:
-            _lan_mtu_once(lan, old)
+            lan_mtu_once(lan, old)
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["upload", "download"])

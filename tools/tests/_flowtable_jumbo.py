@@ -116,6 +116,24 @@ while True:
 LAN_RECOVERY = 360
 
 
+def lan_mtu_once(lan, mtu, dev=LAN_NIC):
+    """The LAN client's NIC at `mtu` for a module fixture, through the sync LAN
+    handle, its link then up five seconds running, as lan_up(stable=5) asks: an
+    ixgbe MTU change resets the port and retrains the link, which on this
+    bench's copper SFP link can come up, drop two seconds later and take
+    minutes to come back."""
+    result = lan.run(f"ip link set dev {dev} mtu {mtu}")
+    assert result.rc == 0, result.stdout
+    started, stable = time.monotonic(), 0
+    while time.monotonic() < started + LAN_RECOVERY:
+        up = lan.run(f"cat /sys/class/net/{dev}/operstate").stdout.strip() == "up"
+        stable = stable + 1 if up else 0
+        if stable >= 5:
+            return
+        time.sleep(1)
+    raise AssertionError(f"{dev} not up 5 s running within {LAN_RECOVERY} s of its MTU going to {mtu}")
+
+
 async def links_up(r):
     """Both ends of the LAN cable, the client's held up a few seconds, and the
     DUT's WAN port, then a moment for the switch and neighbours to settle."""
@@ -158,7 +176,9 @@ async def lan_mtu(stack, r, mtu, dev=LAN_NIC):
         return result
     checked(await lan_run(r.lan, f"ip link set dev {dev} mtu {mtu}"))
     stack.push(restore)
-    await lan_up(r, dev)
+    # The case's own traffic gets the same: a link that came up for an
+    # instant can drop two seconds later and stay down past the case.
+    await lan_up(r, dev, timeout=LAN_RECOVERY, stable=5)
 
 
 # ---- the WAN host -----------------------------------------------------------
