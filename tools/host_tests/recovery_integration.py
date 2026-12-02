@@ -311,38 +311,50 @@ while :; do systemd-notify WATCHDOG=1; sleep 0.2; done
 '''
 
 
-def user_manager():
-    """Whether a systemd user manager answers here to run transient units."""
+def manager():
+    """The systemd manager that answers here to run transient units, as its
+    systemctl/systemd-run scope arguments and the runtime directory it finds
+    unit files in; None if none does. As root -- a release run takes the whole
+    suite under sudo, where root has no user manager -- the system manager;
+    otherwise the user's."""
     if not shutil.which("systemd-run") or not shutil.which("systemctl"):
-        return False
-    state = run_process(["systemctl", "--user", "is-system-running"], capture_output=True,
+        return None
+    if os.geteuid() == 0:
+        scope, units = [], Path("/run/systemd/system")
+    elif os.environ.get("XDG_RUNTIME_DIR"):
+        scope, units = ["--user"], Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd/user"
+    else:
+        return None
+    state = run_process(["systemctl", *scope, "is-system-running"], capture_output=True,
                         text=True, timeout=10)
-    return state.stdout.strip() in {"running", "degraded"}
+    return (scope, units) if state.stdout.strip() in {"running", "degraded"} else None
 
 
 def test_systemd_monitor_stops_cleanly_past_an_unkillable_child(tmp_path):
-    """The shipped monitor unit's service settings, run by a systemd user
-    manager around a stand-in monitor. A restart and a stop with a child the
-    manager cannot end in time -- the RTNL waiter -- end clean, with no reset
-    asked for, and leave the child to finish as the waiter must; the monitor
-    giving up or hanging still asks for one (A497). The reset unit belongs to
-    the system manager and reboots: a stand-in with its own name takes its
-    place in OnFailure= and ExecStopPost=, and only records that it ran --
-    started by OnFailure=, with the result the unit ended on, which only a
-    unit it starts is given."""
-    if not user_manager():
-        pytest.skip("no systemd user manager to run transient units in")
+    """The shipped monitor unit's service settings, run by a systemd manager
+    (the user's, or the system's as root) around a stand-in monitor. A restart
+    and a stop with a child the manager cannot end in time -- the RTNL waiter
+    -- end clean, with no reset asked for, and leave the child to finish as the
+    waiter must; the monitor giving up or hanging still asks for one (A497).
+    The reset unit reboots: a stand-in with its own name takes its place in
+    OnFailure= and ExecStopPost=, and only records that it ran -- started by
+    OnFailure=, with the result the unit ended on, which only a unit it starts
+    is given."""
+    answered = manager()
+    if not answered:
+        pytest.skip("no systemd manager to run transient units in")
+    scope, found = answered
     directives = unit_directives(RECOVERY_UNIT)
     tag = f"ask-recovery-test-{os.getpid()}"
     reboot = f"{tag}-reboot.service"
     monitor, children, requests = tmp_path / "monitor", tmp_path / "children", tmp_path / "requests"
     monitor.write_text(STAND_IN_MONITOR)
     monitor.chmod(0o755)
-    # ExecStopPost='s systemctl, run as the user's: a unit of theirs to start.
-    (tmp_path / "systemctl").write_text(f'#!/bin/sh\nexec {shutil.which("systemctl")} --user "$@"\n')
+    # ExecStopPost='s systemctl, run in the same manager: a unit of its to start.
+    (tmp_path / "systemctl").write_text(
+        f'#!/bin/sh\nexec {shutil.which("systemctl")} {" ".join(scope)} "$@"\n')
     (tmp_path / "systemctl").chmod(0o755)
-    # A unit file the user manager finds there when OnFailure= first names it.
-    found = Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd/user"
+    # A unit file the manager finds there when OnFailure= first names it.
     made = not found.exists()
     found.mkdir(parents=True, exist_ok=True)
     (found / reboot).write_text(
@@ -369,7 +381,7 @@ def test_systemd_monitor_stops_cleanly_past_an_unkillable_child(tmp_path):
                 settings.append(f"{key}={value.replace(REBOOT_UNIT, reboot)}")
         settings += [f'Environment="PATH={tmp_path}:/usr/local/bin:/usr/bin:/bin"',
                      f'Environment="TEST_ROOT={tmp_path}"', f"Environment=MONITOR={mode}"]
-        run_process(["systemd-run", "--user", "--quiet", f"--unit={unit}",
+        run_process(["systemd-run", *scope, "--quiet", f"--unit={unit}",
                      *[arg for setting in settings for arg in ("-p", setting)], str(monitor)],
                     check=True, timeout=30)
         return unit
@@ -382,7 +394,7 @@ def test_systemd_monitor_stops_cleanly_past_an_unkillable_child(tmp_path):
         return text(requests).split()
 
     def show(unit):
-        shown = run_process(["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "Result"],
+        shown = run_process(["systemctl", *scope, "show", unit, "-p", "ActiveState", "-p", "Result"],
                             capture_output=True, text=True, check=True, timeout=30).stdout
         return dict(line.split("=", 1) for line in shown.splitlines())
 
@@ -396,8 +408,8 @@ def test_systemd_monitor_stops_cleanly_past_an_unkillable_child(tmp_path):
         requests.write_text("")
         before = len(pids())
         unit = start("run")
-        run_process(["systemctl", "--user", "restart", unit], check=True, timeout=30)
-        run_process(["systemctl", "--user", "stop", unit], check=True, timeout=30)
+        run_process(["systemctl", *scope, "restart", unit], check=True, timeout=30)
+        run_process(["systemctl", *scope, "stop", unit], check=True, timeout=30)
         assert show(unit) == {"ActiveState": "inactive", "Result": "success"}, show(unit)
         # OnFailure= would have queued its start by the time stop returned.
         assert requested(1) == [], text(requests)
@@ -414,8 +426,8 @@ def test_systemd_monitor_stops_cleanly_past_an_unkillable_child(tmp_path):
             except ProcessLookupError:
                 pass
         for unit in [*units, reboot]:
-            run_process(["systemctl", "--user", "stop", unit], capture_output=True, timeout=30)
-            run_process(["systemctl", "--user", "reset-failed", unit], capture_output=True, timeout=30)
+            run_process(["systemctl", *scope, "stop", unit], capture_output=True, timeout=30)
+            run_process(["systemctl", *scope, "reset-failed", unit], capture_output=True, timeout=30)
         (found / reboot).unlink(missing_ok=True)
         if made:
             try:
