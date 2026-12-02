@@ -1886,6 +1886,16 @@ void *qman_get_affine_portal(int cpu);
 int qman_affine_portal_eqcr_fill(int cpu);
 
 /**
+ * qman_affine_portal_dqrr_held - entries of @fqid @cpu has yet to poll
+ *
+ * Of the entries QMan has put in @cpu's dequeue ring past the CPU's cursor,
+ * those of frame queue @fqid, read on @cpu itself: for a test that holds a
+ * portal's entries of a queue across its teardown. Sleeps (an IPI); -ENODEV
+ * without a portal.
+ */
+int qman_affine_portal_dqrr_held(int cpu, u32 fqid);
+
+/**
  * qman_affine_portal_dqrr_pending - entries @cpu's portal holds unconsumed
  *
  * What the portal has dequeued into its ring and the CPU has not processed,

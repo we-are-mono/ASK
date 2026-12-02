@@ -1828,6 +1828,9 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 		return ERR_PTR(-EIO);
 	}
 	cdx_create_type_fqid_info_in_procfs(&q->fq, UNSPECIFIED, NULL, NULL);
+#ifdef CDX_DEBUG_FLOWTABLE
+	cdx_portal_faults_steer_queue(q->fq.fqid, true);
+#endif
 	return q;
 }
 
@@ -1840,8 +1843,15 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
  * still holds `q` (the slot's pointer was cleared before this). */
 static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q)
 {
+#ifdef CDX_DEBUG_FLOWTABLE
+	u32 fqid = q->fq.fqid;
+#endif
+
 	WRITE_ONCE(q->wg, NULL);
 	cdx_destroy_fq(&q->fq);
+#ifdef CDX_DEBUG_FLOWTABLE
+	cdx_portal_faults_steer_queue(fqid, false);
+#endif
 	free_percpu(q->pc);
 	kfree(q);
 }
@@ -1870,6 +1880,9 @@ static void cdx_wg_steer_unlink(struct cdx_wg_steer *s)
 	int rc;
 
 	if (READ_ONCE(s->state) == CDX_WG_STEER_INSTALLED) {
+#ifdef CDX_DEBUG_FLOWTABLE
+		cdx_portal_faults_steer_unlink();
+#endif
 		/* The entry first, as it is what enqueues to the queue. Owns
 		 * the entry from here on, whichever way it goes. */
 		rc = cdx_ehash_steer_del(s->ct);
@@ -1882,6 +1895,9 @@ static void cdx_wg_steer_unlink(struct cdx_wg_steer *s)
 			cdx_wg_rxq_destroy(q);
 		else
 			cdx_wg_rxq_abandon(q);
+#ifdef CDX_DEBUG_FLOWTABLE
+		cdx_portal_faults_steer_unlinked();
+#endif
 	}
 	s->ct = NULL;
 	s->fails = 0;

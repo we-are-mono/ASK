@@ -638,6 +638,25 @@ arrived and 16 KiB of handshakes (A436).
 Each floor can be overridden with an environment variable named beside it
 (`ASK_WIREGUARD_MIN_GBPS` here).
 
+`flowtable_wireguard_steer_teardown.py` takes a tunnel's steer out while
+another CPU's portal still holds frames of its queue (A442). A mark rule on
+input for the peer's outer packets holds the steer (A498) while the download
+carries on in software; each round first arms cdx's `wg_steer_mute` knob
+(`CDX_DEBUG_FLOWTABLE`), which at the next steer unlink masks the portal
+interrupt of a CPU other than the first and the unlink's own, for 20, 300 or
+1500 ms, a timer enabling it again whatever the teardown is doing then. Once
+the mute has ended the rule goes, and the steer must come back and carry the
+download again. The kernel log must gain no `QMan: no fq for dq`, no KASAN
+report and no host-command timeout; no steer queue may be made on an FQID
+released while the mask stood, which would take the held frames with no line
+in the log (the knob's `reused`); and at least one round must have muted a
+portal holding frames across a whole unlink (`held` entries,
+`unlinked_muted`). `tools/host_tests/wireguard_steer_teardown.py`
+drives the same teardown, and the faults the rig cannot arrange (a portal
+QMan stops answering, an enqueue ring it consumes late, a retirement whose
+last notification never comes), through the production cdx and SDK code
+against a modelled QMan.
+
 `flowtable_jumbo.py` carries MTU 9000 on every hop: offloaded NAT TCP at
 8 Gbit/s each way and byte-exact 8972-byte UDP, a VLAN at 9000, a LAN at 9000
 behind a WAN at 1500 (TCP offloaded, oversized UDP fragmented by Linux, ICMP

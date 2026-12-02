@@ -1389,6 +1389,50 @@ void *qman_get_affine_portal(int cpu)
 }
 EXPORT_SYMBOL(qman_get_affine_portal);
 
+struct dqrr_held {
+	struct qman_portal *p;
+	u32 fqid;
+	int n;
+};
+
+/* On the portal's own CPU, which sees its ring as its poll does: the entries
+ * past the CPU's cursor, up to the producer index, of frame queue c->fqid.
+ * Each line invalidated first, as the poll does before it reads one; nothing
+ * consumed or moved. */
+static void dqrr_held_fn(void *arg)
+{
+	struct dqrr_held *c = arg;
+	struct qm_portal *portal = &c->p->p;
+	u8 i, pi;
+
+	pi = qm_in(DQRR_PI_CINH) & (QM_DQRR_SIZE - 1);
+	for (i = DQRR_PTR2IDX(portal->dqrr.cursor); i != pi;
+	     i = (i + 1) & (QM_DQRR_SIZE - 1)) {
+		const struct qm_dqrr_entry *e = portal->dqrr.ring + i;
+
+		dcbi(e);
+		if (qm_fqid_get(e) == c->fqid)
+			c->n++;
+	}
+}
+
+/* Of the entries QMan has put in a CPU's dequeue ring that the CPU has not
+ * polled yet, those of frame queue @fqid: for a test that holds a portal's
+ * entries of a queue across the queue's teardown. Read on that CPU (an IPI,
+ * which a masked portal interrupt does not stop), so sleeps; -ENODEV for a
+ * CPU without a portal of its own. */
+int qman_affine_portal_dqrr_held(int cpu, u32 fqid)
+{
+	struct dqrr_held c = { .p = affine_portals[cpu], .fqid = fqid };
+	int rc;
+
+	if (!c.p || !c.p->config)
+		return -ENODEV;
+	rc = smp_call_function_single(cpu, dqrr_held_fn, &c, 1);
+	return rc ? rc : c.n;
+}
+EXPORT_SYMBOL(qman_affine_portal_dqrr_held);
+
 /* The entries a CPU's portal has dequeued into its ring that the CPU has not
  * consumed yet: frames waiting on that CPU however its channel's work queues
  * stand. Two register reads from any CPU, for a report; a full ring reads as

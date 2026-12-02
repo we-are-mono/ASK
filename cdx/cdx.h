@@ -50,6 +50,14 @@ typedef void (*cdx_deinit_func)(void);
 void register_cdx_deinit_func(cdx_deinit_func func);
 /* Test-only portal loads (cdx_portal_faults.c); nothing in production. */
 void cdx_portal_faults_init(void);
+#ifdef CDX_DEBUG_FLOWTABLE
+/* A WireGuard steer's unlink begins, and has taken its entry and queue out
+ * (cdx_wg_steer_unlink()): where wg_steer_mute masks a portal. */
+void cdx_portal_faults_steer_unlink(void);
+void cdx_portal_faults_steer_unlinked(void);
+/* A steer queue made, or released with its FQID (cdx_wg.c). */
+void cdx_portal_faults_steer_queue(u32 fqid, bool made);
+#endif
 /* Test-only receive pool leak (cdx_pool_faults.c); nothing in production. */
 void cdx_pool_faults_init(void);
 /* Enter/leave a configuration or terminal teardown transaction; entry must
