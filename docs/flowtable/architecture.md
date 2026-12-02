@@ -680,9 +680,11 @@ saw a reply, its mark, a translation or a helper -- that `ct state` and `ct
 mark` rules read, and the device names (`iifname`/`oifname`) rules match --
 the port's, and on the way out the WireGuard device's -- which a rename
 changes without a commit. Renewing it cannot be left to the adapter's worker:
-under a saturating download its passes started up to 3.2 s late on the shared
-unbound queue and 2.2 s late on cdx's control queue, and the tick's 2.6 s and
-1.5 s, past an answer's life, its frames then sent the port's way. So a
+while the portals' poll ran in softirq its passes started up to 3.2 s late on
+the shared unbound queue and 2.2 s late on cdx's control queue under a
+saturating download, and the tick's 2.6 s and 1.5 s, past an answer's life,
+its frames then sent the port's way; polled from threads, tens of
+milliseconds (A506), still no bound a frame can count on. So a
 steered frame, as a sealed one does,
 judges its own header, there and then from softirq (`cdx_wg_outer_rejudge()`),
 when the answer it found stands no more -- a commit, its age -- or is half its

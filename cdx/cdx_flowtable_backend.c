@@ -361,11 +361,9 @@ EXPORT_SYMBOL_NS_GPL(cdx_ft_assert_not_held, "ASK_CDX_FLOWTABLE");
  * qman_create_portal()). A work item at nice 0 on the kernel's shared queues
  * shares its CPU with that thread, slice by slice; when the poll ran in
  * softirq instead, on top of whatever task its interrupt found, a task at any
- * priority got only what it left (a transaction holder ran 15 ms of a 950 ms
- * hold, A402; a nice -20 task nothing for a 30 s transfer, A506), and control
- * items started up to 3.4 s after they were due on the shared queues, a
- * steer's install among them while its tunnel's frames took the miss path
- * (A456).
+ * priority got only what it left, and control items started seconds after
+ * they were due, a steer's install among them while its tunnel's frames took
+ * the miss path (A402, A456, A506; docs/flowtable/architecture.md).
  *
  * On this queue an item runs at nice -20 (WQ_HIGHPRI), in a pool only
  * high-priority unbound queues share: woken, it takes its CPU at the running
