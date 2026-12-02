@@ -51,8 +51,12 @@ What each case proves, and whether it failed on silicon without the fix
   the queue's entries with room to spare and the queue is empty behind them.
   With the ring filled instead, it passed unfixed: QMan held the retirement
   of a queue whose dequeue stalled on the full ring (`fq_unlink`/`fq_end`
-  now say so). With room in the ring, failing unfixed is expected; should it
-  pass there too, it guards the held-active queue against regression only.
+  now say so). With room in the ring the queue, not held active (A508), was
+  tentatively scheduled, no retirement pending, as its unlink began
+  (`fq_unlink` 2, five of its entries in the masked ring) and retired before
+  the mask ended (`fq_end` 1): only the teardown's wait for every portal kept
+  those entries from a released queue, as in the ordered cases. Not run
+  without that wait.
 
 Every case: the queue's own entries were in the muted ring as its unlink
 began, and the unlink ran on another CPU; the kernel log gains no "QMan: no fq

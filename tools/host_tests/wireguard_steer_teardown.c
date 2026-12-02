@@ -1825,8 +1825,8 @@ static void scenario_stuck_one(void)
 	model_run(10 * MS);
 }
 
-/* A queue on one CPU's channel, held active by a muted portal, its
- * retirement pending -- and an FQRNI for its FQID, an earlier owner's, late
+/* A queue on one CPU's channel, its frames behind a muted portal's full ring,
+ * its retirement pending -- and an FQRNI for its FQID, an earlier owner's, late
  * in the message ring: it must not end the retirement QMan has not done. */
 static void scenario_stale_fqrni(void)
 {

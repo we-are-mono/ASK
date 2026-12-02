@@ -660,6 +660,19 @@ and which the next install feeds again: only a steer's end tears its queue
 down, never the hooks coming and going, and that teardown waits until no
 CPU's portal holds anything of the queue (`qman_portals_quiesce()`, A442).
 
+No WireGuard queue is held active (`cdx_wg_fq_opts()`). A held queue is in no
+work queue while its portal holds an entry of it, and the portals' prioritized
+dequeue never picks it there: it gets at most three of the ring's fifteen
+entries a turn while queues not held fill the rest. With the per-CPU seal
+queues held, against a tunnel's steer queue, whose download frames every
+portal takes, two tunnels both ways (`test_rate[2T-bidir]`, KASAN) moved
+uploads of 2-86 Mbit/s against downloads of 400-500; not held, on the same
+boot, 277-410 against 111-230, the split from before the hold (A508). The
+teardown needs no hold: it waits out every portal for every queue, as it must
+for an ordered one, whose spread over the portals a hold would undo. Four
+tunnels both ways still leave the KASAN image's downloads a few tens of Mbit/s
+against some 250 up, as before the hold (A502).
+
 An answer is good for three seconds (`CDX_WG_OUTER_TTL`) from when its walk
 read the facts, which bounds what it read beside the ruleset: the outer
 conntrack entry -- whether there is one, which way it was opened, whether it

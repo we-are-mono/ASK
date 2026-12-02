@@ -305,14 +305,16 @@ static bool cdx_wg_find_gone(const struct net_device *dev)
  * stashing the classifier's own CPU queues use, and congestion group `cgr`:
  * the seal queues' or the steer queues'.
  *
- * Held active, as the IPsec and detour queues are: a queue on one CPU's
- * channel stays active in that portal while the portal holds entries of it,
- * so its retirement completes only once the CPU has taken every one -- what
- * a teardown needs (A442). Not held active, QMan was seen to do as much while
- * the queue's dequeue stalled on that portal's full ring; held active, it
- * does so whenever the portal holds an entry of it, a full ring or not. An
- * ordered queue, whose frames every portal takes, is not held active
- * (cdx_wg_rxq_create()). */
+ * Not held active. A held queue is in no work queue while its portal holds
+ * an entry of it, and the portals' prioritized dequeue never picks it there:
+ * it gets up to three of the ring's fifteen entries a turn while every queue
+ * not held fills the rest, so a seal queue held lost its CPU to the steer
+ * queues, whose frames every portal takes, and a tunnel's uploads starved
+ * while it downloaded (A508, docs/flowtable/architecture.md). A teardown
+ * does not need the hold: it waits out every portal, after the queue retired
+ * and before it goes out of service, for what each holds of it
+ * (qman_portals_quiesce(), cdx_drain_fqs()), as for an ordered queue, whose
+ * spread over every portal a hold would undo (A442). */
 static void cdx_wg_fq_opts(struct qm_mcc_initfq *opts, u32 fqid, u16 channel,
 			   const struct qman_cgr *cgr)
 {
@@ -324,7 +326,7 @@ static void cdx_wg_fq_opts(struct qm_mcc_initfq *opts, u32 fqid, u16 channel,
 			QM_INITFQ_WE_CGID;
 	opts->fqd.dest.channel = channel;
 	opts->fqd.dest.wq = CDX_WG_WQ;
-	opts->fqd.fq_ctrl = QM_FQCTRL_CGE | QM_FQCTRL_HOLDACTIVE;
+	opts->fqd.fq_ctrl = QM_FQCTRL_CGE;
 	opts->fqd.cgid = (u8)cgr->cgrid;
 	opts->fqd.context_a.stashing.exclusive =
 		QM_STASHING_EXCL_DATA | QM_STASHING_EXCL_ANNOTATION;
@@ -1906,10 +1908,7 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 		opts.fqd.dest.channel = ((struct dpa_priv_s *)netdev_priv(port))->channel;
 		/* Default scheduling keeps an active queue on the one portal it
 		 * was given, waiting on that portal's ring while the others idle;
-		 * avoid-blocking hands each frame to any portal with room, which
-		 * holding it active would undo. Its teardown waits for every
-		 * portal instead (qman_portals_quiesce()). */
-		opts.fqd.fq_ctrl &= ~QM_FQCTRL_HOLDACTIVE;
+		 * avoid-blocking hands each frame to any portal with room. */
 		opts.fqd.fq_ctrl |= QM_FQCTRL_ORP | QM_FQCTRL_AVOIDBLOCK;
 		opts.we_mask |= QM_INITFQ_WE_ORPC;
 		opts.fqd.orprws = CDX_WG_ORP_WINDOW;
