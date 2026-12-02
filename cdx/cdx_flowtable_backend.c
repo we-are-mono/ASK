@@ -356,36 +356,29 @@ void cdx_ft_assert_not_held(void)
 }
 EXPORT_SYMBOL_NS_GPL(cdx_ft_assert_not_held, "ASK_CDX_FLOWTABLE");
 
-/* The control queue. A saturating download keeps every CPU in softirq,
- * NAPI's mostly at the exit of the portals' interrupts: there it runs on top
- * of whatever task was interrupted, up to MAX_SOFTIRQ_TIME an interrupt and
- * again at the next one, and process context gets what is left between them
- * (a transaction holder ran 15 ms of a 950 ms hold without once being
- * switched out, A402). A work item at nice 0 on the kernel's shared queues
- * shares that remainder with ksoftirqd and every other task on its CPU, slice
- * by slice. Measured with four WireGuard tunnels saturating the PERF image:
- * control items started up to 3.4 s after they were due there, bound and
- * unbound workers alike, and no CPU was idle for a moment during any wait
- * over a second -- the outer worker 3.2 s, the tc sample 3.1 s, the counter
- * pass that retires a tunnel direction for a new rule 2.7 s (A504), a
- * steer's install 428 ms, while the tunnel's frames took the miss path
+/* The control queue. A saturating download keeps every CPU receiving, each
+ * CPU's portal polled by a NAPI thread of its own at nice 0 (qman_high.c,
+ * qman_create_portal()). A work item at nice 0 on the kernel's shared queues
+ * shares its CPU with that thread, slice by slice; when the poll ran in
+ * softirq instead, on top of whatever task its interrupt found, a task at any
+ * priority got only what it left (a transaction holder ran 15 ms of a 950 ms
+ * hold, A402; a nice -20 task nothing for a 30 s transfer, A506), and control
+ * items started up to 3.4 s after they were due on the shared queues, a
+ * steer's install among them while its tunnel's frames took the miss path
  * (A456).
  *
  * On this queue an item runs at nice -20 (WQ_HIGHPRI), in a pool only
  * high-priority unbound queues share: woken, it takes its CPU at the running
- * task's next preemption point and keeps it against nice-0 ones; unbound, it
- * goes wherever there is room. Under the same load the install started at
- * most 3 ms late, the counter pass, the tick and the tc sample 1.5 s, the
- * outer worker 2.2 s: the remainder softirq leaves, no more -- the late ones
- * waited together with no CPU idle, then ran back to back on one worker. No
- * task runs ahead of softirq (A506); a holder of the transaction or RTNL at
- * nice 0 keeps its own pace, neither lock lending its holder a waiter's
- * priority; and a worker the pool has to add still comes from kthreadd, at
- * nice 0, though the pool keeps those it made idle for minutes. Which
- * is why every item that puts the hardware in line with Linux is here, not
- * some: the adapter's offers, rechecks, retirements and learners take the
- * transaction from each other. No rescuer (WQ_MEM_RECLAIM): nothing here
- * reclaims memory, and with one, a flush of an item here would wait on the
+ * task's next preemption point and keeps it against the poll threads and
+ * every other nice-0 task; unbound, it goes wherever there is room. A holder
+ * of the transaction or RTNL at nice 0 keeps its own pace, neither lock
+ * lending its holder a waiter's priority; and a worker the pool has to add
+ * still comes from kthreadd, at nice 0, though the pool keeps those it made
+ * idle for minutes. Which is why every item that puts the hardware in line
+ * with Linux is here, not some: the adapter's offers, rechecks, retirements
+ * and learners take the transaction from each other. No rescuer
+ * (WQ_MEM_RECLAIM): nothing here reclaims memory, and with one, a flush of
+ * an item here would wait on the
  * whole queue as lockdep sees it -- the egress drain flushes the retirement
  * under RTNL, which the tc sample and the learners take here -- and every
  * flush from here of Netfilter's own queues would warn
@@ -1020,9 +1013,9 @@ EXPORT_SYMBOL_NS_GPL(cdx_ft_egress_supported, "ASK_CDX_FLOWTABLE");
  * and while no invalidation is in progress nothing else retries it: least of
  * all one CDX parked for a multicast or IPsec delete, which only another delete
  * of that kind would otherwise release. So admission retries it itself, at
- * most once a second: a sync under RTNL can busy-wait on the host-command
- * channel, and a wedged channel would otherwise be asked once per offered
- * flow. */
+ * most once a second: a sync under RTNL can wait up to a second on the
+ * host-command channel, and a wedged channel would otherwise be asked once
+ * per offered flow. */
 static unsigned long ft_retry_at;
 
 static void cdx_ft_retry_pending(void)

@@ -28,6 +28,15 @@
 #define dump_stack() ((void)0)
 static unsigned long jiffies;
 static uint32_t jiffies_to_msecs(unsigned long j) { return j * 4; }
+static unsigned long msecs_to_jiffies(unsigned int ms) { return ms / 4; }
+/* The sender sleeps for its answer, never with interrupts off; an answer not
+ * in by then never comes here, so the wait runs out at its deadline. */
+typedef struct { int unused; } wait_queue_head_t;
+static unsigned irq_depth;
+#define might_sleep() assert(!irq_depth)
+#define wake_up(wq) ((void)(wq))
+#define wait_event_timeout(wq, condition, timeout) \
+    ((condition) ? 1L : (might_sleep(), jiffies += (timeout), (condition) ? 1L : 0L))
 #define DBG(level, msg) ((void)0)
 #include "scheme_hc_layout.inc"
 #include "scheme_set_production.inc"
@@ -41,7 +50,7 @@ static u_FmPcdKgIndirectAccessRegs indirect;
 static struct fman_kg_scheme_regs hardware;
 static t_HcFrame frames[HC_CMD_POOL_SIZE];
 static struct spin pcd_spin, kg_spin, hc_spin, env_spins[2];
-static unsigned allocations, spin_allocations, irq_depth, hardware_calls, qman_calls;
+static unsigned allocations, spin_allocations, hardware_calls, qman_calls;
 static bool fail_alloc, fail_spin, reject_command, omit_confirmation, reenter;
 static uint32_t fail_size;
 static t_DpaaFD pending;
@@ -82,7 +91,7 @@ void XX_UnlockIntrSpinlock(t_Handle p, uint32_t flags)
 }
 physAddress_t XX_VirtToPhys(void *p) { return (uintptr_t)p; }
 void *XX_PhysToVirt(physAddress_t p) { return (void *)(uintptr_t)p; }
-void XX_UDelay(uint32_t usecs) { assert(usecs == HC_CONFIRM_POLL_US && !irq_depth); }
+void XX_UDelay(uint32_t usecs) { assert(!"the sender spun for its answer"); }
 e_NetHeaderType FmPcdGetAliasHdr(t_FmPcd *p, uint8_t env, e_NetHeaderType hdr)
 { assert(!"alias extraction not part of this fixture"); return hdr; }
 t_Error FmPcdCcGetGrpParams(t_Handle tree, uint8_t group, uint32_t *bits, uint8_t *base)

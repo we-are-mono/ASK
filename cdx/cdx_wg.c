@@ -22,9 +22,11 @@
  * it lies (wg_fastpath_open()) and forwarded out of a DPAA port when the
  * flowtable holds its flow.
  *
- * Every dequeue callback runs in softirq: the portal's own NAPI drains it
- * (CONFIG_FSL_ASK_QMAN_PORTAL_NAPI, which registration requires), a volatile
- * dequeue included.
+ * Every dequeue callback runs with bottom halves off, on the portal's CPU: the
+ * portal's own NAPI thread drains it (CONFIG_FSL_ASK_QMAN_PORTAL_NAPI, which
+ * registration requires), a volatile dequeue included. What this file calls
+ * softirq context is that: no softirq interrupts it, and it is an RCU
+ * read-side section, as softirq is.
  *
  * WireGuard is optional. Its fast path and the flowtable's raw forward are
  * bound by name when the first device registers (cdx_wg_bind()), never
@@ -765,8 +767,8 @@ static int cdx_wg_outer_store(unsigned int i, const struct cdx_wg_outer *outer,
 /* Slot `i`'s answer for header `o`, judged by a frame that goes by it: one
  * that stands no more -- a header just noted, a commit, its age -- or one
  * past CDX_WG_OUTER_REFRESH. The adapter's worker cannot be relied on to give
- * it in time, nor the steers' tick, both process context, which a saturating
- * download leaves only what its softirq does not take (cdx_ctl_wq); the
+ * it in time, nor the steers' tick, both process context (cdx_ctl_wq), which a
+ * saturating download makes share every CPU with its portal's poll; the
  * frames that need the answer can. One frame a slot judges, at
  * most once a CDX_WG_OUTER_ASK_GAP, whichever claims it, and decides itself
  * by what it judged; the frames meanwhile, and every frame while no adapter
@@ -2157,7 +2159,7 @@ static int cdx_wg_steer_install(struct cdx_wg_steer *s, struct cdx_wg_dev *w,
  * busy CPU (wg_fastpath_rx_inline()). Only a tunnel that delivered since the
  * last tick counts, so an idle one leaves its CPU to the workers. Runs every
  * second while a steer is installed, on cdx's control queue: the CPUs it
- * looks for are those a saturating download keeps in softirq, where the
+ * looks for are those a saturating download keeps busy receiving, where the
  * shared queues' nice-0 work waits longest; reads the queues under RCU, as
  * the statistics do. ponytail: one-second hysteresis, no traffic weighting. */
 static void cdx_wg_inline_fn(struct work_struct *work);
@@ -2830,7 +2832,7 @@ err:
 bool cdx_wg_dev_supported(struct net_device *dev)
 {
 	/* The datapath runs every dequeue inline, which only portal NAPI
-	 * makes softirq context (see the top of this file). */
+	 * makes bottom-half context (see the top of this file). */
 	return IS_ENABLED(CONFIG_FSL_ASK_QMAN_PORTAL_NAPI) &&
 	       READ_ONCE(cdx_wg_ready) && dev &&
 	       net_eq(dev_net(dev), &init_net) && cdx_ft_wg_dev(dev);

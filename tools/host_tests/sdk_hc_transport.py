@@ -21,7 +21,7 @@ def test_sdk_hc_transport(tmp_path):
     (tmp_path / "qman_layout.inc").write_text(
         qman[qman.index("struct qm_fd {"):qman.index("#define QM_FD_DD_NULL")])
     (tmp_path / "hc_production.inc").write_text("\n".join(function(hc, name) for name in [
-        "FillBufPool", "GetBuf", "PutBuf", "EnQFrm", "FmHcQuiesce", "FmHcFree",
+        "FillBufPool", "GetBuf", "PutBuf", "HcAnswered", "EnQFrm", "FmHcQuiesce", "FmHcFree",
         "FmHcTxConf", "FmHcPcdSync", "FmHcPcdCcDoDynamicChange",
         "FmAllowHcUsage", "FmIsHcUsageAllowed",
     ]))

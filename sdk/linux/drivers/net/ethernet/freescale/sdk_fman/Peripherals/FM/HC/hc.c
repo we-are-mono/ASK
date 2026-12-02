@@ -33,8 +33,10 @@
 #define __ERR_MODULE__  MODULE_FM
 
 #include <linux/jiffies.h>
+#include <linux/kernel.h>
 #include <linux/lockdep.h>
 #include <linux/printk.h>
+#include <linux/wait.h>
 
 #include "std_ext.h"
 #include "error_ext.h"
@@ -74,8 +76,8 @@
 
 #define HC_CMD_POOL_SIZE                    (INTG_MAX_NUM_OF_CORES)
 /* Preserve the Linux wrapper's former one-second confirmation allowance. */
-#define HC_CONFIRM_POLLS                    10000
-#define HC_CONFIRM_POLL_US                  100
+/* How long a command's sender waits for its answer before it gives up on it. */
+#define HC_CONFIRM_MS                       1000
 
 #define BUILD_FD(len)                     \
 do {                                      \
@@ -142,6 +144,9 @@ typedef struct t_FmHc {
      * was: commands in flight together can each time out. While any is
      * unanswered the port is sent nothing more (HcUnanswered()). */
     bool                        timedOut[HC_CMD_POOL_SIZE];
+    /* Woken by every answer (FmHcTxConf()), for the senders waiting on
+     * theirs (EnQFrm()). */
+    wait_queue_head_t           answered;
 } t_FmHc;
 
 static const char *HcOpcodeName(uint32_t opcode)
@@ -291,12 +296,27 @@ static __inline__ void PutBuf(t_FmHc *p_FmHc, t_HcFrame *p_Buf, uint32_t seqNum)
     HcUnlock(p_FmHc, intFlags);
 }
 
+/* Whether command seqNum's answer has come (FmHcTxConf()). */
+static bool HcAnswered(t_FmHc *p_FmHc, uint32_t seqNum)
+{
+    uint32_t    intFlags = HcLock(p_FmHc);
+    bool        answered = p_FmHc->bufState[seqNum] == e_HC_BUF_READY;
+
+    HcUnlock(p_FmHc, intFlags);
+    return answered;
+}
+
+/* Sends a command and sleeps until its answer, which comes as a dequeue on the
+ * first CPU's portal, polled by that CPU's NAPI thread (FmHcTxConf()). A
+ * sender spinning on that CPU instead would keep the thread, and so its own
+ * answer, off it until it gave up. Every sender is in process context, under
+ * CDX's control mutex or its policer mutex but at module init and exit. */
 static __inline__ t_Error EnQFrm(t_FmHc *p_FmHc, t_DpaaFD *p_FmFd, uint32_t seqNum)
 {
     t_Error     err = E_OK;
     uint32_t    intFlags;
-    uint32_t    timeout = HC_CONFIRM_POLLS;
 
+    might_sleep();
     intFlags = HcLock(p_FmHc);
     if (p_FmHc->quiescing || HcUnanswered(p_FmHc))
     {
@@ -323,57 +343,53 @@ static __inline__ t_Error EnQFrm(t_FmHc *p_FmHc, t_DpaaFD *p_FmFd, uint32_t seqN
         HC_RETURN_FIRST_ERROR(p_FmHc, MINOR, err, ("HC enqueue failed"));
     }
 
-    for (;;)
+    wait_event_timeout(p_FmHc->answered, HcAnswered(p_FmHc, seqNum),
+                       msecs_to_jiffies(HC_CONFIRM_MS));
+    intFlags = HcLock(p_FmHc);
+    if (p_FmHc->bufState[seqNum] == e_HC_BUF_READY)
     {
-        intFlags = HcLock(p_FmHc);
-        if (p_FmHc->bufState[seqNum] == e_HC_BUF_READY)
-        {
-            uint32_t failures = p_FmHc->failures;
+        uint32_t failures = p_FmHc->failures;
 
-            p_FmHc->failures = 0;
-            HcUnlock(p_FmHc, intFlags);
-            if (failures)
-                pr_info("FM HC: a command completed after %u failed\n", failures);
-            return E_OK;
-        }
-        if (!timeout--)
-        {
-            /* Unanswered, the command may still run, or be running: its
-             * frame stays the hardware's (PutBuf()), and nothing more goes
-             * to the port until it is answered, nor may register programming
-             * switch to direct (FmIsHcUsageAllowed()). Its caller learns
-             * only that the outcome is unknown -- for a change to the FMan's
-             * state, that it may have been made -- and puts its own record
-             * right once the answer has opened the channel again. */
-            uint32_t opcode = p_FmHc->sentOpcode[seqNum];
-            uint32_t waited = jiffies_to_msecs(jiffies - p_FmHc->sentAt[seqNum]);
-            uint32_t others = HcOutstanding(p_FmHc) - 1;
-            char queues[256] = "not known";
-
-            p_FmHc->timedOut[seqNum] = TRUE;
-            p_FmHc->failures++;
-            HcUnlock(p_FmHc, intFlags);
-            /* Where the frame is: in the sending CPU's enqueue ring, QMan
-             * never took it; on the port's queue, the port never took it; on
-             * the answer queue, the CPU's portal has not dequeued it, and its
-             * channel's work queues say what it served first; in the portal's
-             * ring, that CPU has not processed it; on none of them, the FMan
-             * is still running it. The description asks QMan only within a
-             * bound, and says so when QMan does not answer. */
-            if (p_FmHc->f_QmDescribe)
-                p_FmHc->f_QmDescribe(p_FmHc->h_QmArg, queues, sizeof(queues));
-            /* The builder below is the HC entry point; who asked for the
-             * command -- an ehash insert or delete barrier, a quarantine
-             * drain -- is further up. Once per episode: until the answer,
-             * every later command is refused before it is sent. */
-            dump_stack();
-            RETURN_ERROR(MINOR, E_TIMEOUT,
-                         ("HC confirmation timed out; commands wait for its answer: seq %u, %s (opcode 0x%08x) built by %pS, unconfirmed after %u ms, %u other commands outstanding; %s",
-                          seqNum, HcOpcodeName(opcode), opcode,
-                          __builtin_return_address(0), waited, others, queues));
-        }
+        p_FmHc->failures = 0;
         HcUnlock(p_FmHc, intFlags);
-        XX_UDelay(HC_CONFIRM_POLL_US);
+        if (failures)
+            pr_info("FM HC: a command completed after %u failed\n", failures);
+        return E_OK;
+    }
+    {
+        /* Unanswered, the command may still run, or be running: its frame
+         * stays the hardware's (PutBuf()), and nothing more goes to the port
+         * until it is answered, nor may register programming switch to
+         * direct (FmIsHcUsageAllowed()). Its caller learns only that the
+         * outcome is unknown -- for a change to the FMan's state, that it may
+         * have been made -- and puts its own record right once the answer
+         * has opened the channel again. */
+        uint32_t opcode = p_FmHc->sentOpcode[seqNum];
+        uint32_t waited = jiffies_to_msecs(jiffies - p_FmHc->sentAt[seqNum]);
+        uint32_t others = HcOutstanding(p_FmHc) - 1;
+        char queues[256] = "not known";
+
+        p_FmHc->timedOut[seqNum] = TRUE;
+        p_FmHc->failures++;
+        HcUnlock(p_FmHc, intFlags);
+        /* Where the frame is: in the sending CPU's enqueue ring, QMan never
+         * took it; on the port's queue, the port never took it; on the
+         * answer queue, the CPU's portal has not dequeued it, and its
+         * channel's work queues say what it served first; in the portal's
+         * ring, that CPU has not processed it; on none of them, the FMan is
+         * still running it. The description asks QMan only within a bound,
+         * and says so when QMan does not answer. */
+        if (p_FmHc->f_QmDescribe)
+            p_FmHc->f_QmDescribe(p_FmHc->h_QmArg, queues, sizeof(queues));
+        /* The builder below is the HC entry point; who asked for the command
+         * -- an ehash insert or delete barrier, a quarantine drain -- is
+         * further up. Once per episode: until the answer, every later
+         * command is refused before it is sent. */
+        dump_stack();
+        RETURN_ERROR(MINOR, E_TIMEOUT,
+                     ("HC confirmation timed out; commands wait for its answer: seq %u, %s (opcode 0x%08x) built by %pS, unconfirmed after %u ms, %u other commands outstanding; %s",
+                      seqNum, HcOpcodeName(opcode), opcode,
+                      __builtin_return_address(0), waited, others, queues));
     }
 }
 
@@ -398,6 +414,7 @@ t_Handle FmHcConfigAndInit(t_FmHcParams *p_FmHcParams)
     p_FmHc->f_QmDescribe        = p_FmHcParams->params.f_QmDescribe;
     p_FmHc->dataMemId           = DEFAULT_dataMemId;
     p_FmHc->usageAllowed		= TRUE;
+    init_waitqueue_head(&p_FmHc->answered);
     p_FmHc->h_Spinlock = XX_InitSpinlock();
     if (!p_FmHc->h_Spinlock)
     {
@@ -558,6 +575,7 @@ void FmHcTxConf(t_Handle h_FmHc, t_DpaaFD *p_Fd)
             p_FmHc->bufState[seqNum] = e_HC_BUF_READY;
     }
     HcUnlock(p_FmHc, intFlags);
+    wake_up(&p_FmHc->answered);
     if (late)
         pr_warn("FM HC: seq %u, %s (opcode 0x%08x), confirmed %u ms after it was sent, after its timeout%s\n",
                 seqNum, HcOpcodeName(opcode), opcode, waited,

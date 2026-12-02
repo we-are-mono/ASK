@@ -1803,7 +1803,8 @@ void dpa_release_interface(uint32_t itf_id)
 	/* Unlinked: the dev_get_stats reader can no longer reach the
 	 * node, and every other unlink/free holds the ctrl mutex we
 	 * are called under — so the slow HW teardown (the
-	 * FM_PCD HC path busy-waits up to ~10ms) and the frees run
+	 * FM_PCD HC path sleeps until each command is answered) and the
+	 * frees run
 	 * without holding the spinlock. */
 #ifdef DEVMAN_DEBUG
 	printk("%s::removed iface %s, type %d\n",

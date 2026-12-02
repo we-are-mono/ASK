@@ -301,8 +301,8 @@ static int ft_outer_judge(const struct ft_outer *o, bool refresh,
  * instead (ft_wg_outer_judge_now()), and installs on that answer; and a
  * frame, sealed or steered, whose answer stands no more, or is half its age,
  * has its header judged there and then, so that an answer in use never waits
- * on this worker, which a saturating download leaves only what its softirq
- * does not take of a CPU, even on cdx's control queue (cdx_ctl_wq). cdx
+ * on this worker, which a saturating download makes share its CPU with the
+ * portal's poll, even on cdx's control queue (cdx_ctl_wq). cdx
  * keeps any judge's answer only while the ruleset it was judged under is in
  * force (cdx_wg_outer_store()). An answer for an outer pair with no conntrack
  * entry yet holds the header off but is not kept: the router's packets in

@@ -221,8 +221,7 @@ static int cdx_police_rates(const struct flow_action_entry *act,
 
 /* Guards both lists below. Taken from the flowtable's admission path through
  * cdx_police_lookup(), so it stays a spinlock; the counter reads are done
- * outside it, because they reach the FMD's host-command path and busy-wait
- * there.
+ * outside it, because they reach the FMD's host-command path and sleep there.
  *
  * Every tc verb below also runs under the policer lock (cdx_plcr_lock()),
  * which serializes it with devlink and with the work that rewrites a profile
@@ -950,7 +949,7 @@ static int cdx_police_flower_stats(struct net_device *dev,
 	unsigned long flags;
 	int rc = -ENOENT;
 
-	/* The read busy-waits on a host command, so it is made outside the
+	/* The read sleeps on a host command, so it is made outside the
 	 * spinlock; the filter cannot be destroyed in between, nor its profile
 	 * handed to somebody else, because a delete takes the policer lock
 	 * first. */

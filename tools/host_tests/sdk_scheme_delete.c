@@ -19,6 +19,9 @@
 #define REPORT_ERROR(level, err, msg) ((void)0)
 #define RETURN_ERROR(level, err, msg) return ERROR_CODE(err)
 #define DBG(level, msg) ((void)0)
+/* The transport's layout names its answer's wait queue; this fixture
+ * substitutes the transport itself (EnQFrm() below). */
+typedef struct { int unused; } wait_queue_head_t;
 #include "scheme_hc_layout.inc"
 
 struct spin { bool held; };

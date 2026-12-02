@@ -59,8 +59,15 @@ void XX_Print(char *format, ...) { assert(!"unexpected SDK assertion"); }
 void XX_Exit(int status) { assert(!"unexpected SDK exit"); }
 physAddress_t XX_VirtToPhys(void *p) { return (uintptr_t)p; }
 void *XX_PhysToVirt(physAddress_t p) { return (void *)(uintptr_t)p; }
-/* Every command here is answered before its enqueue returns. */
-void XX_UDelay(uint32_t usecs) { assert(!"a host command waited for its answer"); }
+/* Every command here is answered before its enqueue returns: its sender never
+ * waits, and would sleep, never spin, with interrupts on. */
+void XX_UDelay(uint32_t usecs) { assert(!"the sender spun for its answer"); }
+typedef struct { int unused; } wait_queue_head_t;
+static unsigned long msecs_to_jiffies(unsigned int ms) { return ms / 4; }
+#define might_sleep() assert(!irqs_off)
+#define wake_up(wq) ((void)(wq))
+#define wait_event_timeout(wq, condition, timeout) \
+    ((condition) ? 1L : (assert(!"a host command waited for its answer"), 0L))
 
 /* Reads of an action register since the last delay: a poll that never
  * delays has no bound in time either. */

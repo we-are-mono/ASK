@@ -1,13 +1,12 @@
 """cdx's control plane runs on a workqueue of its own, at high priority.
 
-Under a saturating download every CPU is in softirq, NAPI's mostly at the exit
-of the portals' interrupts, on top of whatever task they interrupted, and
-process context gets what that leaves. A work item at nice 0 on the kernel's
-shared queues shares that with ksoftirqd and every other task on its CPU:
-with four WireGuard tunnels saturating the PERF image, control items started
-up to 3.4 s late there, the counter pass that retires a tunnel direction for
-a new rule 2.7 s (A504), a steer's install 428 ms (A456); on cdx_ctl_wq,
-1.5 s for most, 2.2 s for the outer worker and 3 ms for the install. So
+Under a saturating download every CPU is receiving, each portal polled by a
+NAPI thread of its own at nice 0. A work item at nice 0 on the kernel's shared
+queues shares its CPU with that thread and every other task on it; while the
+poll ran in softirq, on top of whatever task its interrupt found, control
+items started up to 3.4 s late there with four WireGuard tunnels saturating
+the PERF image, the counter pass that retires a tunnel direction for a new
+rule 2.7 s (A504), a steer's install 428 ms (A456). So
 every work item that puts the hardware in line with what Linux decided --
 all of the adapter's, and cdx's WireGuard steers, its restart after an
 unproven deletion and its policer rewrites -- goes on cdx_ctl_wq: unbound
@@ -104,7 +103,7 @@ def test_a_lost_trylock_comes_back_later():
     """A control item that tries for RTNL or the transaction and does not get
     it requeues itself with a delay, never as plain work: queued again at once
     at nice -20 it would run again on the CPU of the very holder it waits for,
-    leaving that holder what softirq leaves of it."""
+    taking that CPU from the holder at every turn."""
     sources = {path.name: code(path) for path in CONTROL}
     # The file that defines each work function, which need not declare it.
     defined = {m: name for name, text in sources.items()

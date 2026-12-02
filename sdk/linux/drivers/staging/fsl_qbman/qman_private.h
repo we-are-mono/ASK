@@ -379,6 +379,7 @@ int qman_ceetm_get_xsfdr(enum qm_dc_portal portal, unsigned int *num);
 extern void *affine_portals[NR_CPUS];
 const struct qm_portal_config *qman_get_qm_portal_config(
 						struct qman_portal *portal);
+void qman_portal_napi_move(struct qman_portal *portal, unsigned int cpu);
 
 /* power management */
 #ifdef CONFIG_SUSPEND

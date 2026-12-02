@@ -36,10 +36,12 @@ import pytest_asyncio
 from _flowtable_rig import DPORT, SPORT, TABLE, WAN_IP, Rig, command, console_command, ct_listing, read, \
     release_latch, stop_boot_daemon
 from _flowtable_tcp import software_tx
+from _native_process import dut_process
 from _throughput import SOFTWARE_TX
 from _topology import LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, lan_run, lan_run_python
 from ask_orch.artifacts import artifact_dir
 from ask_orch.counters import kernel_tx_packets
+from ask_orch.lifecycle import CleanupStack
 from ask_orch.uart import Console
 
 # Tunnel i: WireGuard on port LISTEN + i at both ends, iperf3 on PORT + i.
@@ -317,11 +319,11 @@ class Starved(Exception):
     nothing either way; another is drawn."""
 
 
-async def _sample(r, direction, record):
-    """One run of every tunnel at once into `record`, which keeps what it
-    collected when it fails. Returns the rate over every tunnel and direction;
-    raises Starved, once every other check has held, if a download that lost
-    frames on the way in moved too little to judge."""
+async def _sample(r, direction, record, seconds=SECONDS):
+    """One run of every tunnel at once, for `seconds`, into `record`, which
+    keeps what it collected when it fails. Returns the rate over every tunnel
+    and direction; raises Starved, once every other check has held, if a
+    download that lost frames on the way in moved too little to judge."""
     streams = max(2, 4 // r.tunnels)
     flag = {"upload": [], "download": ["-R"], "bidir": ["--bidir"]}[direction]
     servers = []
@@ -335,7 +337,7 @@ async def _sample(r, direction, record):
         record["before"] = before = await edge(r)
         record["argv"] = argvs = [
             ["iperf3", "-c", inner(i, 2), "-B", source, "-p", str(PORT + i), "-P", str(streams),
-             "-t", str(SECONDS), "-Z", "-J", *flag] for i, source in enumerate(r.sources)]
+             "-t", str(seconds), "-Z", "-J", *flag] for i, source in enumerate(r.sources)]
         script = f'''
 import json, subprocess, tempfile
 runs = []
@@ -344,13 +346,13 @@ for argv in {argvs!r}:
     runs.append((subprocess.Popen(argv, stdout=out, stderr=err, text=True), out, err))
 reports = []
 for run, out, err in runs:
-    rc = run.wait(timeout={SECONDS + 30})
+    rc = run.wait(timeout={seconds + 30})
     out.seek(0)
     err.seek(0)
     reports.append({{"rc": rc, "stdout": out.read(), "stderr": err.read()}})
 print(json.dumps(reports))
 '''
-        result = await lan_run_python(r.lan, script, label="wireguard", timeout=SECONDS + 60)
+        result = await lan_run_python(r.lan, script, label="wireguard", timeout=seconds + 60)
         assert result.rc == 0, result.stdout
         record["clients"] = [{**client, "report": json.loads(client["stdout"]) if client["stdout"].strip()
                               else {}} for client in json.loads(result.stdout.strip().splitlines()[-1])]
@@ -473,6 +475,105 @@ async def test_rate(wg_rig, direction):
              {"floor": FLOOR, "samples": samples, "starved": starved})
     assert samples, ("every sample left a download too few frames to judge", starved)
     assert max(samples) >= FLOOR, (samples, FLOOR, starved)
+
+
+# Process context on the DUT while four tunnels' downloads saturate its CPUs
+# (A506): a task that sleeps PROBE_TICK at a time, at cdx's control queue's
+# priority (nice -20, cdx_ctl_wq) and at the default, and how late each of its
+# wake-ups came. It runs from before the transfer, which lasts PROBE_SECONDS,
+# until what cdx forwards has stood still for PROBE_QUIET, reading that count
+# every half second it gets: the transfer is the span from the count's first
+# rise it saw to its last, and the wake-ups that span covers are judged. A task
+# kept off the CPU throughout sees the count once before and once after, and
+# its one wake-up in between comes as late as the transfer is long. A late
+# wake-up is CPU time the task did not get, so the most any came late bounds
+# what the control plane's work waits under such load.
+PROBE_SECONDS, PROBE_TICK, PROBE_QUIET, PROBE_LIMIT = 30, 0.01, 3, 150
+# Four tunnels' downloads forward ~10^5 frames a second on the KASAN image.
+PROBE_FRAMES = 1_000_000
+PROBE_LATE = {-20: 0.05, 0: 0.25}
+PROBE_SCRIPT = "/tmp/ask_wg_probe.py"
+PROBE = f'''
+import json, os, sys, time
+nice, out = int(sys.argv[1]), sys.argv[2]
+os.setpriority(os.PRIO_PROCESS, 0, nice)
+
+
+def forwarded():
+    total = 0
+    with open("/proc/cdx_wireguard") as stream:
+        for line in stream:
+            words = line.split()
+            if "forwarded" in words:
+                total += int(words[words.index("forwarded") + 1])
+    return total
+
+
+start = read_at = time.monotonic()
+last, ticks, rises = forwarded(), [], []
+while time.monotonic() - start < {PROBE_LIMIT}:
+    woke = time.monotonic()
+    time.sleep({PROBE_TICK})
+    now = time.monotonic()
+    ticks.append((woke, now - woke - {PROBE_TICK}))
+    if now - read_at >= 0.5:
+        count, read_at = forwarded(), now
+        if count > last:
+            rises.append((now, count))
+            last = count
+        elif rises and now - rises[-1][0] > {PROBE_QUIET}:
+            break
+if len(rises) < 2:
+    json.dump({{"nice": nice, "error": "no transfer seen", "rises": rises}}, open(out, "w"))
+    sys.exit(0)
+(begin, first), (end, final) = rises[0], rises[-1]
+late = sorted(l for woke, l in ticks if woke <= end and woke + {PROBE_TICK} + l >= begin)
+json.dump({{"nice": nice, "seconds": end - begin, "frames": final - first, "ticks": len(late),
+           "max": late[-1], "p99": late[len(late) * 99 // 100], "p50": late[len(late) // 2],
+           "idle_max": max(l for woke, l in ticks if woke > end), "reads": len(rises)}}, open(out, "w"))
+'''
+
+
+@pytest.mark.parametrize("wg_rig", [4], ids=["4T"], indirect=True)
+async def test_process_context_under_download(wg_rig):
+    r = wg_rig
+    assert (await r.target.fs_write(r.session, PROBE_SCRIPT, PROBE))["errno"] == 0
+    starved = []
+    for attempt in range(SAMPLES):
+        record, outputs = {}, {nice: f"/tmp/ask_wg_probe{nice}.json" for nice in PROBE_LATE}
+        with Console.target(log_path=str(artifact_dir() / "wireguard-console.log")) as con:
+            await asyncio.to_thread(con.login, "root", None)
+            cleanup = CleanupStack()
+            try:
+                for nice, out in outputs.items():
+                    await console_command(con, "rm", "-f", out)
+                    await dut_process(cleanup, con, ["python3", PROBE_SCRIPT, str(nice), out],
+                                      base=f"/tmp/ask_wg_probe{nice}", lifetime=PROBE_LIMIT + 30)
+                try:
+                    await _sample(r, "download", record, seconds=PROBE_SECONDS)
+                except Starved as error:
+                    starved.append(error.args[0])
+                    continue
+                finally:
+                    r.record(f"wireguard-probe-{attempt}", record)
+                # Each probe ends once the count has stood still for
+                # PROBE_QUIET.
+                probes = {}
+                for nice, out in outputs.items():
+                    for _ in range(30):
+                        if not (await r.target.fs_read(r.session, out))["errno"]:
+                            break
+                        await asyncio.sleep(1)
+                    probes[nice] = json.loads(await read(r.target, r.session, out))
+            finally:
+                await cleanup.teardown("wireguard probes")
+        r.record("wireguard-probe", {"probes": probes, "late": PROBE_LATE, "starved": starved})
+        for nice, probe in probes.items():
+            assert "error" not in probe, probe
+            assert probe["max"] <= PROBE_LATE[nice], (f"a nice {nice} task waited for the CPU", probe)
+            assert probe["frames"] >= PROBE_FRAMES, ("the probe did not see the transfer through", probe)
+        return
+    pytest.fail(f"every sample left a download too few frames to judge: {starved}")
 
 
 # Well under what the kernel's own WireGuard carries on the debug kernel

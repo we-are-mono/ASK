@@ -26,7 +26,7 @@ def test_sdk_scheme_set(tmp_path):
         "FmPcdLockTryLockAll", "FmPcdLockUnlockAll",
     ])
     production += "\n".join(function(hc, name) for name in [
-        "GetBuf", "PutBuf", "EnQFrm", "FmHcTxConf", "FmHcPcdKgSetScheme",
+        "GetBuf", "PutBuf", "HcAnswered", "EnQFrm", "FmHcTxConf", "FmHcPcdKgSetScheme",
         "FmHcPcdKgDeleteScheme", "FmAllowHcUsage", "FmIsHcUsageAllowed",
     ])
     production += kg[kg.index("static e_FmPcdKgExtractDfltSelect GetGenericSwDefault"):

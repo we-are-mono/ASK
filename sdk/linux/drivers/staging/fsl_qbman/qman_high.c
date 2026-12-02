@@ -29,9 +29,12 @@
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <linux/delay.h>
 #include <linux/dma-map-ops.h>
+#include <linux/kthread.h>
 #include <linux/netdevice.h>
 #include <linux/platform_device.h>
+#include <linux/sched.h>
 #include <linux/types.h>
 #include <linux/version.h>
 #include <net/gro.h>
@@ -567,10 +570,11 @@ struct dev_pm_domain qman_portal_device_pm_domain = {
 };
 
 #ifdef CONFIG_FSL_ASK_QMAN_PORTAL_NAPI
+static int qman_portal_napi_bind(struct qman_portal *portal, int cpu);
+
 static int qman_portal_dqrr_poll(struct napi_struct *napi, int budget)
 {
 	struct qman_portal *portal = container_of(napi, struct qman_portal, napi);
-
 	int cleaned = qman_p_poll_dqrr(portal, budget, napi);
 
 	if (cleaned < budget) {
@@ -710,7 +714,8 @@ struct qman_portal *qman_create_portal(
 	 * commands, its interrupt sources -- excludes the handler by masking
 	 * that CPU's interrupts only (PORTAL_IRQ_LOCK); the handler issues a
 	 * management command of its own for a congestion state change, and
-	 * schedules the portal's NAPI where it runs. Moved to another CPU, it
+	 * wakes the portal's NAPI thread, which runs on that CPU too
+	 * (qman_portal_napi_move()). Moved to another CPU, it
 	 * races all of them. IRQF_NOBALANCING refuses a move through
 	 * /proc/irq/N/smp_affinity (irqbalance's), and the CPU hotplug
 	 * callbacks still move it while its CPU is offline. It also makes
@@ -768,6 +773,35 @@ struct qman_portal *qman_create_portal(
 	 * id to stamp on what it receives. */
 	set_bit(NAPI_STATE_NO_BUSY_POLL, &portal->napi.state);
 	netif_napi_add(portal->dummy_dev, &portal->napi, qman_portal_dqrr_poll);
+	/* Polled from a thread of its own, not from softirq. At an interrupt's
+	 * exit softirq runs on top of whatever task the interrupt found, so
+	 * under a saturating load every task on the CPU, the control plane's
+	 * at nice -20 included, got only what the poll left (A506); a thread
+	 * is scheduled with them. It runs with bottom halves off, which is what
+	 * the dequeue callbacks rely on, and on the portal's CPU, as its
+	 * interrupt does: the portal is that CPU's, its dequeue ring read
+	 * through a mapping only that CPU's cache keeps coherent. Named after
+	 * the CPU, so ps names the thread "napi/qportal<cpu>-0". The device is
+	 * never registered: nothing else names it. */
+	scnprintf(portal->dummy_dev->name, IFNAMSIZ, "qportal%d", config->public_cfg.cpu);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	/* 6.17 made the threaded state an enum. */
+	ret = dev_set_threaded(portal->dummy_dev, NETDEV_NAPI_THREADED_ENABLED);
+#else
+	ret = dev_set_threaded(portal->dummy_dev, true);
+#endif
+	if (ret) {
+		pr_err("qman_portal - can't start the NAPI thread (%d)\n", ret);
+		goto fail_napi_thread;
+	}
+	if (config->public_cfg.cpu != -1) {
+		ret = qman_portal_napi_bind(portal, config->public_cfg.cpu);
+		if (ret) {
+			pr_err("qman_portal - can't bind the NAPI thread to cpu %d (%d)\n",
+			       config->public_cfg.cpu, ret);
+			goto fail_napi_thread;
+		}
+	}
 	napi_enable(&portal->napi);
 #endif
 	/* Success */
@@ -787,6 +821,9 @@ struct qman_portal *qman_create_portal(
 	qm_dqrr_sdqcr_set(__p, portal->sdqcr);
 	return portal;
 #ifdef CONFIG_FSL_ASK_QMAN_PORTAL_NAPI
+fail_napi_thread:
+	netif_napi_del(&portal->napi);
+	free_netdev(portal->dummy_dev);
 fail_napi:
 #endif
 fail_dqrr_mr_empty:
@@ -1537,8 +1574,9 @@ int qman_portals_quiesce(unsigned int timeout_us)
 	for (ring = QUIESCE_DQRR; ring < QUIESCE_RINGS; ring++) {
 		/* What the callbacks of the entries just polled wrote, their
 		 * enqueues among it, is seen before those are counted: each
-		 * ran in softirq, which every CPU has left once a grace period
-		 * has passed. Expedited: callers tear down under RTNL. */
+		 * ran with bottom halves off, in the portal's NAPI thread, a
+		 * section every CPU has left once a grace period has passed.
+		 * Expedited: callers tear down under RTNL. */
 		if (ring == QUIESCE_EQCR)
 			synchronize_rcu_expedited();
 		for_each_cpu(cpu, cpus) {
@@ -6019,4 +6057,58 @@ const struct qm_portal_config *qman_get_qm_portal_config(
 						struct qman_portal *portal)
 {
 	return portal->sharing_redirect ? NULL : portal->config;
+}
+
+#ifdef CONFIG_FSL_ASK_QMAN_PORTAL_NAPI
+/* Binds the portal's new NAPI thread to its CPU as kthread_bind() would, had
+ * the thread not been woken as it was made: once it sleeps for its first poll,
+ * which nothing can ask before napi_enable(), its CPUs become its portal's,
+ * moves of it from outside -- sched_setaffinity(), a cpuset, housekeeping --
+ * are refused (PF_NO_SETAFFINITY), and it is that CPU's own thread
+ * (kthread_set_per_cpu()), which the scheduler leaves there while the CPU goes
+ * down until qman_offline_cpu() takes it, with the interrupt, to CPU 0. A CPU
+ * offline now gets its portal's thread on CPU 0 at once. Process context. */
+static int qman_portal_napi_bind(struct qman_portal *portal, int cpu)
+{
+	struct task_struct *thread = portal->napi.thread;
+	bool own = cpu_online(cpu);
+	unsigned long flags;
+	int tries;
+
+	for (tries = 0; !wait_task_inactive(thread, TASK_INTERRUPTIBLE); tries++) {
+		if (tries == 1000)
+			return -ETIMEDOUT;
+		usleep_range(1000, 2000);
+	}
+	raw_spin_lock_irqsave(&thread->pi_lock, flags);
+	do_set_cpus_allowed(thread, cpumask_of(own ? cpu : 0));
+	thread->flags |= PF_NO_SETAFFINITY;
+	raw_spin_unlock_irqrestore(&thread->pi_lock, flags);
+	if (own)
+		kthread_set_per_cpu(thread, cpu);
+	return 0;
+}
+#endif
+
+/* The portal's NAPI thread goes where its interrupt goes (qman_driver.c, with
+ * the interrupt disabled throughout): to CPU 0 while the portal's CPU is
+ * offline, no longer that CPU's own thread first, so the scheduler lets it
+ * leave; back to its CPU, which kernel threads may run on before it is
+ * active, and its own again once there. Process context. */
+void qman_portal_napi_move(struct qman_portal *portal, unsigned int cpu)
+{
+#ifdef CONFIG_FSL_ASK_QMAN_PORTAL_NAPI
+	struct task_struct *thread = READ_ONCE(portal->napi.thread);
+	bool own = (int)cpu == portal->config->public_cfg.cpu;
+
+	if (!thread)
+		return;
+	if (!own)
+		kthread_set_per_cpu(thread, -1);
+	WARN(set_cpus_allowed_ptr(thread, cpumask_of(cpu)),
+	     "QMan: portal %s's NAPI thread could not move to cpu %u\n",
+	     portal->dummy_dev->name, cpu);
+	if (own)
+		kthread_set_per_cpu(thread, cpu);
+#endif
 }

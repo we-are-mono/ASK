@@ -156,8 +156,9 @@ struct port_ff_rate_lim_info port_rate_lim_mode[MAX_PHYS_PORTS];
  * instance lock) take it around each verb, a port's profile takes it coming
  * and going (under the control mutex), and the reconcile work takes it alone.
  * Nothing holding it waits for any of those, so it is always the inner lock,
- * with only cdx_police_lock inside it. The host command busy-waits, which is
- * why this is a mutex and none of it is ever done under a spinlock. */
+ * with only cdx_police_lock inside it. The host command sleeps until it is
+ * answered, which is why this is a mutex and none of it is ever done under a
+ * spinlock. */
 static DEFINE_MUTEX(cdx_plcr_mutex);
 static void cdx_plcr_reconcile_work(struct work_struct *work);
 static DECLARE_DELAYED_WORK(cdx_plcr_reconcile, cdx_plcr_reconcile_work);
@@ -692,8 +693,9 @@ int cdx_port_police_clear(const struct net_device *dev)
  * them out, it would become a baseline the next good read reported the whole
  * counter against, or a running total gone backwards.
  *
- * The read is a host command and busy-waits, so it is not callable under a
- * spinlock; the record lookups that call it hold cdx_plcr_mutex, and say
+ * The read is a host command and sleeps until answered, so it is not
+ * callable under a spinlock; the record lookups that call it hold
+ * cdx_plcr_mutex, and say
  * which write of the profile the reading belongs to.
  */
 int cdx_plcr_colours(void *handle, struct cdx_police_counters *out)

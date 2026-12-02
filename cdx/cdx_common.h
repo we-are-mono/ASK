@@ -463,8 +463,8 @@ int hw_ct_get_active(struct hw_ct *ct);
  * the flowtable backend and the timer kthread both take it, and the multicast
  * mutators additionally hold
  * mc_mutators_mutex - or at module exit with no handler in flight. Not
- * callable under a spinlock: the barriers busy-wait on host-command
- * completion. */
+ * callable under a spinlock: the barriers sleep until their host command is
+ * answered. */
 int cdx_ehash_delete_entry(struct hw_ct *ct);
 /* Receive steers: an exact IPv4 UDP tuple enqueued unmodified to one of the
  * ingress port's distribution queues (cdx_ehash.c). Control mutex held. */

@@ -1920,7 +1920,7 @@ restart.
 
 The counter read itself happens **outside** `cdx_police_lock`.
 `FM_PCD_PlcrProfileGetCounter()` takes the FMD's host-command path when one is
-in use and busy-waits there, and that lock is taken from the flowtable's
+in use and sleeps there until answered, and that lock is taken from the flowtable's
 admission path. The filter is therefore looked up twice: once to decide which
 profile to read, and again afterwards to find the baseline, because it can be
 destroyed in between.

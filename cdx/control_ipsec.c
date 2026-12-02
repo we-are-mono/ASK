@@ -40,8 +40,9 @@ static PSAEntry sa_alloc(void)
 
 /* Two SA-cache readers run OUTSIDE ctrl.mutex, both in atomic context:
  * get_netdev_of_SA_by_fqid() walks by_fqid from the QMan portal dqrr
- * callback (softirq, or hardirq via the portal ISR when portal NAPI is
- * off), and cdx_get_to_sec_fq_handler() — the registered datapath hook —
+ * callback (the portal's NAPI thread with bottom halves off, or hardirq via
+ * the portal ISR when portal NAPI is off), and cdx_get_to_sec_fq_handler() —
+ * the registered datapath hook —
  * walks by_h from the DPAA submit paths (softirq). Both race the SA
  * add/remove sites, which run in process context under ctrl.mutex and
  * free the SAEntry right after unlinking. This irqsave spinlock closes

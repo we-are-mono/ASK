@@ -548,8 +548,14 @@ static int qman_offline_cpu(unsigned int cpu)
 	if (p) {
 		pcfg = qman_get_qm_portal_config(p);
 		if (pcfg) {
+			/* Interrupt, stash target and poll thread move
+			 * together: the interrupt held off until the thread
+			 * is there. */
+			disable_irq(pcfg->public_cfg.irq);
 			irq_set_affinity(pcfg->public_cfg.irq, cpumask_of(0));
 			qman_portal_update_sdest(pcfg, 0);
+			qman_portal_napi_move(p, 0);
+			enable_irq(pcfg->public_cfg.irq);
 		}
 	}
 	return 0;
@@ -564,8 +570,11 @@ static int qman_online_cpu(unsigned int cpu)
 	if (p) {
 		pcfg = qman_get_qm_portal_config(p);
 		if (pcfg) {
+			disable_irq(pcfg->public_cfg.irq);
 			irq_set_affinity(pcfg->public_cfg.irq, cpumask_of(cpu));
 			qman_portal_update_sdest(pcfg, cpu);
+			qman_portal_napi_move(p, cpu);
+			enable_irq(pcfg->public_cfg.irq);
 		}
 	}
 	return 0;

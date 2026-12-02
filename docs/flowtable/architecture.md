@@ -601,7 +601,8 @@ flow, every three or four seconds at the default timeout. Those bounds hold
 only while the counter pass runs on time (`ft_stats_work`): under a
 saturating WireGuard download it started up to 2.7 s late as nice-0 work on
 the shared unbound queue (A504), and 1.5 s late on cdx's control queue, at
-high priority (below), the share of the CPU softirq leaves to process context
+high priority (below), while the portals' poll ran in softirq; polled from
+threads, a task at that priority waits milliseconds under the same load
 (A506). Nothing tells the
 adapter of a commit, so no pass can be asked for on one. A commit
 under every walk of a recheck keeps the direction for that pass while the
@@ -691,8 +692,9 @@ counter pass (`outer_refused`, `outer_invalidations`), exactly as an insert
 is, its answer kept apart from the insert's -- and with the insert's window: a
 rule committed against a strip's outer packets is taken in past until the
 next counter pass, `stats_ms` later at most while that pass runs on time;
-under a saturating download it started up to 1.5 s late on cdx's control
-queue, 2.7 s on the shared one before (A504, A506).
+under a saturating download it started up to 2.7 s late on the shared queue
+(A504), and 1.5 s late on cdx's control queue while the portals' poll ran in
+softirq (A506).
 The tunnel's insert goes with
 it, refused and retired while the strip is held: nothing offers a strip again
 but its insert's software traffic (`ft_software_reoffers()`), so an insert
@@ -875,26 +877,27 @@ Every work item that puts the hardware in line with what Linux decided runs on
 cdx's control queue (`cdx_ctl_wq`): all of the adapter's -- offers made again,
 the counter pass and its rechecks, retirement, the learners -- and cdx's
 WireGuard steers and their tick, the restart after an unproven deletion and a
-policer rewrite not yet confirmed. Under a saturating download every CPU is in
-softirq, NAPI's mostly at the exit of the portals' interrupts, on top of
-whatever task they interrupted, and process context gets what that leaves. On
-the kernel's shared queues such work ran at nice 0, sharing that remainder
-with ksoftirqd and every other task on its CPU. Measured with four WireGuard
-tunnels saturating the PERF image (the WQLAT diagnostic: from when an item was
-due to when it started), control items started up to 3.4 s late there, bound
-and unbound workers alike, and no CPU was idle for a moment during any wait
-over a second: the outer worker 3.2 s, the tc sample 3.1 s, the counter pass
-that retires a direction for a new rule 2.7 s (A504), the steers' tick 2.6 s,
-a steer's install 428 ms, its tunnel's frames on the miss path meanwhile
-(A456). The control queue is unbound and `WQ_HIGHPRI` (nice -20), in a pool
-only high-priority unbound queues share: an item takes its CPU at the running
-task's next preemption point. Under the same load the install started at most
-3 ms late, the counter pass, the tick and the tc sample 1.5 s, the outer
-worker 2.2 s: the late ones waited together with no CPU idle and then ran back
-to back on one worker, which is the share softirq leaves, no more (A506).
-Neither lock lends a nice-0 holder of the transaction or RTNL a waiter's
-priority, and a worker the pool adds still comes from kthreadd, at nice 0.
-It has no rescuer: with one, a flush of an item on
+policer rewrite not yet confirmed. The control queue is unbound and
+`WQ_HIGHPRI` (nice -20), in a pool only high-priority unbound queues share: an
+item takes its CPU at the running task's next preemption point.
+
+A saturating download keeps every CPU receiving. Each CPU's QMan portal is
+polled by a NAPI thread of its own, `napi/qportal<cpu>-0`, pinned to that CPU
+and scheduled with every other task at nice 0 (`qman_create_portal()`), so the
+control queue takes its CPU from the poll at once. The poll used to run in
+softirq at the exit of the portal's interrupt, on top of whatever task the
+interrupt found, whatever its priority: with four WireGuard tunnels' downloads
+saturating the KASAN image a nice -20 task got no CPU for the whole 30 s
+transfer, and on the PERF image the control items started up to 3.4 s late on
+the shared queues and 2.2 s late on this one (the WQLAT diagnostic), a steer's
+install among them, its tunnel's frames on the miss path meanwhile (A456).
+Threaded, under the same transfer, a task woken every 10 ms came at most 6 ms
+late at nice -20 and 4 ms at nice 0 (A506,
+`flowtable_wireguard.py::test_process_context_under_download`). Neither lock
+lends a nice-0 holder of the transaction or RTNL a waiter's priority, and a
+worker the pool adds still comes from kthreadd, at nice 0.
+
+The control queue has no rescuer: with one, a flush of an item on
 it would wait on the whole queue as lockdep sees it -- the egress drain
 flushes the retirement under RTNL, which the tc sample and the learners take
 on it -- and the invalidation's and the stopped-port sweep's flush of

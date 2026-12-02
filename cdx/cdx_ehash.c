@@ -508,7 +508,7 @@ int hw_ct_get_active(struct hw_ct *ct)
  * it (cdx_ehash_quarantine_assert_held()). Nothing in softirq touches
  * it, so no softirq-safe variant is needed.
  * Callers must not hold a spinlock: the barriers reached from here
- * busy-wait on host-command completion.
+ * sleep until their host command is answered.
  */
 struct cdx_ehash_pending_free {
 	struct list_head list;

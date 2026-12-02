@@ -90,7 +90,8 @@ static bool vwd_stopping = true;
  *
  * Contexts:
  *   dpaa_vwd_vap_cmd                        - process, under RTNL.
- *   dequeue callbacks                       - softirq.
+ *   dequeue callbacks                       - bottom halves off, in the
+ *                                             portal's NAPI thread.
  *   dpaa_vwd_{init,exit,up,down}           - module init/exit.
  */
 
@@ -388,11 +389,15 @@ err:
 	return -ENOMEM;
 }
 
-/* dpaa_eth_napi_schedule() on VWD's own contexts: in interrupt context, mask
- * DQRI and hand the portal to the poll; in a poll already, process inline. */
-static int vwd_napi_schedule(struct qman_portal *portal)
+/* dpaa_eth_napi_schedule() on VWD's own contexts: from the portal's
+ * interrupt handler (@sched_napi), mask DQRI and hand the portal to the poll;
+ * in a poll already, process inline. Asked of the caller, not of the context:
+ * the portal's poll runs in a thread of its own
+ * (CONFIG_FSL_ASK_QMAN_PORTAL_NAPI), not in softirq, and a context test there
+ * would hand the portal to a second poller from inside the first. */
+static int vwd_napi_schedule(struct qman_portal *portal, bool sched_napi)
 {
-	if (unlikely(in_irq() || !in_serving_softirq())) {
+	if (unlikely(sched_napi)) {
 		if (likely(!qman_p_irqsource_remove(portal, QM_PIRQ_DQRI))) {
 			const struct qman_portal_config *pc =
 				qman_p_get_portal_config(portal);
@@ -437,7 +442,7 @@ static enum qman_cb_dqrr_result vap_rx_fwd_pkt(struct qman_portal *portal, struc
 	if (!(dq->stat & QM_DQRR_STAT_FD_VALID))
 		return qman_cb_dqrr_consume;
 
-	if (unlikely(vwd_napi_schedule(portal)))
+	if (unlikely(vwd_napi_schedule(portal, sched_napi)))
 		return qman_cb_dqrr_stop;
 	process_vap_rx_fwd_pkt(portal, fq, dq);
 	return qman_cb_dqrr_consume;

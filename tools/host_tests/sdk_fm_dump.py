@@ -50,7 +50,7 @@ def test_sdk_fm_dump(tmp_path):
     production = define(flib, "FM_KG_AR_WAIT_US")
     production += "".join(define(sysfs, name) for name in ["FM_DUMP_HC_TRIES", "FM_DUMP_HC_SLEEP_US"])
     production += "\n".join(function(hc, name) for name in [
-        "GetBuf", "PutBuf", "EnQFrm", "FmHcTxConf", "FmHcPcdSync",
+        "GetBuf", "PutBuf", "HcAnswered", "EnQFrm", "FmHcTxConf", "FmHcPcdSync",
         "FmHcDirectAccessLock", "FmHcDirectAccessUnlock",
     ])
     production += "\n".join(function(kg, name) for name in [

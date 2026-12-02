@@ -25,10 +25,21 @@ static unsigned reports, recoveries, lates, stacks;
 #define pr_warn(...) (lates++)
 /* A timeout shows who asked for its command. */
 #define dump_stack() (stacks++)
-/* Time advances only with the transport's own polling, at a modelled HZ of
- * 250: a jiffy is 40 polls of 100 us. */
+/* The sender sleeps for its answer (EnQFrm()): time advances only then, a
+ * jiffy at a time at a modelled HZ of 250, and an answer due at a jiffy is
+ * delivered as it passes, as the answering CPU's poll would meanwhile. */
 static unsigned long jiffies;
 static uint32_t jiffies_to_msecs(unsigned long j) { return j * 4; }
+static unsigned long msecs_to_jiffies(unsigned int ms) { return ms / 4; }
+typedef struct { unsigned wakes; } wait_queue_head_t;
+static void might_sleep(void);
+static void tick(void);
+#define wake_up(wq) ((wq)->wakes++)
+#define wait_event_timeout(wq, condition, timeout) ({ \
+    long __left = (timeout); \
+    might_sleep(); \
+    while (!(condition) && __left) { tick(); __left--; } \
+    (condition) ? (__left ? __left : 1) : 0; })
 #define DBG(level, msg) ((void)0)
 #include "hc_layout.inc"
 
@@ -62,7 +73,7 @@ static void cpu_relax(void) { now_ns += RELAX_NS; }
 #include "hc_production.inc"
 
 struct spin { bool held; };
-static unsigned delays, confirm_at, submissions, frees, port_frees;
+static unsigned sleeps, confirm_at, submissions, frees, port_frees;
 static int allocation_budget = -1;
 static bool reject, inline_confirm, confirm_on_timeout, nested_command;
 /* Refused until then: a ring full for a while, as QMan leaves every portal's
@@ -128,12 +139,16 @@ static void confirm(void)
     assert(qm_tx_conf_dqrr_cb(NULL, &confirmation_queue.fq, &pending DQRR_POLL_ARGS) ==
            qman_cb_dqrr_consume);
 }
-void XX_UDelay(uint32_t usecs)
+/* A sender spinning on the CPU its answer comes to would keep it off. */
+void XX_UDelay(uint32_t usecs) { assert(!"the sender spun for its answer"); }
+static void might_sleep(void) { assert(!((struct spin *)active->h_Spinlock)->held); }
+static void tick(void)
 {
-    assert(usecs == HC_CONFIRM_POLL_US && !((struct spin *)active->h_Spinlock)->held);
-    if (!(++delays % 40)) jiffies++;
-    if (delays == confirm_at) confirm();
+    jiffies++;
+    if (++sleeps == confirm_at) confirm();
 }
+/* The sender's deadline, in the jiffies it sleeps. */
+#define DEADLINE msecs_to_jiffies(HC_CONFIRM_MS)
 static int qman_enqueue(struct qman_fq *fq, const struct qm_fd *fd, u32 flags)
 {
     assert(!flags && !((struct spin *)active->h_Spinlock)->held);
@@ -153,7 +168,7 @@ static int qman_enqueue(struct qman_fq *fq, const struct qm_fd *fd, u32 flags)
         nested_command = false;
         inline_confirm = true;
         assert(FmHcPcdSync(active) == E_OK);
-        assert(active->nextSeqNumLocation == 1 && !delays);
+        assert(active->nextSeqNumLocation == 1 && !sleeps);
         pending = outer;
     }
     if (inline_confirm) confirm();
@@ -172,7 +187,7 @@ static t_FmHc *setup(void)
     confirmation_queue.h_Arg = &device;
     reject = inline_confirm = confirm_on_timeout = nested_command = false;
     command = SYNC;
-    delays = confirm_at = submissions = frees = port_frees = 0;
+    sleeps = confirm_at = submissions = frees = port_frees = 0;
     allocation_budget = -1;
     assert(FillBufPool(active) == E_OK);
     return active;
@@ -211,7 +226,7 @@ static void rejection_and_completion(void)
         assert(submissions - tried <= HC_ENQUEUE_WAIT_NS / RELAX_NS + 1);
         /* A refused sync was never sent: nothing is left unanswered, and
          * the next can complete. */
-        assert(!hc->nextSeqNumLocation && !HcUnanswered(hc) && !delays);
+        assert(!hc->nextSeqNumLocation && !HcUnanswered(hc) && !sleeps);
         t_HcFrame expected = {.opcode = HC_HCOR_GBL | HC_HCOR_OPCODE_SYNC};
         assert(!memcmp(hc->p_Frm[0], &expected, sizeof(expected)));
         /* A run of rejections reports its first only: neither a later
@@ -220,7 +235,7 @@ static void rejection_and_completion(void)
     }
     reject = false;
     inline_confirm = true;
-    assert(FmHcPcdSync(hc) == E_OK && !hc->nextSeqNumLocation && !delays);
+    assert(FmHcPcdSync(hc) == E_OK && !hc->nextSeqNumLocation && !sleeps);
     /* The command that ends the run says so, once, and a new run reports
      * again from its first failure. */
     assert(recoveries == recovered + 1 && !hc->failures && reports == reported + 1);
@@ -236,9 +251,9 @@ static void rejection_and_completion(void)
     assert(FmHcPcdSync(hc) == E_OK && !hc->failures && reports == reported + 2);
     assert(submissions > sent + 1 && now_ns >= reject_until);
     inline_confirm = false;
-    confirm_at = HC_CONFIRM_POLLS; /* Completion at the deadline wins. */
+    confirm_at = DEADLINE; /* Completion at the deadline wins. */
     assert(FmHcPcdSync(hc) == E_OK && !HcUnanswered(hc));
-    assert(delays == HC_CONFIRM_POLLS && !hc->nextSeqNumLocation);
+    assert(sleeps == DEADLINE && !hc->nextSeqNumLocation);
     /* Commands confirmed in time, even at the deadline, were never late. */
     assert(!lates && !stacks);
     assert(FmAllowHcUsage(hc, false) == E_OK && !FmIsHcUsageAllowed(hc));
@@ -258,7 +273,7 @@ static void sync_timeout_and_late_confirmation(bool before_return)
     unsigned described = describes;
     assert(GET_ERROR_TYPE(FmHcPcdSync(hc)) == E_TIMEOUT);
     assert(stacks == stacked + 1 && describes == described + 1);
-    assert(delays == HC_CONFIRM_POLLS && submissions == 1);
+    assert(sleeps == DEADLINE && submissions == 1);
     /* The timeout names its command: the sync, taken in CPU order before the
      * enqueue swapped the frame, sent a full deadline ago. */
     assert(hc->sentOpcode[0] == SYNC);
@@ -281,7 +296,7 @@ static void sync_timeout_and_late_confirmation(bool before_return)
         reported = reports;
         for (unsigned n = 0; n < 2 * HC_CMD_POOL_SIZE; n++) {
             assert(GET_ERROR_TYPE(FmHcPcdSync(hc)) == E_INVALID_STATE);
-            assert(submissions == 1 && delays == HC_CONFIRM_POLLS);
+            assert(submissions == 1 && sleeps == DEADLINE);
             assert(!memcmp(hc->p_Frm[0], &snapshot, sizeof(snapshot)));
             assert(reports == reported && hc->failures == n + 2);
             assert(describes == described + 1);
@@ -332,7 +347,7 @@ static void state_change_timeout_reopens_once_answered(bool before_return)
     unsigned late = lates, stacked = stacks, recovered = recoveries;
     command = CC_CHANGE;
     assert(GET_ERROR_TYPE(FmHcPcdCcDoDynamicChange(hc, 0x100, 0x200)) == E_TIMEOUT);
-    assert(stacks == stacked + 1 && submissions == 1 && delays == HC_CONFIRM_POLLS);
+    assert(stacks == stacked + 1 && submissions == 1 && sleeps == DEADLINE);
     assert(hc->sentOpcode[0] == CC_CHANGE);
     assert(hc->timedOut[0] == !before_return && lates == late + before_return);
     if (!before_return) {
@@ -341,7 +356,7 @@ static void state_change_timeout_reopens_once_answered(bool before_return)
         assert(GET_ERROR_TYPE(FmHcPcdSync(hc)) == E_INVALID_STATE && submissions == 1);
         command = CC_CHANGE;
         assert(GET_ERROR_TYPE(FmHcPcdCcDoDynamicChange(hc, 0x100, 0x200)) == E_INVALID_STATE);
-        assert(submissions == 1 && delays == HC_CONFIRM_POLLS);
+        assert(submissions == 1 && sleeps == DEADLINE);
         confirm();
         assert(lates == late + 1 && !hc->timedOut[0]);
     }
@@ -410,7 +425,7 @@ static void independent_commands_and_invalid_confirmation(void)
     unsigned late = lates;
     nested_command = true;
     assert(FmHcPcdSync(hc) == E_OK);
-    assert(submissions == 2 && !delays && !hc->nextSeqNumLocation);
+    assert(submissions == 2 && !sleeps && !hc->nextSeqNumLocation);
     uint32_t seq;
     t_HcFrame *frame = GetBuf(hc, &seq);
     t_DpaaFD fd = {0};

@@ -231,7 +231,7 @@ static inline t_Handle FM_PCD_PlcrProfileSet(t_Handle pcd, t_FmPcdPlcrProfilePar
     struct profile *slot;
 
     assert(pcd);
-    /* The host command busy-waits, which no spinlock holder may do. */
+    /* The host command sleeps for its answer, which no spinlock holder may do. */
     assert(!spinlocks_held);
     profile_sets++;
     if (fail_profile_set && profile_sets == fail_profile_set)
