@@ -268,3 +268,4 @@ from _mcast_e2e import mcast_bridge, mroute_lan_bridge, smcrouted, stream_cpu  #
 from _mcast_helpers import pcap_cleanup_lan  # noqa: F401
 from _mcast_windows import multicast_rig  # noqa: F401
 from _topology import ipv6_topology  # noqa: F401
+from _queue_orphans import queue_orphans  # noqa: F401

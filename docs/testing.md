@@ -917,6 +917,14 @@ the last two retained raw snapshots as gzip files. Passing captures and released
 snapshots are deleted. Budget exhaustion fails explicitly. Session exit removes
 its temporary files; the boot recorder retains history separately.
 
+After every DUT module the harness looks for frame queues QMan no longer
+serves (`tools/tests/_queue_orphans.py`): a cdx queue holding the same frames a
+second later, truly scheduled, while its channel's work queue reads empty. The
+first module that leaves one fails at its teardown, the queue, its frames and
+its `fq_link` in `queue-orphans.json`. One such classifier queue cost a release
+suite 337 receive buffers before this check existed; a module that ends its
+boot is not checked.
+
 ## SDK host-command failure recovery
 
 An enqueue rejection leaves the HC frame with the caller, restores its CPU
