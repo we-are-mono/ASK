@@ -656,7 +656,13 @@ static int create_vap_fwd_from_fman_fqs(struct vap_desc_s *vap, void *proc_entry
 			return -1;
 		}
 
-		/* opts.fqd.fq_ctrl = (QM_FQCTRL_PREFERINCACHE | QM_FQCTRL_HOLDACTIVE); */
+		/* Not held active, so a teardown under traffic would leave the
+		 * frames already in a CPU's dequeue ring to be dispatched by a
+		 * released lookup key, as a WireGuard steer queue's were (A442).
+		 * Never reached: a VAP's queues go only when its creation fails,
+		 * before any traffic, and at unload; cdx_destroy_fq() waits for
+		 * every portal anyway (qman_portals_quiesce()).
+		 * opts.fqd.fq_ctrl = (QM_FQCTRL_PREFERINCACHE | QM_FQCTRL_HOLDACTIVE); */
 		opts.fqd.context_a.stashing.exclusive =
 			(QM_STASHING_EXCL_DATA | QM_STASHING_EXCL_ANNOTATION);
 		opts.fqd.context_a.stashing.data_cl = NUM_PKT_DATA_LINES_IN_CACHE;
@@ -756,8 +762,9 @@ static int release_vap_fqs(struct vap_desc_s *vap)
 #ifdef DPA_WIFI_DEBUG
 			DPAWIFI_INFO("%s:: releasing fq from fman :%d\n", __func__, vap->wlan_fq_from_fman[i]->fqid);
 #endif
-			cdx_destroy_fq(&vap->wlan_fq_from_fman[i]->fq_base);
-			kfree(vap->wlan_fq_from_fman[i]);
+			/* One QMan does not let go stays, never freed. */
+			if (!cdx_destroy_fq(&vap->wlan_fq_from_fman[i]->fq_base))
+				kfree(vap->wlan_fq_from_fman[i]);
 			vap->wlan_fq_from_fman[i] = NULL;
 		}
 	}

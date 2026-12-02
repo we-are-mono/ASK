@@ -268,7 +268,8 @@ bool cdx_cpu_egress_xmit(struct sk_buff *skb, unsigned int l2_len);
 
 #include "cpu_egress_types.inc"
 
-struct cdx_wg_dev { struct cdx_wg_dev_pc *pc; };
+/* The seal queue the slow path counts to: its registration's counters. */
+struct cdx_wg_sealq { struct cdx_wg_dev_pc *pc; };
 
 #include "cpu_egress_production.inc"
 
@@ -389,7 +390,7 @@ int main(void)
 	static u8 ip[9000], buffer[10240];
 	struct net_device wg = { "wg0", 1420, 0, 80 }, vap = { "wlan0", 1500, ETH_HLEN, 0 };
 	struct cdx_wg_dev_pc pc;
-	struct cdx_wg_dev w = { &pc };
+	struct cdx_wg_sealq w = { &pc };
 	struct qm_fd fd = { .format = qm_fd_contig, .offset = 256, .addr = (uintptr_t)buffer };
 	unsigned int len;
 

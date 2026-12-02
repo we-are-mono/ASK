@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,7 +33,10 @@ typedef uint16_t __be16;
 #define WRITE_ONCE(x, v)	(*(volatile __typeof__(x) *)&(x) = (v))
 #define smp_load_acquire(p)	__atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define smp_store_release(p, v)	__atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define smp_wmb()		__atomic_thread_fence(__ATOMIC_RELEASE)
 #define cmpxchg(p, o, n)	__sync_val_compare_and_swap((p), (o), (n))
+typedef struct { int counter; } atomic_t;
+#define atomic_set(v, i)	__atomic_store_n(&(v)->counter, (i), __ATOMIC_RELAXED)
 #define rcu_access_pointer(p)	(p)
 #define EXPORT_SYMBOL_NS_GPL(sym, ns)
 #define time_before(a, b)	((long)((a) - (b)) < 0)
@@ -180,6 +184,8 @@ static unsigned int wg_rx_spread = 1;
 
 /* QMan and the classifier, as far as a steer uses them. */
 struct qman_fq { u32 fqid; };
+/* What a device's release puts the steers' queues in (portdefs.h). */
+struct cdx_fq_drain { struct qman_fq *fq; int rc; u8 state; bool vdq; };
 struct cpumask { int unused; };
 static const struct cpumask affine;
 static const struct cpumask *qman_affine_cpus(void) { return &affine; }
@@ -203,12 +209,14 @@ static void cdx_wg_steer_kick(void);
 struct cdx_wg_rxq;
 static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
-					    bool ordered);
+					    bool ordered, struct qman_fq *hole);
 static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q);
 static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q);
 static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 daddr, __be16 sport,
 				__be16 dport, u32 fqid, struct hw_ct **out);
 static int cdx_ehash_steer_del(struct hw_ct *ct);
+static bool cdx_destroy_fqs(struct cdx_fq_drain *d, unsigned int n);
+static void cdx_wg_rxqs_release(const struct cdx_fq_drain *d, unsigned int n);
 
 /* WireGuard's answer: whether a current peer sends from a tuple to the
  * listen port. */
@@ -228,14 +236,19 @@ static const struct cdx_wg_ops __rcu *cdx_wg_ops = &bound;
 
 static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
-					    bool ordered)
+					    bool ordered, struct qman_fq *hole)
 {
 	struct cdx_wg_rxq *q = calloc(1, sizeof(*q));
 
-	assert(q && transaction);
+	assert(q && transaction && hole);
 	q->rx = *rx;
 	q->port = rx->port;
 	q->wg = rx->wg;
+	q->w = w;
+	q->gen = gen;
+	q->cpu = cpu;
+	q->ordered = ordered;
+	q->hole = hole;
 	q->fq.fqid = 0x100 + queues_made++;
 	queues_live++;
 	return q;
@@ -253,6 +266,35 @@ static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q)
 static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q)
 {
 	abort();
+}
+/* A device's release or exit: its steers out, their queues then torn down
+ * together (cdx_wg_queues_destroy()), here one by one. */
+static void cdx_wg_steers_drop(const struct net_device *wg)
+{
+	struct cdx_fq_drain d[CDX_WG_STEERS];
+	unsigned int n = cdx_wg_steers_take(wg, d);
+
+	cdx_destroy_fqs(d, n);
+	cdx_wg_rxqs_release(d, n);
+	cdx_wg_steer_unlinked();
+}
+/* The drain the steers' queues go out in together (devman.c): here each
+ * queue's model teardown. */
+static bool cdx_destroy_fqs(struct cdx_fq_drain *d, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		d[i].rc = 0;
+	return true;
+}
+static void cdx_wg_rxqs_release(const struct cdx_fq_drain *d, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		cdx_wg_rxq_destroy((struct cdx_wg_rxq *)((char *)d[i].fq -
+							 offsetof(struct cdx_wg_rxq, fq)));
 }
 static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 daddr, __be16 sport,
 				__be16 dport, u32 fqid, struct hw_ct **out)
@@ -508,20 +550,23 @@ int main(void)
 
 	/* A drop rule at input for the peer: the commit declines the next frame
 	 * at once; the answer that holds it kicks the tick, which takes the
-	 * entry and the queue out and keeps the tuple. */
+	 * entry out and keeps the tuple, and the queue, which delivers to the
+	 * stack meanwhile: the hooks coming and going tear no queue down under
+	 * the frames the portals hold of it (A442). */
 	init_net.nft.base_seq++;
 	assert(!frame(q));
 	answer(slot, false);
 	assert(kicks == 1 && !frame(q));
 	tick();
-	assert(s->state == CDX_WG_STEER_HELD && !entries_live && !queues_live && deletes == 1);
-	assert(held_said == 1 && !s->rxq);
-	/* It goes again: installed again. */
+	assert(s->state == CDX_WG_STEER_HELD && !entries_live && queues_live == 1 && deletes == 1);
+	assert(held_said == 1 && s->rxq == q && !q->wg);
+	/* It goes again: installed again, on the same queue, published to the
+	 * device again. */
 	init_net.nft.base_seq++;
 	answer(slot, true);
 	tick();
-	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && queues_made == 2);
-	q = s->rxq;
+	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && queues_made == 1);
+	assert(s->rxq == q && q->wg == &wg0);
 	assert(frame(q));
 
 	/* An answer past its age, no frame asking: the tick has the tuple

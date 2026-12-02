@@ -193,17 +193,25 @@ def test_queues(tmp_path, queues):
                                          "#define IPSEC_EGRESS_FRAMES",
                                          "#define ETH_PORT_HALF_FRAMES")))
     compat(tmp_path)
+    portdefs = (ROOT / "cdx/portdefs.h").read_text()
+    state = re.search(r"^struct cdx_fq_drain \{.*?^\};\n", portdefs, re.M | re.S)
+    drain = re.search(r"^#define CDX_FQ_TEARDOWN_NS.*?^\};\n", source, re.M | re.S)
+    assert state and drain, "the drain's state, bounds and states"
     (tmp_path / "cdx_queues.inc").write_text(
-        bound + function(source, "fwd_tx_drain_dqrr") + function(source, "fwd_tx_ern")
+        bound + state.group() + drain.group()
+        + "".join(function(source, name) for name in (
+            "cdx_fq_may_leave", "cdx_fq_unanswered", "cdx_fq_step", "cdx_fq_oos",
+            "cdx_fq_abandon", "cdx_drain_fqs", "cdx_destroy_fqs", "cdx_destroy_fq",
+            "cdx_fq_is_oos"))
+        + function(source, "fwd_tx_drain_dqrr") + function(source, "fwd_tx_ern")
         + function(source, "fwd_cgr_bytes") + function(source, "fwd_cgr_frames")
         + function(source, "fwd_pool_frames") + function(source, "fwd_cgr_set")
         + function(source, "fwd_cgr_owner") + function(source, "fwd_cgr_link_speed")
         + function(source, "dpa_fwd_cgr_follow_link") + function(source, "fwd_cgr_release")
         + function(source, "sec_cgr_init") + function(source, "sec_cgr_release")
         + function(source, "create_tx_fq_set")
-        + function(source, "cdx_drain_fq") + function(source, "cdx_destroy_fq")
         + function(source, "cdx_drain_fq_list") + function(source, "cdx_destroy_fq_list") + function(source, "create_fwd_tx_fqs")
-        + function(source, "destroy_tx_fq_set") + function(source, "destroy_fwd_tx_fqs"))
+        + function(source, "destroy_fwd_tx_fqs"))
     binary = tmp_path / "cdx_queues"
     run_process([
         os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",

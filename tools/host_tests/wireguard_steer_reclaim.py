@@ -28,11 +28,13 @@ SOURCE = ROOT / "cdx/cdx_wg.c"
 HEADER = ROOT / "cdx/cdx_wg.h"
 # The router's prerouting and input hooks are stood in for, letting every
 # peer's packets through: wireguard_rx_hooks.py judges the steers by them.
-FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_steer_same", "cdx_wg_steer_outer",
-             "cdx_wg_steer_note", "cdx_wg_steer_unlink", "cdx_wg_steer_clear",
+FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_find_gone", "cdx_wg_steer_same",
+             "cdx_wg_steer_outer",
+             "cdx_wg_steer_note", "cdx_wg_steer_unlinked", "cdx_wg_rxq_tear", "cdx_wg_steer_unlink",
+             "cdx_wg_steer_take", "cdx_wg_steer_clear",
              "cdx_wg_steer_hold", "cdx_wg_steer_install", "cdx_wg_steer_backoff",
              "cdx_wg_steer_owned", "cdx_wg_steer_failed", "cdx_wg_steer_late",
-             "cdx_wg_steer_work_fn", "cdx_wg_steer_tick_fn", "cdx_wg_steers_drop")
+             "cdx_wg_steer_work_fn", "cdx_wg_steer_tick_fn", "cdx_wg_steers_take")
 
 
 def function(source, name):

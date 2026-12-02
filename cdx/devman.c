@@ -407,6 +407,279 @@ static void sec_cgr_release(struct eth_iface_info *eth_info)
 	qman_release_cgrid(eth_info->sec_cgr.cgrid);
 }
 
+/* How long a teardown may wait on QMan and on the portals, in all, before its
+ * queues are left as they are; and one management command's answer. */
+#define CDX_FQ_TEARDOWN_NS	(3 * NSEC_PER_SEC)
+#define CDX_FQ_MC_US		10000
+/* How long the queues still settling may make no progress before those that
+ * have settled go on without them; and how near the bound they go on
+ * whatever. */
+#define CDX_FQ_STALL_NS		(100 * NSEC_PER_MSEC)
+#define CDX_FQ_LATE_NS		(500 * NSEC_PER_MSEC)
+/* Queues drained at a time when a list's drain cannot be allocated. */
+#define CDX_FQ_CHUNK		16
+
+/* Where a queue of a drain is (struct cdx_fq_drain), in this order. */
+enum {
+	/* Retiring, emptying, its ORL going. */
+	CDX_FQ_SETTLING,
+	/* All three done: the portals still to get past it. */
+	CDX_FQ_SETTLED,
+	/* No portal names it: out of service next. */
+	CDX_FQ_QUIESCED,
+	CDX_FQ_OOS,
+	CDX_FQ_LEFT,
+};
+
+/* Whether a queue QMan does not let go in time may be left as it is: only
+ * while cdx is live, when the pin cdx_fq_abandon() takes keeps the code and
+ * data its callbacks reach. Through cdx's init and its exit the module is
+ * freed whatever its count, and QMan would then call into freed text for a
+ * queue left: the drain waits on instead, each attempt bounded, and says so
+ * each time -- a hang at a failed load or an unload, never a use after free.
+ * Until reboot if QMan never lets the queue go, which some states it can be
+ * left in never do: an out of service carried out after its answer was
+ * abandoned, which every later one is refused for; an ORL behind a sequence
+ * number no command will settle. (A retirement carried out after its answer
+ * was abandoned is said by its FQRNI, which the SDK takes.) */
+static bool cdx_fq_may_leave(void)
+{
+#ifdef MODULE
+	return READ_ONCE(THIS_MODULE->state) == MODULE_STATE_LIVE;
+#else
+	return true;
+#endif
+}
+
+/* A management command for @d's queue that QMan did not answer in time: the
+ * queue is left, or, cdx not live, tried on. */
+static void cdx_fq_unanswered(struct cdx_fq_drain *d, const char *what, bool may_leave)
+{
+	if (may_leave) {
+		d->state = CDX_FQ_LEFT;
+		d->rc = -ETIMEDOUT;
+		return;
+	}
+	pr_err_ratelimited("cdx: QMan did not answer the %s of FQ 0x%x within %u us; cdx is not live, so it cannot be left: waiting on, until reboot if QMan never lets it go\n",
+			   what, d->fq->fqid, CDX_FQ_MC_US);
+}
+
+/* One step of @d's queue towards what out of service needs: retired, its
+ * asynchronous retirement waited for, emptied by volatile dequeues on this
+ * CPU's portal, its ORL gone (FQRL). The loop waits for each, bounded; the SDK
+ * is never asked to wait. A command the portal could not take yet, owing an
+ * earlier one's answer, is asked again on the next pass (-EAGAIN). Whether the
+ * queue got anywhere since the last look: its state or flags moved, or a
+ * command went in. */
+static bool cdx_fq_step(struct cdx_fq_drain *d, bool may_leave)
+{
+	struct qman_fq *fq = d->fq;
+	enum qman_fq_state state;
+	bool moved;
+	u32 flags;
+	int ret;
+
+	qman_fq_state(fq, &state, &flags);
+	moved = d->seen_flags != flags || d->seen_state != state;
+	d->seen_flags = flags;
+	d->seen_state = state;
+	if (state == qman_fq_state_oos) {
+		d->state = CDX_FQ_OOS;
+		return true;
+	}
+	if (flags & (QMAN_FQ_STATE_CHANGING | QMAN_FQ_STATE_ORL | QMAN_FQ_STATE_VDQCR))
+		return moved;
+	if (state != qman_fq_state_retired) {
+		ret = qman_retire_fq_timeout(fq, NULL, CDX_FQ_MC_US);
+		/* Written and not answered: QMan may still retire it, and
+		 * nothing says when; the queue stays changing meanwhile. */
+		if (ret == -ETIMEDOUT)
+			cdx_fq_unanswered(d, "retirement", may_leave);
+		else if (ret < 0 && ret != -EAGAIN)
+			pr_warn_ratelimited("cdx: cannot retire FQ %u: %d\n", fq->fqid, ret);
+		return ret >= 0 || moved;
+	}
+	/* Dequeued only while QMan says it holds frames: a volatile dequeue of
+	 * an empty queue delivers an entry without one, which the receive
+	 * callbacks of the classifier's queues (dpaa_eth's) do not check. */
+	if ((flags & QMAN_FQ_STATE_NE) || d->vdq) {
+		if (!qman_volatile_dequeue(fq, 0, QM_VDQCR_NUMFRAMES_TILLEMPTY)) {
+			d->vdq = false;
+			return true;
+		}
+		return moved;
+	}
+	d->state = CDX_FQ_SETTLED;
+	return true;
+}
+
+/* Out of service, @d's queue settled and named nowhere in a portal any more.
+ * One QMan refuses -- a frame having come after its drain, as a seal's
+ * hand-off to the next CPU's queue may -- settles and is quiesced again,
+ * dequeued first if a bounded query finds frames in it. */
+static void cdx_fq_oos(struct cdx_fq_drain *d, bool may_leave)
+{
+	struct qm_mcr_queryfq_np np;
+	int ret;
+
+	ret = qman_oos_fq_timeout(d->fq, CDX_FQ_MC_US);
+	if (!ret) {
+		d->state = CDX_FQ_OOS;
+		return;
+	}
+	if (ret == -EAGAIN)
+		return;
+	if (ret == -ETIMEDOUT) {
+		/* Out of service or not, as QMan gets to it. */
+		cdx_fq_unanswered(d, "out of service", may_leave);
+		return;
+	}
+	if (!qman_query_fq_np_timeout(d->fq, &np, CDX_FQ_MC_US) && np.frm_cnt)
+		d->vdq = true;
+	pr_warn_ratelimited("cdx: FQ %u refused out of service (%d)%s; settled again\n",
+			    d->fq->fqid, ret, d->vdq ? ", frames in it" : "");
+	d->state = CDX_FQ_SETTLING;
+}
+
+/* Left as it is: QMan did not let it go within the bound -- a retirement,
+ * an ORL or a volatile dequeue that never finished, a portal that never got
+ * past what it held of it, a command never answered. Its object, FQID and
+ * lookup key all stay, so that whatever still names it finds it, and so does
+ * the module whose callback it calls: one queue per such event, said here, no
+ * latch and no reboot (cdx is load-once). Only while cdx is live
+ * (cdx_fq_may_leave()). */
+static void cdx_fq_abandon(struct qman_fq *fq, int rc)
+{
+	__module_get(THIS_MODULE);
+	pr_warn("cdx: FQ 0x%x left as it is (%d): QMan did not let it go in time; it, its FQID and its lookup key are kept\n",
+		fq->fqid, rc);
+}
+
+/* Take @n queues out of service together, their producers stopped: each
+ * retired, emptied and its ORL gone; then every portal past what it held,
+ * once for them all (qman_portals_quiesce()) -- what another CPU has yet to
+ * poll of a queue, the commands its callbacks wrote, and their rejections --
+ * which retirement alone does not wait for unless the queue is held active in
+ * a single portal; then each out of service. Those settled go on without the
+ * rest once the rest make no progress for CDX_FQ_STALL_NS, or the bound is
+ * near: a queue that cannot settle -- an ORL that never empties -- holds no
+ * other back, and is all that is left. Every wait bounded, together, by
+ * @deadline (ktime_get_ns()); a queue not out of service by then is left
+ * (cdx_fq_abandon()), CDX_FQ_LEFT -- or, cdx not live (cdx_fq_may_leave()),
+ * waited for on, another CDX_FQ_TEARDOWN_NS at a time, said each time. */
+static void cdx_drain_fqs(struct cdx_fq_drain *d, unsigned int n, u64 deadline)
+{
+	bool may_leave = cdx_fq_may_leave();
+	unsigned int i, settling, settled, pending;
+	u64 now, progress = ktime_get_ns();
+	bool moved;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		d[i].state = CDX_FQ_SETTLING;
+		d[i].vdq = false;
+		d[i].rc = 0;
+		/* No state a queue is in: the first look always moves. */
+		d[i].seen_flags = 0;
+		d[i].seen_state = U8_MAX;
+	}
+	for (;;) {
+		settling = settled = 0;
+		moved = false;
+		for (i = 0; i < n; i++) {
+			if (d[i].state == CDX_FQ_SETTLING)
+				moved |= cdx_fq_step(&d[i], may_leave);
+			settling += d[i].state == CDX_FQ_SETTLING;
+			settled += d[i].state == CDX_FQ_SETTLED;
+		}
+		now = ktime_get_ns();
+		if (moved)
+			progress = now;
+		/* Every one settled, or the rest stalled, or the bound near: the
+		 * portals once, for those settled. */
+		if (settled && (!settling || now - progress >= CDX_FQ_STALL_NS ||
+				now + CDX_FQ_LATE_NS >= deadline)) {
+			ret = now < deadline ?
+			      qman_portals_quiesce(div_u64(deadline - now, NSEC_PER_USEC) + 1) :
+			      -ETIMEDOUT;
+			for (i = 0; i < n; i++) {
+				if (d[i].state != CDX_FQ_SETTLED)
+					continue;
+				if (!ret) {
+					d[i].state = CDX_FQ_QUIESCED;
+				} else if (may_leave) {
+					d[i].state = CDX_FQ_LEFT;
+					d[i].rc = ret;
+				}
+			}
+		}
+		pending = 0;
+		for (i = 0; i < n; i++) {
+			if (d[i].state == CDX_FQ_QUIESCED)
+				cdx_fq_oos(&d[i], may_leave);
+			pending += d[i].state < CDX_FQ_OOS;
+		}
+		if (!pending)
+			break;
+		now = ktime_get_ns();
+		if (now > deadline) {
+			if (may_leave) {
+				for (i = 0; i < n; i++)
+					if (d[i].state < CDX_FQ_OOS) {
+						d[i].state = CDX_FQ_LEFT;
+						d[i].rc = -ETIMEDOUT;
+					}
+				break;
+			}
+			pr_err("cdx: %u of %u FQs not out of service within %llu ms; cdx is not live, so they cannot be left: waiting on, until reboot if QMan never lets them go\n",
+			       pending, n, div_u64(CDX_FQ_TEARDOWN_NS, NSEC_PER_MSEC));
+			deadline = now + CDX_FQ_TEARDOWN_NS;
+		}
+		usleep_range(1000, 2000);
+	}
+	for (i = 0; i < n; i++)
+		if (d[i].state == CDX_FQ_LEFT)
+			cdx_fq_abandon(d[i].fq, d[i].rc);
+}
+
+bool cdx_destroy_fqs(struct cdx_fq_drain *d, unsigned int n)
+{
+	bool all = true;
+	unsigned int i;
+
+	if (!n)
+		return true;
+	cdx_drain_fqs(d, n, ktime_get_ns() + CDX_FQ_TEARDOWN_NS);
+	/* Callbacks that began before the queues went out of service, and
+	 * readers of what they reach under RCU, have finished. */
+	synchronize_net();
+	for (i = 0; i < n; i++) {
+		if (d[i].rc) {
+			all = false;
+			continue;
+		}
+		cdx_remove_fqid_info_in_procfs(d[i].fq->fqid);
+		qman_destroy_fq(d[i].fq, 0);
+	}
+	return all;
+}
+
+int cdx_destroy_fq(struct qman_fq *fq)
+{
+	struct cdx_fq_drain d = { .fq = fq };
+
+	cdx_destroy_fqs(&d, 1);
+	return d.rc;
+}
+
+static bool cdx_fq_is_oos(struct qman_fq *fq)
+{
+	enum qman_fq_state state;
+
+	qman_fq_state(fq, &state, NULL);
+	return state == qman_fq_state_oos;
+}
+
 /* One set of a port's transmit queues, in the group cgr. *created counts the
  * queues made, for the caller to destroy if the set is incomplete. */
 static int create_tx_fq_set(struct dpa_iface_info *iface_info,
@@ -473,7 +746,9 @@ static int create_tx_fq_set(struct dpa_iface_info *iface_info,
 static int create_fwd_tx_fqs(struct dpa_iface_info *iface_info)
 {
 	struct eth_iface_info *eth_info = &(iface_info->eth_info);
+	struct cdx_fq_drain d[2 * DPAA_FWD_TX_QUEUES];
 	uint32_t created = 0, sec_created = 0, speed;
+	unsigned int n = 0;
 	int rc;
 
 	/* Sized for the link as it is now: a port already up below its
@@ -514,50 +789,39 @@ static int create_fwd_tx_fqs(struct dpa_iface_info *iface_info)
 
 err_ret:
 	while (sec_created)
-		cdx_destroy_fq(&eth_info->sec_tx_fqinfo[--sec_created]);
+		d[n++].fq = &eth_info->sec_tx_fqinfo[--sec_created];
 	while (created)
-		cdx_destroy_fq(&eth_info->fwd_tx_fqinfo[--created]);
+		d[n++].fq = &eth_info->fwd_tx_fqinfo[--created];
+	/* A queue left in service lives in the record and names its group:
+	 * the caller keeps the record, and the groups stay. */
+	if (!cdx_destroy_fqs(d, n))
+		return -EBUSY;
 	fwd_cgr_release(eth_info);
 err_sec_cgr:
 	sec_cgr_release(eth_info);
 	return FAILURE;
 }
 
-static void cdx_drain_fq(struct qman_fq *fq);
-
-static void destroy_tx_fq_set(struct dpa_iface_info *iface_info,
-			      struct qman_fq *fq)
-{
-	uint32_t ii;
-
-	for (ii = 0; ii < DPAA_FWD_TX_QUEUES; ii++) {
-		cdx_remove_fqid_info_in_procfs(fq->fqid);
-		qman_destroy_fq(fq, 0);
-#ifdef DEVMAN_DEBUG
-		DPA_INFO("%s::created fq 0x%x chnl id 0x%x\n",
-				__func__, fq->fqid, iface_info->eth_info.tx_channel_id);
-#endif
-		fq++;
-	}
-}
-
-static void destroy_fwd_tx_fqs(struct dpa_iface_info *iface_info)
+/* True when every queue went; false when one was left as it is, which lives in
+ * the record: the caller then keeps the record, and the groups stay. */
+static bool destroy_fwd_tx_fqs(struct dpa_iface_info *iface_info)
 {
 	struct eth_iface_info *eth_info = &(iface_info->eth_info);
+	struct cdx_fq_drain d[2 * DPAA_FWD_TX_QUEUES];
 	uint32_t ii;
 
-	/* Keep the embedded FQs alive through asynchronous retirement and
-	 * the final callbacks before the caller frees the interface. */
+	/* Both sets together, the embedded FQs kept alive through
+	 * asynchronous retirement and the final callbacks before the caller
+	 * frees the interface. */
 	for (ii = 0; ii < DPAA_FWD_TX_QUEUES; ii++) {
-		cdx_drain_fq(&eth_info->fwd_tx_fqinfo[ii]);
-		cdx_drain_fq(&eth_info->sec_tx_fqinfo[ii]);
+		d[2 * ii].fq = &eth_info->fwd_tx_fqinfo[ii];
+		d[2 * ii + 1].fq = &eth_info->sec_tx_fqinfo[ii];
 	}
-	synchronize_net();
-
-	destroy_tx_fq_set(iface_info, eth_info->fwd_tx_fqinfo);
-	destroy_tx_fq_set(iface_info, eth_info->sec_tx_fqinfo);
+	if (!cdx_destroy_fqs(d, ARRAY_SIZE(d)))
+		return false;
 	fwd_cgr_release(eth_info);
 	sec_cgr_release(eth_info);
+	return true;
 }
 
 
@@ -1507,6 +1771,7 @@ void dpa_release_interface(uint32_t itf_id)
 {
 	struct dpa_iface_info *prev_info;
 	struct dpa_iface_info *curr_info;
+	bool keep = false;
 
 	prev_info = NULL;
 	spin_lock(&dpa_devlist_lock);
@@ -1559,8 +1824,9 @@ void dpa_release_interface(uint32_t itf_id)
 		dpa_remove_virt_storage_profile(&curr_info->eth_info);
 		/* fwd tx FQs were created unconditionally in dpa_add_eth_if;
 		 * retire/oos/destroy them (removes their fqid proc nodes
-		 * first, while the per-iface tx dir still exists) */
-		destroy_fwd_tx_fqs(curr_info);
+		 * first, while the per-iface tx dir still exists). One left
+		 * in service lives in the record, which then stays. */
+		keep = !destroy_fwd_tx_fqs(curr_info);
 		/* unpublish the stats slot from the driver before
 		 * free_stats below returns it to the freelist */
 		dpa_reset_eth_ifinfo(netdev_priv(curr_info->eth_info.net_dev));
@@ -1577,7 +1843,8 @@ void dpa_release_interface(uint32_t itf_id)
 	cdx_remove_dir_in_procfs(&curr_info->pcd_proc_entry);
 	cdx_remove_dir_in_procfs(&curr_info->rx_proc_entry);
 	/* free iface structure */
-	kfree(curr_info);
+	if (!keep)
+		kfree(curr_info);
 }
 
 
@@ -1694,6 +1961,8 @@ int dpa_add_eth_if(char *name, struct _itf *itf, struct _itf *phys_itf)
 	struct dpa_iface_info *iface_info;
 	struct dpa_priv_s *priv;
 	struct mac_device *mac_dev;
+	bool keep = false;
+	int rc;
 
 	if(iface_count >= (MAX_LOGICAL_INTERFACES - MAX_PPPoE_INTERFACES))
 	{
@@ -1791,9 +2060,13 @@ int dpa_add_eth_if(char *name, struct _itf *itf, struct _itf *phys_itf)
 	}
 #endif
 	/* no CEETM, create fwd Fqs */
-	if (create_fwd_tx_fqs(iface_info)) {
-		DPA_ERROR("%s::create_fwd_tx_fqs failed\n", 
+	rc = create_fwd_tx_fqs(iface_info);
+	if (rc) {
+		DPA_ERROR("%s::create_fwd_tx_fqs failed\n",
 				__func__);
+		/* A queue it made could not be taken out again: it lives in
+		 * the record, which stays. */
+		keep = rc == -EBUSY;
 		goto err_ret7;
 	}
 	iface_count++;
@@ -1835,7 +2108,8 @@ err_ret:
 	 * dpa_release_interface) */
 	if (iface_info->eth_info.net_dev)
 		dev_put(iface_info->eth_info.net_dev);
-	kfree(iface_info);
+	if (!keep)
+		kfree(iface_info);
 	return FAILURE;
 }
 
@@ -2026,56 +2300,6 @@ int cdx_copy_eth_rx_channel_info(uint32_t fman_idx, struct dpa_fq *dpa_fq)
 	return -1;
 }
 
-/* The producer must be stopped before draining a queue. */
-static void cdx_drain_fq(struct qman_fq *fq)
-{
-	enum qman_fq_state state;
-	u32 flags;
-	int ret;
-
-	/* Retirement may be asynchronous. Keep the FQ and its callback data
-	 * alive until QMan has returned every frame and accepted OOS.
-	 */
-	for (;;) {
-		qman_fq_state(fq, &state, &flags);
-		if (state == qman_fq_state_oos)
-			break;
-		if (flags & (QMAN_FQ_STATE_CHANGING | QMAN_FQ_STATE_ORL))
-			goto wait;
-		if (state != qman_fq_state_retired) {
-			ret = qman_retire_fq(fq, NULL);
-			if (ret < 0)
-				pr_warn_ratelimited("cdx: cannot retire FQ %u: %d\n",
-						    fq->fqid, ret);
-			goto wait;
-		}
-		if (flags & QMAN_FQ_STATE_NE) {
-			ret = qman_volatile_dequeue(fq,
-					QMAN_VOLATILE_FLAG_WAIT |
-					QMAN_VOLATILE_FLAG_FINISH,
-					QM_VDQCR_NUMFRAMES_TILLEMPTY);
-			if (ret)
-				goto wait;
-		}
-		ret = qman_oos_fq(fq);
-		if (!ret)
-			break;
-		pr_warn_ratelimited("cdx: cannot take FQ %u out of service: %d\n",
-				    fq->fqid, ret);
-wait:
-		usleep_range(1000, 2000);
-	}
-}
-
-void cdx_destroy_fq(struct qman_fq *fq)
-{
-	cdx_drain_fq(fq);
-	/* The portal updates its FQ state before returning from the callback. */
-	synchronize_net();
-	cdx_remove_fqid_info_in_procfs(fq->fqid);
-	qman_destroy_fq(fq, 0);
-}
-
 /* The queue a classifier entry enqueues to when what it matched is to be
  * dropped in hardware rather than reach the CPU.
  *
@@ -2129,18 +2353,44 @@ void cdx_discard_exit(void)
 {
 	if (!cdx_discard_ready)
 		return;
-	cdx_destroy_fq(&cdx_discard_fq);
-	cdx_discard_ready = false;
+	/* Static: one left as it is just stays. */
+	if (!cdx_destroy_fq(&cdx_discard_fq))
+		cdx_discard_ready = false;
 }
 
+/* Every queue of the list out of service, together (cdx_drain_fqs()); one left
+ * as it is stays in service, which cdx_destroy_fq_list() then finds. */
 void cdx_drain_fq_list(struct dpa_fq *head)
 {
+	struct cdx_fq_drain *d;
 	struct dpa_fq *fq;
+	unsigned int n = 0;
 
 	if (!head)
 		return;
 	for (fq = head; fq; fq = (struct dpa_fq *)fq->list.next)
-		cdx_drain_fq(&fq->fq_base);
+		n++;
+	d = kcalloc(n, sizeof(*d), GFP_KERNEL);
+	if (d) {
+		n = 0;
+		for (fq = head; fq; fq = (struct dpa_fq *)fq->list.next)
+			d[n++].fq = &fq->fq_base;
+		cdx_drain_fqs(d, n, ktime_get_ns() + CDX_FQ_TEARDOWN_NS);
+		kfree(d);
+	} else {
+		/* No room for one drain: CDX_FQ_CHUNK queues at a time, each
+		 * chunk its own bound, so a queue stuck in one leaves none of
+		 * the next behind it. */
+		struct cdx_fq_drain chunk[CDX_FQ_CHUNK];
+
+		fq = head;
+		while (fq) {
+			for (n = 0; fq && n < CDX_FQ_CHUNK;
+			     fq = (struct dpa_fq *)fq->list.next)
+				chunk[n++].fq = &fq->fq_base;
+			cdx_drain_fqs(chunk, n, ktime_get_ns() + CDX_FQ_TEARDOWN_NS);
+		}
+	}
 	/* Finish callbacks while retaining queue storage for dependent teardown. */
 	synchronize_net();
 }
@@ -2153,6 +2403,9 @@ void cdx_destroy_fq_list(struct dpa_fq **head)
 	while (*head) {
 		fq = *head;
 		*head = (struct dpa_fq *)fq->list.next;
+		/* Left as it is: in no list now, and never freed. */
+		if (!cdx_fq_is_oos(&fq->fq_base))
+			continue;
 		cdx_remove_fqid_info_in_procfs(fq->fq_base.fqid);
 		qman_destroy_fq(&fq->fq_base, 0);
 		kfree(fq);

@@ -273,7 +273,8 @@ VM and NIC) go in the gitignored `.ask-test.mk` (start from `.ask-test.mk.exampl
   overwritten); `dmesg_allowlist.yaml` is hand-written, every entry a pattern plus a
   reason.
 - **Killed runs leave state**: `nf_flowtable_{tcp,udp}_timeout=5`, nat POSTROUTING
-  rules, `/32` host routes (DUT and orchestrator), orphaned `smcrouted`, nft tables.
+  rules, `/32` host routes (DUT and orchestrator), orphaned `smcrouted`, nft tables,
+  and a `cdx_ctl` workqueue cpumask missing a CPU (the steer-teardown cases).
   Restore before rerunning. The agent `sh()` helper runs in an `askshell` netns — its
   sysctls/`/sys` are that namespace's; read init_net via `fs_read('/proc/sys/...')`.
 - **FMAN XML edits** (`cdx_sp.xml`, `cdx_pcd.xml`) are allowed but break far-away paths

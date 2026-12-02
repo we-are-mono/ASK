@@ -192,10 +192,11 @@ static void qman_destroy_fq(struct qman_fq *fq, u32 flags)
     fq->live = fq->sched = false;
     live--;
 }
-static void cdx_destroy_fq(struct qman_fq *fq)
+static int cdx_destroy_fq(struct qman_fq *fq)
 {
     /* Out of service first, as the release of their group requires. */
     qman_destroy_fq(fq, 0);
+    return 0;
 }
 static void cdx_create_type_fqid_info_in_procfs(struct qman_fq *fq, int dir, void *entry, void *arg)
 {

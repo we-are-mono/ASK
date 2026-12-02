@@ -914,7 +914,7 @@ static inline void fq_state_change(struct qman_portal *p, struct qman_fq *fq,
 		DPA_ASSERT((fq->state == qman_fq_state_parked) ||
 			(fq->state == qman_fq_state_sched));
 		DPA_ASSERT(fq_isset(fq, QMAN_FQ_STATE_CHANGING));
-		fq_clear(fq, QMAN_FQ_STATE_CHANGING);
+		fq_clear(fq, QMAN_FQ_STATE_CHANGING | QMAN_FQ_STATE_RETIRE_LATE);
 		if (msg->fq.fqs & QM_MR_FQS_NOTEMPTY)
 			fq_set(fq, QMAN_FQ_STATE_NE);
 		if (msg->fq.fqs & QM_MR_FQS_ORLPRESENT)
@@ -1062,7 +1062,21 @@ mr_loop:
 		if (verb & 0x20) {
 			switch (verb) {
 			case QM_MR_VERB_FQRNI:
-				/* nada, we drop FQRNIs on the floor */
+				/* Dropped: an immediate retirement's answer did its
+				 * work (__qman_retire_fq()) -- unless that answer was
+				 * abandoned past its bound, the queue left changing in
+				 * the retirement table and marked so, when this is
+				 * what says it retired. Only such a queue: a stale
+				 * FQRNI of an FQID's earlier owner must not end a
+				 * later one's pending retirement, whose FQRN would
+				 * then find no queue. */
+				fq = table_find_fq(p, be32_to_cpu(msg->fq.fqid));
+				if (fq && fq_isset(fq, QMAN_FQ_STATE_RETIRE_LATE)) {
+					fq_state_change(p, fq, &swapped_msg,
+							QM_MR_VERB_FQRN);
+					if (fq->cb.fqs)
+						fq->cb.fqs(p, fq, &swapped_msg);
+				}
 				break;
 			case QM_MR_VERB_FQRN:
 			case QM_MR_VERB_FQRL:
@@ -1110,7 +1124,17 @@ mr_loop:
 #else
 			fq = (void *)(uintptr_t)be32_to_cpu(msg->ern.tag);
 #endif
-			fq->cb.ern(p, fq, &swapped_msg);
+			/* The object that enqueued is gone: its owner released
+			 * it with a rejection still to come, which nothing may
+			 * do. Dropped, and said, as a frame with no queue is
+			 * (__poll_portal_fast()), rather than called through
+			 * NULL in the interrupt handler. */
+			if (unlikely(!fq || !fq->cb.ern))
+				pr_err_ratelimited("QMan: no fq for ERN verb 0x%x rc 0x%x tag 0x%x\n",
+						   msg->verb, msg->ern.rc,
+						   be32_to_cpu(msg->ern.tag));
+			else
+				fq->cb.ern(p, fq, &swapped_msg);
 		}
 		num++;
 		qm_mr_next(&p->p);
@@ -1465,6 +1489,79 @@ int qman_affine_portal_eqcr_fill(int cpu)
 	return qm_eqcr_get_hw_fill(&p->p);
 }
 EXPORT_SYMBOL(qman_affine_portal_eqcr_fill);
+
+enum { QUIESCE_DQRR, QUIESCE_EQCR, QUIESCE_MR, QUIESCE_RINGS };
+static const char *const quiesce_ring[QUIESCE_RINGS] = { "dequeue", "enqueue", "message" };
+
+/* Whether @ring of @portal is past @target, the count it is to reach, taken
+ * first (*armed) when the owner's count holds still long enough to read it.
+ * The letters are the kerneldoc's hardware assumptions. */
+static bool portal_ring_past(struct qm_portal *portal, int ring, u32 *target,
+			     bool *armed)
+{
+	u32 now, committed;
+
+	switch (ring) {
+	case QUIESCE_DQRR:
+		/* (a), (c): the producer index covers every entry of a queue
+		 * retired before this. */
+		if (!*armed)
+			*armed = qm_dqrr_put_by_now(portal, target);
+		return *armed && (s32)(READ_ONCE(portal->dqrr.polled) - *target) >= 0;
+	case QUIESCE_EQCR:
+		if (!qm_eqcr_taken(portal, &now, &committed))
+			return false;
+		if (!*armed) {
+			*target = committed;
+			*armed = true;
+		}
+		return (s32)(now - *target) >= 0;
+	default:
+		/* (a), (b): read after the enqueue ring is past, the index
+		 * covers every rejection of what that ring held. */
+		if (!*armed)
+			*armed = qm_mr_put_by_now(portal, target);
+		return *armed && (s32)(READ_ONCE(portal->mr.consumed) - *target) >= 0;
+	}
+}
+
+/* One portal at a time: what one holds when its turn comes is at least what it
+ * held when this began. */
+int qman_portals_quiesce(unsigned int timeout_us)
+{
+	const cpumask_t *cpus = qman_affine_cpus();
+	u64 deadline = ktime_get_ns() + (u64)timeout_us * NSEC_PER_USEC;
+	int ring, cpu;
+
+	might_sleep();
+	for (ring = QUIESCE_DQRR; ring < QUIESCE_RINGS; ring++) {
+		/* What the callbacks of the entries just polled wrote, their
+		 * enqueues among it, is seen before those are counted: each
+		 * ran in softirq, which every CPU has left once a grace period
+		 * has passed. Expedited: callers tear down under RTNL. */
+		if (ring == QUIESCE_EQCR)
+			synchronize_rcu_expedited();
+		for_each_cpu(cpu, cpus) {
+			struct qman_portal *p = affine_portals[cpu];
+			bool armed = false;
+			u32 target = 0;
+
+			/* A CPU sharing another's portal has no rings. */
+			if (!p || !p->config)
+				continue;
+			while (!portal_ring_past(&p->p, ring, &target, &armed)) {
+				if (ktime_get_ns() > deadline) {
+					pr_warn("QMan: cpu %d's portal did not get past what its %s ring held within %u us\n",
+						cpu, quiesce_ring[ring], timeout_us);
+					return -ETIMEDOUT;
+				}
+				usleep_range(100, 200);
+			}
+		}
+	}
+	return 0;
+}
+EXPORT_SYMBOL(qman_portals_quiesce);
 
 /* Wrapper over napi_gro_receive(), which keeps track of NAPI structs different
  * from the portal's active NAPI struct (the one polling). Every unscheduled
@@ -2001,7 +2098,31 @@ out:
 }
 EXPORT_SYMBOL(qman_schedule_fq);
 
-int qman_retire_fq(struct qman_fq *fq, u32 *flags)
+/* A management command's start, and its answer: without bound for @timeout_us
+ * 0, the SDK's own behaviour, else for at most that long -- NULL then, the
+ * command not written or abandoned (qm_mc_result_timeout()). Interrupts are
+ * masked throughout, so a bound is what keeps a portal QMan stopped answering
+ * from holding the CPU. */
+static struct qm_mc_command *query_start(struct qm_portal *portal,
+					 unsigned int timeout_us)
+{
+	return timeout_us ? qm_mc_start_timeout(portal, timeout_us) :
+			    qm_mc_start(portal);
+}
+
+static struct qm_mc_result *query_result(struct qm_portal *portal,
+					 unsigned int timeout_us)
+{
+	struct qm_mc_result *mcr;
+
+	if (timeout_us)
+		return qm_mc_result_timeout(portal, timeout_us);
+	while (!(mcr = qm_mc_result(portal)))
+		cpu_relax();
+	return mcr;
+}
+
+static int __qman_retire_fq(struct qman_fq *fq, u32 *flags, unsigned int timeout_us)
 {
 	struct qm_mc_command *mcc;
 	struct qm_mc_result *mcr;
@@ -2022,14 +2143,33 @@ int qman_retire_fq(struct qman_fq *fq, u32 *flags)
 		rval = -EBUSY;
 		goto out;
 	}
-	rval = table_push_fq(p, fq);
-	if (rval)
+	/* Nothing written yet if the portal still owes an abandoned command's
+	 * answer past the bound: the caller may ask again. */
+	mcc = query_start(&p->p, timeout_us);
+	if (!mcc) {
+		rval = -EAGAIN;
 		goto out;
-	mcc = qm_mc_start(&p->p);
+	}
+	rval = table_push_fq(p, fq);
+	if (rval) {
+		qm_mc_abort(&p->p);
+		goto out;
+	}
 	mcc->alterfq.fqid = cpu_to_be32(fq->fqid);
 	qm_mc_commit(&p->p, QM_MCC_VERB_ALTER_RETIRE);
-	while (!(mcr = qm_mc_result(&p->p)))
-		cpu_relax();
+	mcr = query_result(&p->p, timeout_us);
+	if (!mcr) {
+		/* Abandoned, not forgotten: QMan may yet retire the queue, at
+		 * once (its FQRNI then says so) or with an FQRN to come, and
+		 * an FQRL after either, which find it in this portal's
+		 * retirement table. So it stays there, changing, and is no
+		 * longer the caller's to take out of service or to free until
+		 * one of them says it has retired. Marked so, for only such a
+		 * queue to take an FQRNI. */
+		fq_set(fq, QMAN_FQ_STATE_CHANGING | QMAN_FQ_STATE_RETIRE_LATE);
+		rval = -ETIMEDOUT;
+		goto out;
+	}
 	DPA_ASSERT((mcr->verb & QM_MCR_VERB_MASK) == QM_MCR_VERB_ALTER_RETIRE);
 	res = mcr->result;
 	/* "Elegant" would be to treat OK/PENDING the same way; set CHANGING,
@@ -2083,9 +2223,20 @@ out:
 	put_affine_portal();
 	return rval;
 }
+
+int qman_retire_fq(struct qman_fq *fq, u32 *flags)
+{
+	return __qman_retire_fq(fq, flags, 0);
+}
 EXPORT_SYMBOL(qman_retire_fq);
 
-int qman_oos_fq(struct qman_fq *fq)
+int qman_retire_fq_timeout(struct qman_fq *fq, u32 *flags, unsigned int timeout_us)
+{
+	return __qman_retire_fq(fq, flags, max(timeout_us, 1U));
+}
+EXPORT_SYMBOL(qman_retire_fq_timeout);
+
+static int __qman_oos_fq(struct qman_fq *fq, unsigned int timeout_us)
 {
 	struct qm_mc_command *mcc;
 	struct qm_mc_result *mcr;
@@ -2104,11 +2255,21 @@ int qman_oos_fq(struct qman_fq *fq)
 		ret = -EBUSY;
 		goto out;
 	}
-	mcc = qm_mc_start(&p->p);
+	/* As for a retirement: nothing written, ask again. */
+	mcc = query_start(&p->p, timeout_us);
+	if (!mcc) {
+		ret = -EAGAIN;
+		goto out;
+	}
 	mcc->alterfq.fqid = cpu_to_be32(fq->fqid);
 	qm_mc_commit(&p->p, QM_MCC_VERB_ALTER_OOS);
-	while (!(mcr = qm_mc_result(&p->p)))
-		cpu_relax();
+	mcr = query_result(&p->p, timeout_us);
+	if (!mcr) {
+		/* Out of service or not, as QMan gets to it: the queue stays
+		 * retired here, and its caller's. */
+		ret = -ETIMEDOUT;
+		goto out;
+	}
 	DPA_ASSERT((mcr->verb & QM_MCR_VERB_MASK) == QM_MCR_VERB_ALTER_OOS);
 	res = mcr->result;
 	if (res != QM_MCR_RESULT_OK) {
@@ -2122,7 +2283,18 @@ out:
 	put_affine_portal();
 	return ret;
 }
+
+int qman_oos_fq(struct qman_fq *fq)
+{
+	return __qman_oos_fq(fq, 0);
+}
 EXPORT_SYMBOL(qman_oos_fq);
+
+int qman_oos_fq_timeout(struct qman_fq *fq, unsigned int timeout_us)
+{
+	return __qman_oos_fq(fq, max(timeout_us, 1U));
+}
+EXPORT_SYMBOL(qman_oos_fq_timeout);
 
 int qman_fq_flow_control(struct qman_fq *fq, int xon)
 {
@@ -2199,28 +2371,6 @@ int qman_query_fq(struct qman_fq *fq, struct qm_fqd *fqd)
 	return 0;
 }
 EXPORT_SYMBOL(qman_query_fq);
-
-/* A query's command, and its answer: without bound for @timeout_us 0, the
- * SDK's own behaviour, else for at most that long -- NULL then, the command
- * not written or abandoned (qm_mc_result_timeout()). */
-static struct qm_mc_command *query_start(struct qm_portal *portal,
-					 unsigned int timeout_us)
-{
-	return timeout_us ? qm_mc_start_timeout(portal, timeout_us) :
-			    qm_mc_start(portal);
-}
-
-static struct qm_mc_result *query_result(struct qm_portal *portal,
-					 unsigned int timeout_us)
-{
-	struct qm_mc_result *mcr;
-
-	if (timeout_us)
-		return qm_mc_result_timeout(portal, timeout_us);
-	while (!(mcr = qm_mc_result(portal)))
-		cpu_relax();
-	return mcr;
-}
 
 static int __qman_query_fq_np(struct qman_fq *fq, struct qm_mcr_queryfq_np *np,
 			      unsigned int timeout_us)

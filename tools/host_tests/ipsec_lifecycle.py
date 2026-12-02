@@ -35,6 +35,7 @@ def test_ipsec_lifecycle(tmp_path):
     sdk = sdk.replace("__cold __attribute__((nonnull))\n", "")
     source = (ROOT / "cdx/dpa_ipsec.c").read_text()
     devman = (ROOT / "cdx/devman.c").read_text()
+    portdefs = (ROOT / "cdx/portdefs.h").read_text()
     sec = (ROOT / "cdx/cdx_dpa_ipsec.c").read_text()
     control = (ROOT / "cdx/control_ipsec.h").read_text()
     regs = (kernel / "drivers/crypto/caam/regs.h").read_text()
@@ -76,8 +77,12 @@ def test_ipsec_lifecycle(tmp_path):
         + function(sg, "dpaa_bp_alloc_n_add_buffs")
         + function(sg, "dpa_bp_recycle_frag")
         + function(sdk, "dpa_bp_drain") + function(sdk, "_dpa_bp_free")
+        + re.search(r"^struct cdx_fq_drain \{.*?^\};\n", portdefs, re.M | re.S).group()
+        + re.search(r"^#define CDX_FQ_TEARDOWN_NS.*?^\};\n", devman, re.M | re.S).group()
         + "\n".join(function(devman, n) for n in
-                    ["cdx_drain_fq", "cdx_destroy_fq", "cdx_drain_fq_list", "cdx_destroy_fq_list"])
+                    ["cdx_fq_may_leave", "cdx_fq_unanswered", "cdx_fq_step", "cdx_fq_oos",
+                     "cdx_fq_abandon", "cdx_drain_fqs", "cdx_destroy_fqs", "cdx_destroy_fq",
+                     "cdx_fq_is_oos", "cdx_drain_fq_list", "cdx_destroy_fq_list"])
         + "\n".join(function(source, n) for n in names)
         + function(source, "create_ipsec_fqs")
         + source[source.index("void *cdx_dpa_ipsecsa_alloc("):

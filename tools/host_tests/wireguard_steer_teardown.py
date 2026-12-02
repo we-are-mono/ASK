@@ -6,25 +6,27 @@ CPU's portal dequeues, avoiding blocking, so up to fifteen of its frames can
 wait in each portal's dequeue ring; and its order restoration point means
 every frame owes QMan one command naming the queue -- the frame sent on in
 order, or a hole. The teardown (cdx_wg_steer_unlink() through
-cdx_destroy_fq()) retires the queue, drains it, takes it out of service and
-releases its FQID and lookup key once the callbacks already running have
-returned. It does not wait for what QMan or the other CPUs still hold of it:
+cdx_destroy_fqs()) used to retire the queue, drain it, take it out of service
+and release its FQID and lookup key once the callbacks already running had
+returned, without waiting for what QMan or the other CPUs still held of it:
 entries already in another portal's ring, which the SDK dispatches by the
 lookup key at the time it polls them; commands in an enqueue ring QMan has not
 consumed; rejections (ERNs) in a message ring, routed by the same key -- and a
-hole's names the steer queue itself. Nor is any of its waits bounded.
+hole's named the steer queue itself. Nor was any of its waits bounded.
 
 This compiles the production code that does it -- the steer's install, hold,
-clear and dequeue callbacks and the queue drain from cdx, and from the SDK the
-portal's rings, its dequeue and message dispatch, the frame-queue lookup, the
-management commands and the enqueue paths -- against a modelled QMan with
-four portals (wireguard_steer_teardown.c). The model lets a scenario mute one
-CPU's portal interrupt for a time (as the DUT's wg_steer_mute knob does), stall
-a portal's enqueue ring, or stop answering, and checks QMan's side of every
-invariant: nothing out of service or released while a ring still names it, no
-frame dispatched to an object other than the one it was queued for, no
-rejection naming a queue it can outlive, every buffer back, and every wait
-bounded.
+clear and dequeue callbacks, a device's steers taken out together, and the
+queue drain from cdx, and from the SDK the portal's rings, its dequeue and
+message dispatch, the frame-queue lookup, the management commands and the
+enqueue paths -- against a modelled QMan with four portals
+(wireguard_steer_teardown.c). The model lets a scenario mute one CPU's portal
+interrupt for a time (as the DUT's wg_steer_mute knob does), stall a portal's
+enqueue ring, stop answering or refuse a command, or put cdx in its exit, and
+checks QMan's side of every invariant: nothing out of service or released
+while a ring still names it, no frame dispatched to an object other than the
+one it was queued for, no rejection naming a queue it can outlive, no
+dequeue of an empty queue, no queue left while cdx is not live, every buffer
+back, and every wait bounded.
 """
 
 import os
@@ -62,37 +64,67 @@ SCENARIOS = (
     "unanswered",
     # The retirement's last notification never comes.
     "no-fqrl",
+    # The device goes with two steers, a portal muted across its release:
+    # one drain and one wait for the portals for both queues.
+    "deleted",
+    # The same, muted past the bound: both left within that one bound.
+    "deleted-stuck",
+    # The device goes with two steers, one of whose ORL never empties: the
+    # other goes on without it, and it alone is left.
+    "stuck-one",
+    # cdx in its exit, the teardown's retirement answered past its bound at
+    # once: its FQRNI says the queue retired, and the drain finishes.
+    "late-retire",
+    # A pending retirement meets an earlier owner's FQRNI for its FQID: it
+    # must not end it.
+    "stale-fqrni",
+    # cdx in its exit, muted past the bound: nothing may be left, the
+    # teardown waits on until the portal gets there.
+    "not-live",
+    # The teardown's portal still owes an earlier command's answer for a
+    # while: its commands go again, nothing left.
+    "owed-answer",
+    # QMan refuses an out of service once: never a dequeue of an empty
+    # queue, whose completion carries no frame.
+    "refused",
 )
 
 LOW_FUNCTIONS = (
     "EQCR_PTR2IDX", "EQCR_INC", "qm_eqcr_start_no_stash", "qm_eqcr_start_stash",
     "qm_eqcr_pvb_commit", "qm_eqcr_cce_prefetch", "qm_eqcr_cce_update", "qm_eqcr_set_ithresh",
-    "qm_eqcr_get_avail", "DQRR_PTR2IDX", "DQRR_INC", "qm_dqrr_current", "qm_dqrr_next",
-    "qm_dqrr_pvb_update", "qm_dqrr_cdc_consume_1ptr", "qm_dqrr_vdqcr_set", "MR_PTR2IDX", "MR_INC",
-    "qm_mr_current", "qm_mr_next", "qm_mr_pvb_update", "qm_mr_cci_consume", "qm_mc_settle",
-    "qm_mc_start", "qm_mc_commit", "qm_mc_result", "qm_mc_result_timeout", "qm_mc_start_timeout",
+    "qm_eqcr_get_avail", "qm_eqcr_taken", "DQRR_PTR2IDX", "DQRR_INC", "qm_dqrr_current",
+    "qm_dqrr_next", "qm_dqrr_pvb_update", "qm_dqrr_cdc_consume_1ptr", "qm_dqrr_vdqcr_set",
+    "qm_dqrr_put_by_now", "MR_PTR2IDX", "MR_INC", "qm_mr_current", "qm_mr_next",
+    "qm_mr_pvb_update", "qm_mr_cci_consume", "qm_mr_put_by_now", "qm_mc_settle", "qm_mc_start",
+    "qm_mc_abort", "qm_mc_commit", "qm_mc_result", "qm_mc_result_timeout", "qm_mc_start_timeout",
     "__qm_isr_read", "__qm_isr_write",
 )
 HIGH_FUNCTIONS = (
     "fq_set", "fq_clear", "fq_isset", "fq_isclear", "table_push_fq", "table_del_fq",
     "table_find_fq", "find_empty_fq_table_entry", "clear_fq_table_entry", "get_fq_table_entry",
     "cpu_to_hw_fqd", "hw_fqd_to_cpu", "cpu_to_hw_fd", "hw_fd_to_cpu", "fq_state_change",
-    "__poll_portal_slow", "clear_vdqcr", "__poll_portal_fast", "mcr_result_str", "qman_create_fq",
-    "qman_destroy_fq", "qman_fq_state", "qman_init_fq", "qman_retire_fq", "qman_oos_fq",
+    "__poll_portal_slow", "clear_vdqcr", "__poll_portal_fast", "portal_ring_past",
+    "qman_portals_quiesce", "mcr_result_str", "qman_create_fq", "qman_destroy_fq", "qman_fq_state",
+    "qman_init_fq", "query_start", "query_result", "__qman_retire_fq", "qman_retire_fq",
+    "qman_retire_fq_timeout", "__qman_oos_fq", "qman_oos_fq", "qman_oos_fq_timeout",
     "set_p_vdqcr", "set_vdqcr", "wait_vdqcr_start", "qman_volatile_dequeue", "update_eqcr_ci",
     "try_p_eq_start", "try_eq_start", "__wait_eq_start", "wait_eq_start", "qman_enqueue",
-    "qman_enqueue_orp",
+    "qman_enqueue_orp", "__qman_query_fq_np", "qman_query_fq_np_timeout",
 )
 PRIVATE_FUNCTIONS = (
     "qman_cgrs_get", "qman_cgrs_cp", "qman_cgrs_and", "qman_cgrs_xor", "qman_ccgrs_get",
     "qman_ccgrs_cp", "qman_ccgrs_and", "qman_ccgrs_xor",
 )
-DEVMAN_FUNCTIONS = ("cdx_drain_fq", "cdx_destroy_fq")
+DEVMAN_FUNCTIONS = ("cdx_fq_may_leave", "cdx_fq_unanswered", "cdx_fq_step", "cdx_fq_oos",
+                    "cdx_fq_abandon", "cdx_drain_fqs", "cdx_destroy_fqs", "cdx_destroy_fq")
 WG_FUNCTIONS = (
     "cdx_wg_fq_opts", "cdx_wg_steer_outer", "cdx_wg_orp_enqueue", "cdx_wg_enqueue", "cdx_wg_skip",
-    "cdx_wg_rxq_dqrr", "cdx_wg_hole_ern", "cdx_wg_rxq_create", "cdx_wg_rxq_destroy",
-    "cdx_wg_rxq_abandon", "cdx_wg_steer_unlink", "cdx_wg_steer_clear", "cdx_wg_steer_hold",
-    "cdx_wg_steer_install",
+    "cdx_wg_rxq_dqrr", "cdx_wg_ern_orp", "cdx_wg_hole_ern", "cdx_wg_rxq_create",
+    "cdx_wg_rxq_tear", "cdx_wg_rxq_release", "cdx_wg_rxq_destroy", "cdx_wg_rxqs_release",
+    "cdx_wg_steer_unlinked",
+    "cdx_wg_rxq_abandon", "cdx_wg_steer_unlink", "cdx_wg_steer_take", "cdx_wg_steer_clear",
+    "cdx_wg_steer_hold", "cdx_wg_steer_install", "cdx_wg_steers_take", "cdx_wg_holes_destroy",
+    "cdx_wg_holes_create",
 )
 WG_DEFINES = ("CDX_WG_WQ", "CDX_WG_ORP_WAIT_NS", "CDX_WG_ENQ_WAIT_NS", "CDX_WG_ORP_WINDOW",
               "cdx_wg_count")
@@ -127,6 +159,7 @@ def generate(directory):
     low = (sdk / QBMAN / "qman_low.h").read_text()
     high = (sdk / QBMAN / "qman_high.c").read_text()
     devman = (ROOT / "cdx/devman.c").read_text()
+    portdefs = (ROOT / "cdx/portdefs.h").read_text()
     wg = (ROOT / "cdx/cdx_wg.c").read_text()
     wg_h = (ROOT / "cdx/cdx_wg.h").read_text()
 
@@ -151,6 +184,8 @@ def generate(directory):
         defines(high, ("DQRR_MAXFILL", "EQCR_ITHRESH"))
         + block(high, r"^struct qman_poll_ctx \{.*?^\};", "struct qman_poll_ctx")
         + block(high, r"^struct qman_portal \{.*?^\};", "struct qman_portal")
+        + block(high, r"^enum \{ QUIESCE_DQRR,.*?^static const char \*const quiesce_ring\[.*?;$",
+                "the quiesce's rings")
         + in_order(high, HIGH_FUNCTIONS))
     (directory / "wgst_cdx_types.inc").write_text(
         block(wg_h, r"^struct cdx_wg_outer \{.*?^\};", "struct cdx_wg_outer")
@@ -159,7 +194,9 @@ def generate(directory):
                 "the steer slots and their queues")
         + block(wg, r"^struct cdx_wg_seq \{.*?^\};", "struct cdx_wg_seq"))
     (directory / "wgst_cdx.inc").write_text(
-        in_order(devman, DEVMAN_FUNCTIONS) + in_order(wg, WG_FUNCTIONS))
+        block(portdefs, r"^struct cdx_fq_drain \{.*?^\};", "struct cdx_fq_drain")
+        + block(devman, r"^#define CDX_FQ_TEARDOWN_NS.*?^\};", "the drain's bounds and states")
+        + in_order(devman, DEVMAN_FUNCTIONS) + in_order(wg, WG_FUNCTIONS))
 
 
 @pytest.fixture(scope="module")

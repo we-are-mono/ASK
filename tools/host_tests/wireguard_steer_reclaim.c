@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,10 @@ typedef uint16_t __be16;
 #define WRITE_ONCE(x, v)	(*(volatile __typeof__(x) *)&(x) = (v))
 #define smp_load_acquire(p)	__atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define smp_store_release(p, v)	__atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define smp_wmb()		__atomic_thread_fence(__ATOMIC_RELEASE)
 #define cmpxchg(p, o, n)	__sync_val_compare_and_swap((p), (o), (n))
+typedef struct { int counter; } atomic_t;
+#define atomic_set(v, i)	__atomic_store_n(&(v)->counter, (i), __ATOMIC_RELAXED)
 #define rcu_dereference(p)	(p)
 #define __rcu
 #define time_before(a, b)	((long)((a) - (b)) < 0)
@@ -108,6 +112,8 @@ static unsigned int wg_rx_spread = 1;
 
 /* QMan and the classifier, as far as a steer uses them. */
 struct qman_fq { u32 fqid; };
+/* What a device's release puts the steers' queues in (portdefs.h). */
+struct cdx_fq_drain { struct qman_fq *fq; int rc; u8 state; bool vdq; };
 struct cpumask { int unused; };
 static const struct cpumask affine;
 static const struct cpumask *qman_affine_cpus(void) { return &affine; }
@@ -133,12 +139,14 @@ static void cdx_wg_steer_work_fn(struct work_struct *work);
 struct cdx_wg_rxq;
 static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
-					    bool ordered);
+					    bool ordered, struct qman_fq *hole);
 static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q);
 static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q);
 static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 daddr, __be16 sport,
 				__be16 dport, u32 fqid, struct hw_ct **out);
 static int cdx_ehash_steer_del(struct hw_ct *ct);
+static bool cdx_destroy_fqs(struct cdx_fq_drain *d, unsigned int n);
+static void cdx_wg_rxqs_release(const struct cdx_fq_drain *d, unsigned int n);
 
 /* WireGuard's answer: whether a current peer sends from a tuple to the
  * listen port. */
@@ -167,14 +175,19 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s)
 
 static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 					    struct cdx_wg_dev *w, u32 gen, unsigned int cpu,
-					    bool ordered)
+					    bool ordered, struct qman_fq *hole)
 {
 	struct cdx_wg_rxq *q = calloc(1, sizeof(*q));
 
-	assert(q && transaction && rx->rx);
+	assert(q && transaction && rx->rx && hole);
 	q->rx = *rx;
 	q->port = rx->port;
 	q->wg = rx->wg;
+	q->w = w;
+	q->gen = gen;
+	q->cpu = cpu;
+	q->ordered = ordered;
+	q->hole = hole;
 	q->fq.fqid = 0x100 + queues_made++;
 	queues_live++;
 	return q;
@@ -196,6 +209,38 @@ static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q)
 	queues_abandoned++;
 	queues_live--;
 	free(q);
+}
+/* The drain a tick pass, a device's release or exit takes the steers'
+ * queues out in, once for all of them (devman.c): here each queue's model
+ * teardown, the drains counted. */
+static unsigned int drains;
+static bool cdx_destroy_fqs(struct cdx_fq_drain *d, unsigned int n)
+{
+	unsigned int i;
+
+	drains += n > 0;
+	for (i = 0; i < n; i++)
+		d[i].rc = 0;
+	return true;
+}
+static void cdx_wg_rxqs_release(const struct cdx_fq_drain *d, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		cdx_wg_rxq_destroy((struct cdx_wg_rxq *)((char *)d[i].fq -
+							 offsetof(struct cdx_wg_rxq, fq)));
+}
+/* A device's release or exit: its steers out, their queues then torn down
+ * together (cdx_wg_queues_destroy()). */
+static void cdx_wg_steers_drop(const struct net_device *wg)
+{
+	struct cdx_fq_drain d[CDX_WG_STEERS];
+	unsigned int n = cdx_wg_steers_take(wg, d);
+
+	cdx_destroy_fqs(d, n);
+	cdx_wg_rxqs_release(d, n);
+	cdx_wg_steer_unlinked();
 }
 static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 daddr, __be16 sport,
 				__be16 dport, u32 fqid, struct hw_ct **out)
@@ -259,7 +304,7 @@ int main(void)
 {
 	struct cdx_wg_steer *s;
 	unsigned long wait;
-	unsigned int i;
+	unsigned int i, made;
 
 	cdx_wg_devs[0] = (struct cdx_wg_dev){ .dev = &wg0, .state = CDX_WG_OPEN, .gen = 1, .rx_cpu = -1 };
 	cdx_wg_devs[1] = (struct cdx_wg_dev){ .dev = &wg1, .state = CDX_WG_OPEN, .gen = 1, .rx_cpu = -1 };
@@ -309,12 +354,14 @@ int main(void)
 	/* An install that fails -- the key's bucket full -- is tried again
 	 * after a second, then two, four, ... a minute at most; the tick only
 	 * tries one whose time has come, and the slot keeps the tuple, so the
-	 * seal does not note it again meanwhile. */
+	 * seal does not note it again meanwhile -- and the queue it made, idle,
+	 * which every try after takes up again. */
 	install_rc = -ENOSPC;
 	sealed(&wg0, listen_port);
 	cdx_wg_steer_work_fn(NULL);
 	assert(s->state == CDX_WG_STEER_FAILED && s->fails == 1 && s->retry == jiffies + HZ);
-	assert(!queues_live && !entries_live);
+	assert(queues_live == 1 && !entries_live && s->rxq && !s->rxq->wg);
+	made = queues_made;
 	queued = 0;
 	sealed(&wg0, listen_port);
 	assert(!queued && in_state(CDX_WG_STEER_FAILED) == 1);
@@ -330,12 +377,14 @@ int main(void)
 		assert(s->fails == i + 1 && s->retry == jiffies + wait);
 	}
 	assert(wait == 64 * HZ);
-	/* It succeeds: installed, its count of failures gone. */
+	/* It succeeds: installed, its count of failures gone, on the queue
+	 * the first try made, published to the device again. */
 	install_rc = 0;
 	jiffies = s->retry;
 	inlines_armed = 0;
 	tick();
 	assert(s->state == CDX_WG_STEER_INSTALLED && !s->fails && entries_live == 1 && inlines_armed);
+	assert(queues_made == made && queues_live == 1 && s->rxq->wg == &wg0);
 	listen_port = htons(1);
 	tick();
 	listen_port = htons(51999);
@@ -382,7 +431,30 @@ int main(void)
 	tick();
 	assert(in_state(CDX_WG_STEER_INSTALLED) == 0 && !entries_live && !queues_live);
 	wg1.running = true;
+	/* Two steers one tick takes out go in one drain: a portal QMan stopped
+	 * costs the pass one bound, not one per steer. */
+	sealed(&wg0, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	sealed(&wg1, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	assert(in_state(CDX_WG_STEER_INSTALLED) == 2 && queues_live == 2);
+	drains = 0;
+	wg0.running = wg1.running = false;
+	tick();
+	assert(!in_state(CDX_WG_STEER_INSTALLED) && !entries_live && !queues_live && drains == 1);
+	wg0.running = wg1.running = true;
+	/* A registration unregistering keeps its steer from the tick: its
+	 * release takes it, with its seal queues, in one drain. */
+	sealed(&wg1, listen_port);
+	cdx_wg_steer_work_fn(NULL);
+	assert(in_state(CDX_WG_STEER_INSTALLED) == 1 && entries_live == 1);
 	cdx_wg_devs[1].state = CDX_WG_GONE;
+	tick();
+	assert(in_state(CDX_WG_STEER_INSTALLED) == 1 && entries_live == 1 && queues_live == 1);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(&wg1);
+	cdx_ft_end();
+	assert(!in_state(CDX_WG_STEER_INSTALLED) && !entries_live && !queues_live);
 	install_rc = -ENOSPC;
 	sealed(&wg1, listen_port);
 	cdx_wg_steer_work_fn(NULL);

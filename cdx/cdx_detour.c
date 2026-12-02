@@ -431,21 +431,19 @@ static void cdx_detour_exit(void)
 	unsigned int bucket;
 
 	WRITE_ONCE(cdx_detour.ready, false);
-	if (cdx_detour.detour_made) {
-		cdx_destroy_fq(&cdx_detour.detour.fq_base);
+	/* Static queues: one QMan does not let go stays made, with its FQID. */
+	if (cdx_detour.detour_made && !cdx_destroy_fq(&cdx_detour.detour.fq_base))
 		cdx_detour.detour_made = false;
-	}
 	cdx_destroy_fq_list(&cdx_detour.pcd);
-	if (cdx_detour.exception_made) {
-		cdx_destroy_fq(&cdx_detour.exception.fq_base);
+	if (cdx_detour.exception_made && !cdx_destroy_fq(&cdx_detour.exception.fq_base))
 		cdx_detour.exception_made = false;
-	}
 	/* The two FQIDs go back unless a deletion failed: then an entry
 	 * enqueueing to the first may still be linked, and the range is held
 	 * for the reboot that alone settles it, as an SA's are. The failure is
 	 * the transaction's to read, which neither caller -- module exit's
-	 * deinit chain, an initialization that failed -- holds. */
-	if (cdx_detour.fqids) {
+	 * deinit chain, an initialization that failed -- holds. Nor while a
+	 * queue on one of them was left in service. */
+	if (cdx_detour.fqids && !cdx_detour.detour_made && !cdx_detour.exception_made) {
 		bool failed;
 
 		cdx_ft_begin();

@@ -268,6 +268,15 @@ static void *kzalloc(size_t size, int flags)
     void *p = calloc(1, size); assert(p); allocs++; return p;
 }
 static void kfree(void *p) { if (p) { assert(allocs); allocs--; free(p); } }
+/* The drain's state for a list of queues (cdx_drain_fq_list()). */
+static void *kcalloc(size_t n, size_t size, int flags)
+{ void *p = calloc(n, size); assert(p); allocs++; return p; }
+#define NSEC_PER_USEC 1000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define U8_MAX 0xff
+#define NSEC_PER_SEC 1000000000ULL
+#define div_u64(a, b) ((a) / (b))
+#define pr_warn(...) do { } while (0)
 static unsigned get_order(unsigned size)
 { unsigned order = 0; while ((PAGE_SIZE << order) < size) order++; return order; }
 static struct page *alloc_pages(int flags, unsigned order)
@@ -546,8 +555,31 @@ static int qman_oos_fq(struct qman_fq *fq)
 }
 static void synchronize_net(void)
 { assert(!dpa_ipsec_ready || module_refs); callbacks = 0; }
+/* The drain sleeps while the portal it dequeued on delivers. */
+static unsigned long long now_ns;
+static unsigned long long ktime_get_ns(void) { return now_ns; }
 static void usleep_range(unsigned lo, unsigned hi)
-{ assert(!dpa_ipsec_ready || module_refs); pauses++; assert(pauses < 1000); }
+{
+    assert(!dpa_ipsec_ready || module_refs); pauses++; assert(pauses < 1000);
+    now_ns += lo * 1000ULL;
+    portal_poll();
+}
+/* The drain's bounded commands, as the SDK's own answer here. */
+static unsigned mc_bounded;
+static int qman_retire_fq_timeout(struct qman_fq *fq, void *flags, unsigned timeout_us)
+{ assert(timeout_us); mc_bounded++; return qman_retire_fq(fq, flags); }
+static int qman_oos_fq_timeout(struct qman_fq *fq, unsigned timeout_us)
+{ assert(timeout_us); mc_bounded++; return qman_oos_fq(fq); }
+/* What the drain asks after a refusal: the frames QMan still holds. */
+struct qm_mcr_queryfq_np { u32 frm_cnt; };
+static int qman_query_fq_np_timeout(struct qman_fq *fq, struct qm_mcr_queryfq_np *np,
+                                    unsigned timeout_us)
+{ assert(timeout_us); mc_bounded++; np->frm_cnt = fq->held; return 0; }
+/* Every portal past what it held: the frames the portals hold are this
+ * model's to deliver, which it has by then. */
+static unsigned quiesces;
+static int qman_portals_quiesce(unsigned timeout_us)
+{ assert(timeout_us); quiesces++; portal_poll(); return 0; }
 /* Group IDs allocated, a bit each: the exception group and the to-SEC one. */
 static bool cgrid_held(unsigned id) { return id < 32 && (cgrids & 1u << id); }
 static int qman_alloc_cgrid(unsigned *id)
@@ -1219,6 +1251,8 @@ int main(void)
     }
     cases += sa_lifecycle();
     cases += release_machine();
+    /* Every queue torn down went through bounded commands and a quiesce. */
+    assert(mc_bounded && quiesces);
     printf("IPsec lifecycle: %u acquisition/seed cases, repeat cleanup and retry passed\n", cases);
     return 0;
 }

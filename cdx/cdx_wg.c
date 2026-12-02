@@ -84,10 +84,16 @@
 #define CDX_WG_QUEUE_FRAMES	1024
 #define CDX_WG_RX_QUEUE_FRAMES	1024
 
-/* A registered device's seal queue: on one CPU's portal channel. */
+/* A registered device's seal queue: on one CPU's portal channel. `gen` is the
+ * registration it was made for and `pc` that registration's counters: a queue
+ * QMan would not let go outlives its registration (cdx_wg_queues_destroy()),
+ * and must then neither pass for the slot's next one nor count into freed
+ * counters. */
 struct cdx_wg_sealq {
 	struct qman_fq fq;
 	struct cdx_wg_dev *w;
+	u32 gen;
+	struct cdx_wg_dev_pc __percpu *pc;
 	unsigned int cpu;
 };
 
@@ -136,6 +142,10 @@ struct cdx_wg_dev {
 	unsigned int nq;
 	struct cdx_wg_sealq *sq;
 	struct cdx_wg_dev_pc __percpu *pc;
+	/* Room for every queue of the device, its steers' and its seal
+	 * queues', to go in one drain (cdx_wg_queues_destroy()): made with it,
+	 * so that its release under RTNL allocates nothing. */
+	struct cdx_fq_drain *drain;
 	/* Its receive steers taken out since it registered, no peer sending on
 	 * them any more (cdx_wg_steer_tick_fn()); under the control mutex. */
 	unsigned long steers_reclaimed;
@@ -276,9 +286,31 @@ static struct cdx_wg_dev *cdx_wg_find_open(const struct net_device *dev, u32 *ge
 	return NULL;
 }
 
+/* Whether `dev`'s registration is unregistering: what is left of it, its
+ * steers among it, the flowtable's worker releases (cdx_wg_dev_del()). */
+static bool cdx_wg_find_gone(const struct net_device *dev)
+{
+	unsigned int i;
+
+	for (i = 0; i < CDX_WG_DEVS; i++)
+		if (READ_ONCE(cdx_wg_devs[i].state) == CDX_WG_GONE &&
+		    READ_ONCE(cdx_wg_devs[i].dev) == dev)
+			return true;
+	return false;
+}
+
 /* What every queue here shares, on `channel`: WireGuard's work queue, the
  * stashing the classifier's own CPU queues use, and congestion group `cgr`:
- * the seal queues' or the steer queues'. */
+ * the seal queues' or the steer queues'.
+ *
+ * Held active, as the IPsec and detour queues are: a queue on one CPU's
+ * channel stays active in that portal while the portal holds entries of it,
+ * so its retirement completes only once the CPU has taken every one -- what
+ * a teardown needs (A442). Not held active, QMan was seen to do as much while
+ * the queue's dequeue stalled on that portal's full ring; held active, it
+ * does so whenever the portal holds an entry of it, a full ring or not. An
+ * ordered queue, whose frames every portal takes, is not held active
+ * (cdx_wg_rxq_create()). */
 static void cdx_wg_fq_opts(struct qm_mcc_initfq *opts, u32 fqid, u16 channel,
 			   const struct qman_cgr *cgr)
 {
@@ -290,7 +322,7 @@ static void cdx_wg_fq_opts(struct qm_mcc_initfq *opts, u32 fqid, u16 channel,
 			QM_INITFQ_WE_CGID;
 	opts->fqd.dest.channel = channel;
 	opts->fqd.dest.wq = CDX_WG_WQ;
-	opts->fqd.fq_ctrl = QM_FQCTRL_CGE;
+	opts->fqd.fq_ctrl = QM_FQCTRL_CGE | QM_FQCTRL_HOLDACTIVE;
 	opts->fqd.cgid = (u8)cgr->cgrid;
 	opts->fqd.context_a.stashing.exclusive =
 		QM_STASHING_EXCL_DATA | QM_STASHING_EXCL_ANNOTATION;
@@ -1057,10 +1089,12 @@ EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_forget, "ASK_CDX_FLOWTABLE");
  * seal does not note it again, and the tick installs it once an answer
  * clears it: its own judgement each second, or at once on the worker's,
  * which kicks the tick (cdx_wg_outer_set()). An installed steer an answer
- * comes to hold has its entry and queue taken out by the tick, its frames
- * meanwhile sent to the port's own receive one by one; one whose answer is
- * only stale -- a commit, its age -- stays, its next frame judging it afresh.
- * A slot's entry
+ * comes to hold has its entry taken out by the tick, its frames meanwhile sent
+ * to the port's own receive one by one; its queue stays the slot's, what it
+ * still holds going to the stack, for the install that feeds it again: the
+ * hooks coming and going tear no queue down under traffic (A442). One whose
+ * answer is only stale -- a commit, its age -- stays, its next frame judging it
+ * afresh. A slot's entry
  * and queue go with the slot, every way it goes, and the slot with its
  * registration -- unregistration, the adapter's unload, exit -- so none
  * outlives the device; an entry the delete could not prove unlinked keeps its
@@ -1114,13 +1148,19 @@ struct cdx_wg_rxq_pc {
  * again at the port.
  *
  * `wg`, `w` and `gen` name the device the dequeue delivers to and the
- * registration it must still be in (cdx_wg_rxq_dev()); `wg` is cleared before
- * the queue is drained or abandoned, after which every frame goes to the
- * stack. `rx` is the outer header its frames carry, as the router's hooks
- * would see it, and `cookie` the slot each frame finds the adapter's answer
- * for it in (cdx_wg_may_receive()). */
+ * registration it must still be in (cdx_wg_rxq_dev()); `wg` is cleared while
+ * the slot is held and before the queue is drained or abandoned, every frame
+ * going to the stack meanwhile, and published last when the slot installs the
+ * queue again. `rx` is the outer header its frames carry, as the router's
+ * hooks would see it, and `cookie` the slot each frame finds the adapter's
+ * answer for it in (cdx_wg_may_receive()).
+ *
+ * An ordered queue's holes go in under its slot's `hole`, not under the queue
+ * itself: what QMan rejects comes back naming the object the command named,
+ * which then outlives the queue. */
 struct cdx_wg_rxq {
 	struct qman_fq fq;
+	struct qman_fq *hole;
 	struct net_device *port;
 	struct net_device *wg;
 	struct cdx_wg_dev *w;
@@ -1144,9 +1184,22 @@ static struct cdx_wg_steer {
 	__be32 saddr, daddr;
 	__be16 sport, dport;
 	struct hw_ct *ct;
-	/* Set with the entry, cleared before the queue is freed; statistics
-	 * read it under RCU, which the free waits out (cdx_destroy_fq()). */
+	/* The slot's queue, from its first install for as long as the slot
+	 * keeps its tuple -- held and installed again too, so that a queue is
+	 * torn down only when the steer goes (cdx_wg_steer_unlink()) -- and
+	 * cleared before the queue is freed; statistics read it under RCU,
+	 * which the free waits out (cdx_destroy_fq()). */
 	struct cdx_wg_rxq *rxq;
+	/* What its queues' holes are enqueued under (struct cdx_wg_rxq): FQID
+	 * 0, QM_EQCR_FQID_NULL, NXP's for a hole; made with the slots, for
+	 * good. */
+	struct qman_fq hole;
+	/* Its queue being torn down, from its unlink to its release
+	 * (cdx_wg_rxq_release()); and the holes that queue's restoration point
+	 * rejected meanwhile, retired as it is -- expected, counted for one
+	 * line at the release, not one each. */
+	bool tearing;
+	atomic_t torn_holes;
 	/* When the tunnel's first sealed frame noted it, in jiffies: until its
 	 * entry is in, the peer's packets take the miss path. */
 	unsigned long noted;
@@ -1306,8 +1359,9 @@ static int cdx_wg_enqueue(struct qman_fq *fq, const struct qm_fd *fd)
 }
 
 /* Give up the frame's place in the order, before anything slow is done with
- * it. A hole goes in under the steer queue's own object with an empty
- * descriptor, so a rejection has nothing to free (cdx_wg_hole_ern()). */
+ * it. A hole goes in under the slot's hole object, FQID 0, with an empty
+ * descriptor: a rejection names that object, which outlives the queue, and has
+ * nothing to free (cdx_wg_hole_ern()). */
 static void cdx_wg_skip(struct cdx_wg_rxq *q, struct cdx_wg_seq *s)
 {
 	static const struct qm_fd none;
@@ -1315,7 +1369,7 @@ static void cdx_wg_skip(struct cdx_wg_rxq *q, struct cdx_wg_seq *s)
 	if (!s->owed)
 		return;
 	s->owed = false;
-	if (unlikely(cdx_wg_orp_enqueue(q, &q->fq, &none, QMAN_ENQUEUE_FLAG_HOLE, s->seq)))
+	if (unlikely(cdx_wg_orp_enqueue(q, q->hole, &none, QMAN_ENQUEUE_FLAG_HOLE, s->seq)))
 		cdx_wg_count(q, skip_fail);
 	else
 		cdx_wg_count(q, skipped);
@@ -1337,9 +1391,11 @@ static void cdx_wg_skip(struct cdx_wg_rxq *q, struct cdx_wg_seq *s)
  * whose socket WireGuard has already let go of, on the stack's path. */
 static struct net_device *cdx_wg_rxq_dev(const struct cdx_wg_rxq *q)
 {
-	struct net_device *wg = READ_ONCE(q->wg);
+	/* Published last (cdx_wg_steer_install()): `w` and `gen` are the
+	 * registration it was published for. */
+	struct net_device *wg = smp_load_acquire(&q->wg);
 
-	return wg && cdx_wg_live(q->w, q->gen) == wg ? wg : NULL;
+	return wg && cdx_wg_live(READ_ONCE(q->w), READ_ONCE(q->gen)) == wg ? wg : NULL;
 }
 
 /* Whether a steered frame may go past the port's own receive -- to the raw
@@ -1756,18 +1812,50 @@ static enum qman_cb_dqrr_result cdx_wg_rxq_dqrr(struct qman_portal *portal,
 	return qman_cb_dqrr_consume;
 }
 
-/* Only a hole is enqueued under the steer queue's own object (the classifier
- * enqueues the frames, and takes its own rejections back), with an empty
- * descriptor: nothing to free, and the place it gave up is QMan's to skip on
- * its own (CDX_WG_ORP_WINDOW). */
+/* The restoration point a rejected command named: the FQID of the queue whose
+ * place it gave up. As QMan writes it, three bytes, most significant first,
+ * after the rejection code -- read so, not through the SDK's bit-field, whose
+ * layout follows the CPU's byte order. */
+static u32 cdx_wg_ern_orp(const struct qm_mr_entry *msg)
+{
+	const u8 *b = (const u8 *)msg + offsetof(struct qm_mr_entry, ern.rc) + 1;
+
+	return b[0] << 16 | b[1] << 8 | b[2];
+}
+
+/* A hole a slot's queue gave up, rejected: enqueued under the slot's hole
+ * object (cdx_wg_skip()), with an empty descriptor, so nothing to free, and
+ * the place it gave up is QMan's to skip on its own (CDX_WG_ORP_WINDOW).
+ * While the slot's queue is torn down, its retired restoration point rejects
+ * the holes its last frames give up, as it must: counted for the release's
+ * one line (cdx_wg_rxq_release()). Any other is said, with the queue it was
+ * for, which the rejection names, and counted to it while it is still the
+ * slot's. In the portal's interrupt handler, an RCU reader as the statistics
+ * are. */
 static void cdx_wg_hole_ern(struct qman_portal *portal, struct qman_fq *fq,
 			    const struct qm_mr_entry *msg)
 {
-	struct cdx_wg_rxq *q = container_of(fq, struct cdx_wg_rxq, fq);
+	struct cdx_wg_steer *s = container_of(fq, struct cdx_wg_steer, hole);
+	u32 orp = cdx_wg_ern_orp(msg);
+	struct cdx_wg_rxq *q;
 
+	rcu_read_lock();
+	q = READ_ONCE(s->rxq);
+	if (q && q->fq.fqid == orp) {
+		cdx_wg_count(q, skip_fail);
+	} else {
+		/* Pairs with cdx_wg_rxq_tear(). */
+		smp_rmb();
+		if (READ_ONCE(s->tearing)) {
+			atomic_inc(&s->torn_holes);
+			rcu_read_unlock();
+			return;
+		}
+	}
+	rcu_read_unlock();
 	pr_warn_ratelimited("cdx: WireGuard rx order: hole %u of fqid 0x%x rejected (rc 0x%02x)\n",
-			    msg->ern.seqnum, q->fq.fqid, msg->ern.rc);
-	cdx_wg_count(q, skip_fail);
+			    be16_to_cpu(msg->ern.seqnum) & QM_EQCR_SEQNUM_SEQMASK, orp,
+			    msg->ern.rc);
 }
 
 /* A steer's queue: WireGuard's work queue and stashing, and the steer queues'
@@ -1775,11 +1863,12 @@ static void cdx_wg_hole_ern(struct qman_portal *portal, struct qman_fq *fq,
  * cdx_wg_rxq): on the port's pool
  * channel with an order restoration point that, past its window, moves on
  * without a frame still owed (OA) and takes that frame late rather than
- * rejecting it (OLWS 3), so a CPU held up costs order, never a frame. Control
- * mutex held. */
+ * rejecting it (OLWS 3), so a CPU held up costs order, never a frame. Its
+ * holes go in under `hole`, its slot's. Control mutex held. */
 static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 					    struct cdx_wg_dev *w, u32 gen,
-					    unsigned int cpu, bool ordered)
+					    unsigned int cpu, bool ordered,
+					    struct qman_fq *hole)
 {
 	struct net_device *port = rx->port;
 	struct qm_mcc_initfq opts;
@@ -1794,6 +1883,7 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 		return ERR_PTR(-ENOMEM);
 	}
 	q->rx = *rx;
+	q->hole = hole;
 	q->port = port;
 	q->wg = rx->wg;
 	q->w = w;
@@ -1801,8 +1891,9 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 	q->cpu = cpu;
 	q->ordered = ordered;
 	q->txq = cpu & (DPAA_FWD_TX_QUEUES - 1);
+	/* No rejection names the queue: the classifier enqueues its frames,
+	 * and its holes go under the slot's object. The SDK says one that did. */
 	q->fq.cb.dqrr = cdx_wg_rxq_dqrr;
-	q->fq.cb.ern = cdx_wg_hole_ern;
 	if (qman_create_fq(0, QMAN_FQ_FLAG_DYNAMIC_FQID, &q->fq)) {
 		free_percpu(q->pc);
 		kfree(q);
@@ -1813,7 +1904,10 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 		opts.fqd.dest.channel = ((struct dpa_priv_s *)netdev_priv(port))->channel;
 		/* Default scheduling keeps an active queue on the one portal it
 		 * was given, waiting on that portal's ring while the others idle;
-		 * avoid-blocking hands each frame to any portal with room. */
+		 * avoid-blocking hands each frame to any portal with room, which
+		 * holding it active would undo. Its teardown waits for every
+		 * portal instead (qman_portals_quiesce()). */
+		opts.fqd.fq_ctrl &= ~QM_FQCTRL_HOLDACTIVE;
 		opts.fqd.fq_ctrl |= QM_FQCTRL_ORP | QM_FQCTRL_AVOIDBLOCK;
 		opts.we_mask |= QM_INITFQ_WE_ORPC;
 		opts.fqd.orprws = CDX_WG_ORP_WINDOW;
@@ -1834,26 +1928,76 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 	return q;
 }
 
-/* Control mutex held, and nothing left to enqueue to the queue: its entry was
- * never linked, or is out of the table. Frames still queued go to the stack
- * (`wg` cleared first); cdx_destroy_fq() retires the queue, waits out its
- * asynchronous retirement, drains it through the callback and takes it out of
- * service, then runs synchronize_net()
- * before destroying it -- after which no callback and no statistics reader
- * still holds `q` (the slot's pointer was cleared before this). */
-static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q)
+/* Slot `s`'s queue on its way to a teardown: the slot no longer names it, and
+ * the holes it rejects meanwhile are the teardown's (cdx_wg_hole_ern()).
+ * Control mutex held. */
+static void cdx_wg_rxq_tear(struct cdx_wg_steer *s)
 {
-#ifdef CDX_DEBUG_FLOWTABLE
-	u32 fqid = q->fq.fqid;
-#endif
+	atomic_set(&s->torn_holes, 0);
+	WRITE_ONCE(s->tearing, true);
+	/* A rejection that finds the slot without its queue finds it so. */
+	smp_wmb();
+	WRITE_ONCE(s->rxq, NULL);
+}
 
-	WRITE_ONCE(q->wg, NULL);
-	cdx_destroy_fq(&q->fq);
+/* `q` once its queue's teardown returned `rc`: freed when the queue was
+ * released; kept, with the queue left in service, when not. */
+static void cdx_wg_rxq_release(struct cdx_wg_rxq *q, int rc)
+{
+	struct cdx_wg_steer *s = container_of(q->hole, struct cdx_wg_steer, hole);
+	int holes;
+
+	/* What its restoration point rejected as it went, in one line; and
+	 * from here on, as any other rejection, one by one. */
+	holes = atomic_xchg(&s->torn_holes, 0);
+	WRITE_ONCE(s->tearing, false);
+	if (holes)
+		pr_info("cdx: WireGuard rx order: %d holes of fqid 0x%x rejected as it was %s\n",
+			holes, q->fq.fqid,
+			rc ? "taken down, and left in service" : "torn down");
+	if (rc)
+		return;
 #ifdef CDX_DEBUG_FLOWTABLE
-	cdx_portal_faults_steer_queue(fqid, false);
+	cdx_portal_faults_steer_queue(q->fq.fqid, false);
 #endif
 	free_percpu(q->pc);
 	kfree(q);
+}
+
+/* Control mutex held, and nothing left to enqueue to the queue: its entry was
+ * never linked, or is out of the table. Frames still queued go to the stack
+ * (`wg` cleared first); cdx_destroy_fq() retires the queue, waits out its
+ * asynchronous retirement, drains it through the callback, waits until no
+ * portal holds anything of it -- an ordered queue's frames in every CPU's
+ * dequeue ring, the holes and frames their callbacks sent naming its
+ * restoration point, the rejections of those -- takes it out of service, then
+ * runs synchronize_net() before destroying it: after which no ring, callback
+ * or statistics reader still holds `q` (the slot's pointer was cleared before
+ * this). A queue QMan would not let go is left in service, `q` with it
+ * (cdx_destroy_fq() said so, and pinned cdx). */
+static void cdx_wg_rxq_destroy(struct cdx_wg_rxq *q)
+{
+	WRITE_ONCE(q->wg, NULL);
+	cdx_wg_rxq_release(q, cdx_destroy_fq(&q->fq));
+}
+
+/* The steer queues of `d`, `n` of them, out of service in one drain with
+ * cdx_destroy_fqs() (cdx_wg_steers_take()): each freed once released. */
+static void cdx_wg_rxqs_release(const struct cdx_fq_drain *d, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		cdx_wg_rxq_release(container_of(d[i].fq, struct cdx_wg_rxq, fq), d[i].rc);
+}
+
+/* A steer's unlink is over, its queue's teardown included (the debug knob,
+ * which times its mute against it). */
+static void cdx_wg_steer_unlinked(void)
+{
+#ifdef CDX_DEBUG_FLOWTABLE
+	cdx_portal_faults_steer_unlinked();
+#endif
 }
 
 /* The entry may still be linked (cdx_ehash_steer_del() could not prove the
@@ -1872,59 +2016,84 @@ static void cdx_wg_rxq_abandon(struct cdx_wg_rxq *q)
 		q->fq.fqid);
 }
 
-/* An installed slot's entry and queue taken out, its tuple kept. Control
+/* An installed slot's entry taken out, its tuple kept; and with `keep` its
+ * queue kept too, the slot's for its next install, what reaches the queue
+ * meanwhile going to the stack (cdx_wg_steer_hold()). Without, the slot's
+ * queue, one a hold kept included, is the caller's to tear down, returned with
+ * `wg` cleared and the slot no longer naming it: only a steer's end tears a
+ * queue down under traffic, not the router's hooks coming and going. Control
  * mutex held. */
-static void cdx_wg_steer_unlink(struct cdx_wg_steer *s)
+static struct cdx_wg_rxq *cdx_wg_steer_unlink(struct cdx_wg_steer *s, bool keep)
 {
+	bool installed = READ_ONCE(s->state) == CDX_WG_STEER_INSTALLED;
 	struct cdx_wg_rxq *q = s->rxq;
 	int rc;
 
-	if (READ_ONCE(s->state) == CDX_WG_STEER_INSTALLED) {
+	if (installed) {
 #ifdef CDX_DEBUG_FLOWTABLE
 		cdx_portal_faults_steer_unlink();
 #endif
 		/* The entry first, as it is what enqueues to the queue. Owns
-		 * the entry from here on, whichever way it goes. */
+		 * the entry from here on, whichever way it goes. Unsynced is
+		 * out of every chain, parked until the next sync proves the
+		 * microcode has left it, which a teardown outlasts; anything
+		 * else may still be linked. */
 		rc = cdx_ehash_steer_del(s->ct);
-		WRITE_ONCE(s->rxq, NULL);
-		/* Unsynced is out of every chain, parked until the next sync
-		 * proves the microcode has left it; it needs no queue, as the
-		 * IPsec SA release frees the FQIDs such an entry named
-		 * (cdx_ipsec_delete_fp_entry()). */
-		if (!rc || rc == EN_EHASH_DELETE_UNSYNCED)
-			cdx_wg_rxq_destroy(q);
-		else
+		if (rc && rc != EN_EHASH_DELETE_UNSYNCED) {
+			WRITE_ONCE(s->rxq, NULL);
 			cdx_wg_rxq_abandon(q);
-#ifdef CDX_DEBUG_FLOWTABLE
-		cdx_portal_faults_steer_unlinked();
-#endif
+			q = NULL;
+		}
+	}
+	if (q) {
+		WRITE_ONCE(q->wg, NULL);
+		if (keep)
+			q = NULL;
+		else
+			cdx_wg_rxq_tear(s);
 	}
 	s->ct = NULL;
 	s->fails = 0;
+	return q;
+}
+
+/* Slot `s` emptied, its queue, if any, returned for the caller to tear down
+ * (cdx_wg_steer_unlink()). Control mutex held, and the slot not CLAIMING. */
+static struct cdx_wg_rxq *cdx_wg_steer_take(struct cdx_wg_steer *s)
+{
+	struct cdx_wg_rxq *q = cdx_wg_steer_unlink(s, false);
+
+	s->kept = false;
+	WRITE_ONCE(s->wg, NULL);
+	WRITE_ONCE(s->port, NULL);
+	smp_store_release(&s->state, CDX_WG_STEER_EMPTY);
+	return q;
 }
 
 /* Control mutex held, and the slot not CLAIMING. */
 static void cdx_wg_steer_clear(struct cdx_wg_steer *s)
 {
-	cdx_wg_steer_unlink(s);
-	s->kept = false;
-	WRITE_ONCE(s->wg, NULL);
-	WRITE_ONCE(s->port, NULL);
-	smp_store_release(&s->state, CDX_WG_STEER_EMPTY);
+	struct cdx_wg_rxq *q = cdx_wg_steer_take(s);
+
+	if (q)
+		cdx_wg_rxq_destroy(q);
+	cdx_wg_steer_unlinked();
 }
 
-/* Slot `s` HELD: its entry and queue out, if it had them, and its tuple kept
+/* Slot `s` HELD: its entry out, if it had one, its queue and its tuple kept
  * for the tick to install again once the router's prerouting and input hooks
  * are said to let the peer's packets through (the steer section above).
  * Control mutex held, and the slot not CLAIMING. */
 static void cdx_wg_steer_hold(struct cdx_wg_steer *s)
 {
-	cdx_wg_steer_unlink(s);
+	cdx_wg_steer_unlink(s, true);
+	cdx_wg_steer_unlinked();
 	smp_store_release(&s->state, CDX_WG_STEER_HELD);
 }
 
-/* Control mutex held. The queue first, then the entry that feeds it; on
- * success the slot's queue is published for statistics before the caller
+/* Control mutex held. The queue first -- the slot's own from an install before,
+ * while it is still the kind wanted, else a new one -- then the entry that
+ * feeds it; the slot's queue is published for statistics before the caller
  * publishes INSTALLED. */
 static int cdx_wg_steer_install(struct cdx_wg_steer *s, struct cdx_wg_dev *w,
 				u32 gen)
@@ -1932,7 +2101,7 @@ static int cdx_wg_steer_install(struct cdx_wg_steer *s, struct cdx_wg_dev *w,
 	const struct cdx_wg_outer rx = cdx_wg_steer_outer(s);
 	const struct cpumask *cpus = qman_affine_cpus();
 	bool ordered = READ_ONCE(wg_rx_spread);
-	struct cdx_wg_rxq *q;
+	struct cdx_wg_rxq *q = s->rxq;
 	unsigned int cpu, n;
 	int rc;
 
@@ -1943,21 +2112,39 @@ static int cdx_wg_steer_install(struct cdx_wg_steer *s, struct cdx_wg_dev *w,
 	n = cpumask_weight(cpus);
 	if (!n)
 		return -ENODEV;
-	/* An ordered queue's turn only picks its egress queue. */
-	cpu = !ordered && w->rx_cpu >= 0 ? w->rx_cpu :
-	      cpumask_nth(cdx_wg_steer_cpu++ % n, cpus);
-	q = cdx_wg_rxq_create(&rx, w, gen, cpu, ordered);
-	if (IS_ERR(q))
-		return PTR_ERR(q);
+	/* Kept by a hold or a failed try, and the knob or the device's
+	 * receive CPU moved since: that one goes. */
+	if (q && (q->ordered != ordered ||
+		  (!ordered && w->rx_cpu >= 0 && (int)q->cpu != w->rx_cpu))) {
+		cdx_wg_rxq_tear(s);
+		cdx_wg_rxq_destroy(q);
+		q = NULL;
+	}
+	if (q) {
+		/* For this registration, the device last: a frame that sees
+		 * it sees the registration it belongs to (cdx_wg_rxq_dev()). */
+		WRITE_ONCE(q->w, w);
+		WRITE_ONCE(q->gen, gen);
+		smp_store_release(&q->wg, rx.wg);
+		cpu = q->cpu;
+	} else {
+		/* An ordered queue's turn only picks its egress queue. */
+		cpu = !ordered && w->rx_cpu >= 0 ? w->rx_cpu :
+		      cpumask_nth(cdx_wg_steer_cpu++ % n, cpus);
+		q = cdx_wg_rxq_create(&rx, w, gen, cpu, ordered, &s->hole);
+		if (IS_ERR(q))
+			return PTR_ERR(q);
+		WRITE_ONCE(s->rxq, q);
+	}
 	rc = cdx_ehash_steer4_add(s->port, s->saddr, s->daddr, s->sport,
 				  s->dport, q->fq.fqid, &s->ct);
 	if (rc) {
-		/* Nothing was linked (cdx_ehash_steer4_add()), so nothing ever
-		 * enqueued to the queue. */
-		cdx_wg_rxq_destroy(q);
+		/* Nothing was linked (cdx_ehash_steer4_add()), so nothing
+		 * enqueues to the queue, which stays the slot's for its next
+		 * try. */
+		WRITE_ONCE(q->wg, NULL);
 		return rc;
 	}
-	WRITE_ONCE(s->rxq, q);
 	pr_info("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u on %s to fqid 0x%x (%s %u)\n",
 		&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport),
 		netdev_name(s->port), q->fq.fqid,
@@ -2145,14 +2332,16 @@ static void cdx_wg_steer_kick(void)
 
 static void cdx_wg_steer_tick_fn(struct work_struct *work)
 {
+	struct cdx_fq_drain d[CDX_WG_STEERS];
 	bool held = false, installed = false;
-	unsigned int i;
+	unsigned int i, n = 0;
 
 	cdx_ft_begin();
 	for (i = 0; i < CDX_WG_STEERS; i++) {
 		struct cdx_wg_steer *s = &cdx_wg_steers[i];
 		unsigned int st = smp_load_acquire(&s->state);
 		struct cdx_wg_dev *w;
+		struct cdx_wg_rxq *q;
 		u32 gen = 0;
 		int rc, hooks;
 
@@ -2163,12 +2352,21 @@ static void cdx_wg_steer_tick_fn(struct work_struct *work)
 			continue;
 		}
 		w = cdx_wg_find_open(s->wg, &gen);
+		/* Its device unregistering: the release takes the steer, its
+		 * frames meanwhile to the stack, with the device's seal queues
+		 * in one drain (cdx_wg_dev_del()). */
+		if (!w && cdx_wg_find_gone(s->wg))
+			continue;
 		if (!w || !cdx_wg_steer_owned(s, w, gen)) {
 			if (w)
 				w->steers_reclaimed++;
 			pr_info("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u taken out: no peer sends from there to the listen port any more\n",
 				&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport));
-			cdx_wg_steer_clear(s);
+			/* Its queue goes below, with any other this pass takes
+			 * out: one drain and one bound for them all. */
+			q = cdx_wg_steer_take(s);
+			if (q)
+				d[n++].fq = &q->fq;
 			continue;
 		}
 		held = true;
@@ -2205,6 +2403,13 @@ static void cdx_wg_steer_tick_fn(struct work_struct *work)
 		smp_store_release(&s->state, CDX_WG_STEER_INSTALLED);
 		installed = true;
 	}
+	/* The queues of the steers taken out, together: a portal QMan stopped
+	 * holds the control mutex one bound per pass, not one per steer. */
+	cdx_destroy_fqs(d, n);
+	cdx_wg_rxqs_release(d, n);
+	/* Whatever was taken, a queue with it or none (an entry not proven
+	 * unlinked left its queue): the debug knob sees the unlink over. */
+	cdx_wg_steer_unlinked();
 	if (held && !READ_ONCE(cdx_wg_stopping)) {
 		queue_delayed_work(cdx_ctl_wq, &cdx_wg_steer_tick, CDX_WG_STEER_TICK);
 		/* The inline tick runs while a steer is installed. */
@@ -2282,26 +2487,33 @@ static void cdx_wg_steer_work_fn(struct work_struct *work)
 	cdx_ft_end();
 }
 
-/* Delete the steers of WireGuard device `wg`, or every one when NULL. Control
+/* Delete the steers of WireGuard device `wg`, or every one when NULL, their
+ * queues put in `d` (room for CDX_WG_STEERS) for the caller to tear down
+ * together, cdx_destroy_fqs() then cdx_wg_rxqs_release(): how many. Control
  * mutex held: so the worker, which takes it, is not waited for here -- a slot
  * it has yet to look at is either dropped here or dropped by it, since it
  * installs only for a device still registered and open. A slot still CLAIMING
  * becomes PENDING and goes the same way. */
-static void cdx_wg_steers_drop(const struct net_device *wg)
+static unsigned int cdx_wg_steers_take(const struct net_device *wg,
+				       struct cdx_fq_drain *d)
 {
-	unsigned int i;
+	unsigned int i, n = 0;
 
 	cdx_ft_assert_held();
 	for (i = 0; i < CDX_WG_STEERS; i++) {
 		struct cdx_wg_steer *s = &cdx_wg_steers[i];
 		unsigned int st = smp_load_acquire(&s->state);
+		struct cdx_wg_rxq *q;
 
 		if (st == CDX_WG_STEER_EMPTY || st == CDX_WG_STEER_CLAIMING)
 			continue;
 		if (wg && s->wg != wg)
 			continue;
-		cdx_wg_steer_clear(s);
+		q = cdx_wg_steer_take(s);
+		if (q)
+			d[n++].fq = &q->fq;
 	}
+	return n;
 }
 
 /* Module exit: no frame notes a tuple once cdx_wg_stopping is seen (every note is
@@ -2309,6 +2521,9 @@ static void cdx_wg_steers_drop(const struct net_device *wg)
  * to run, so every slot is either EMPTY or the control mutex's. */
 static void cdx_wg_steers_exit(void)
 {
+	struct cdx_fq_drain d[CDX_WG_STEERS];
+	unsigned int n;
+
 	synchronize_net();
 	cancel_work_sync(&cdx_wg_steer_work);
 	/* After the steer worker, which arms them; each re-arms only while not
@@ -2317,7 +2532,10 @@ static void cdx_wg_steers_exit(void)
 	cancel_delayed_work_sync(&cdx_wg_inline_work);
 	cdx_wg_rx_inline(false);
 	cdx_ft_begin();
-	cdx_wg_steers_drop(NULL);
+	n = cdx_wg_steers_take(NULL, d);
+	cdx_destroy_fqs(d, n);
+	cdx_wg_rxqs_release(d, n);
+	cdx_wg_steer_unlinked();
 	cdx_ft_end();
 }
 
@@ -2408,11 +2626,13 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 	if (err == -EXDEV && w->nq > 1) {
 		/* This CPU receives the tunnel: hand the frame, untouched, to
 		 * the device's seal queue on the next CPU. A flow's frames all
-		 * take the same turn, so they stay in order. */
+		 * take the same turn, so they stay in order. The registration
+		 * is this queue's own (cdx_wg_seal_dqrr()), so are its queues;
+		 * the teardown waits for this enqueue (cdx_wg_dev_del()). */
 		fq = &w->sq[(sq - w->sq + 1) % w->nq].fq;
 		err = cdx_wg_enqueue(fq, &fd);
 		if (unlikely(err)) {
-			this_cpu_inc(w->pc->tx_fail);
+			this_cpu_inc(sq->pc->tx_fail);
 			dpa_fd_release(NULL, &fd);
 		}
 		return true;
@@ -2436,10 +2656,10 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
 		err = cdx_wg_enqueue(fq, &fd);
 	}
 	if (unlikely(err)) {
-		this_cpu_inc(w->pc->tx_fail);
+		this_cpu_inc(sq->pc->tx_fail);
 		dpa_fd_release(NULL, &fd);
 	} else {
-		this_cpu_inc(w->pc->sealed);
+		this_cpu_inc(sq->pc->sealed);
 	}
 	return true;
 }
@@ -2469,7 +2689,7 @@ static bool cdx_wg_seal(struct cdx_wg_sealq *sq, struct net_device *dev,
  * header, are its peer's, which WireGuard picks per packet from the inner
  * destination's AllowedIPs and the peer's endpoint route. cdx learns them only
  * from the seal, packet by packet. */
-static void cdx_wg_seal_slow(struct cdx_wg_dev *w, struct net_device *dev,
+static void cdx_wg_seal_slow(struct cdx_wg_sealq *sq, struct net_device *dev,
 			     const struct qm_fd *fd)
 {
 	const u8 *data = (const u8 *)phys_to_virt(qm_fd_addr(fd)) + dpa_fd_offset(fd);
@@ -2479,7 +2699,7 @@ static void cdx_wg_seal_slow(struct cdx_wg_dev *w, struct net_device *dev,
 	if (fd->format == qm_fd_contig && len > ETH_HLEN)
 		skb = netdev_alloc_skb(dev, len - ETH_HLEN);
 	if (unlikely(!skb)) {
-		this_cpu_inc(w->pc->tx_fail);
+		this_cpu_inc(sq->pc->tx_fail);
 		dpa_fd_release(NULL, fd);
 		return;
 	}
@@ -2488,9 +2708,9 @@ static void cdx_wg_seal_slow(struct cdx_wg_dev *w, struct net_device *dev,
 	dpa_fd_release(NULL, fd);
 	skb_reset_mac_header(skb);
 	skb_reset_network_header(skb);
-	this_cpu_inc(w->pc->slow);
+	this_cpu_inc(sq->pc->slow);
 	if (!cdx_cpu_egress_xmit(skb, 0))
-		this_cpu_inc(w->pc->tx_fail);
+		this_cpu_inc(sq->pc->tx_fail);
 }
 
 static enum qman_cb_dqrr_result cdx_wg_seal_dqrr(struct qman_portal *portal,
@@ -2500,7 +2720,6 @@ static enum qman_cb_dqrr_result cdx_wg_seal_dqrr(struct qman_portal *portal,
 						 struct qman_poll_ctx *ctx)
 {
 	struct cdx_wg_sealq *sq = container_of(fq, struct cdx_wg_sealq, fq);
-	struct cdx_wg_dev *w = sq->w;
 	struct net_device *dev;
 	struct dpa_bp *dpa_bp;
 
@@ -2509,18 +2728,18 @@ static enum qman_cb_dqrr_result cdx_wg_seal_dqrr(struct qman_portal *portal,
 	dpa_bp = dpa_bpid2pool(dq->fd.bpid);
 	if (unlikely(!dpa_bp)) {
 		/* No pool to give it back to. */
-		this_cpu_inc(w->pc->tx_fail);
+		this_cpu_inc(sq->pc->tx_fail);
 		return qman_cb_dqrr_consume;
 	}
 	rcu_read_lock();
-	/* A seal queue lives exactly as long as its registration, so the
-	 * current generation is its own. */
-	dev = cdx_wg_live(w, READ_ONCE(w->gen));
+	/* The registration the queue was made for: one left in service past
+	 * it never passes for the slot's next. */
+	dev = cdx_wg_live(sq->w, sq->gen);
 	if (unlikely(!dev)) {
-		this_cpu_inc(w->pc->down);
+		this_cpu_inc(sq->pc->down);
 		dpa_fd_release(NULL, &dq->fd);
 	} else if (!cdx_wg_seal(sq, dev, dpa_bp, &dq->fd)) {
-		cdx_wg_seal_slow(w, dev, &dq->fd);
+		cdx_wg_seal_slow(sq, dev, &dq->fd);
 	}
 	rcu_read_unlock();
 	return qman_cb_dqrr_consume;
@@ -2535,19 +2754,38 @@ static void cdx_wg_seal_ern(struct qman_portal *portal, struct qman_fq *fq,
 	dpa_fd_release(NULL, &msg->ern.fd);
 }
 
-static void cdx_wg_sealqs_destroy(struct cdx_wg_dev *w, unsigned int n)
+/* The registration's `nsteer` steer queues already in its drain
+ * (cdx_wg_steers_take()) and its first `nseal` seal queues, nothing
+ * enqueueing to them any more, out of service and released in one drain: one
+ * wait for the portals and one bound for them all, however many steers --
+ * the release holds RTNL. Each steer queue is freed once released. False when
+ * a seal queue was left in service (cdx_destroy_fq()): the array it lives in
+ * and the counters it counts into then stay, the registration's no more, for
+ * the slot's next registration to make its own. */
+static bool cdx_wg_queues_destroy(struct cdx_wg_dev *w, unsigned int nsteer,
+				  unsigned int nseal)
 {
-	while (n--)
-		cdx_destroy_fq(&w->sq[n].fq);
-	kfree(w->sq);
+	struct cdx_fq_drain *d = w->drain;
+	bool sealed = true;
+	unsigned int i;
+
+	for (i = 0; i < nseal; i++)
+		d[nsteer + i].fq = &w->sq[i].fq;
+	cdx_destroy_fqs(d, nsteer + nseal);
+	cdx_wg_rxqs_release(d, nsteer);
+	for (i = 0; i < nseal; i++)
+		sealed &= !d[nsteer + i].rc;
+	if (sealed)
+		kfree(w->sq);
 	w->sq = NULL;
 	w->nq = 0;
+	return sealed;
 }
 
 /* One seal queue per affine CPU, queue i on the i-th one's portal channel:
  * a flow's sealing is a CPU's worth of work, and its queue is where it is
- * done. */
-static int cdx_wg_sealqs_create(struct cdx_wg_dev *w)
+ * done. For registration `gen`. */
+static int cdx_wg_sealqs_create(struct cdx_wg_dev *w, u32 gen)
 {
 	const struct cpumask *cpus = qman_affine_cpus();
 	struct qm_mcc_initfq opts;
@@ -2560,6 +2798,8 @@ static int cdx_wg_sealqs_create(struct cdx_wg_dev *w)
 		struct cdx_wg_sealq *sq = &w->sq[n];
 
 		sq->w = w;
+		sq->gen = gen;
+		sq->pc = w->pc;
 		sq->cpu = cpu;
 		sq->fq.cb.dqrr = cdx_wg_seal_dqrr;
 		sq->fq.cb.ern = cdx_wg_seal_ern;
@@ -2579,7 +2819,9 @@ static int cdx_wg_sealqs_create(struct cdx_wg_dev *w)
 	w->nq = n;
 	return 0;
 err:
-	cdx_wg_sealqs_destroy(w, n);
+	/* Never had traffic; one left anyway keeps the counters too. */
+	if (!cdx_wg_queues_destroy(w, 0, n))
+		return -EBUSY;
 	return -EIO;
 }
 
@@ -2625,11 +2867,24 @@ int cdx_wg_dev_add(struct net_device *dev, struct cdx_wg_dev **result)
 		return rc;
 	w->id = w - cdx_wg_devs;
 	w->steers_reclaimed = 0;
+	/* Moved with every registration before anything is made for it, so a
+	 * queue of an earlier one -- left in service, or a frame in flight --
+	 * does not pass for this one (cdx_wg_live()); the slot is not open
+	 * yet, and nothing reads it. */
+	WRITE_ONCE(w->gen, w->gen + 1);
 	rc = -ENOMEM;
 	w->pc = alloc_percpu(struct cdx_wg_dev_pc);
 	if (!w->pc)
 		goto err_bind;
-	rc = cdx_wg_sealqs_create(w);
+	w->drain = kcalloc(CDX_WG_STEERS + cpumask_weight(cpus), sizeof(*w->drain),
+			   GFP_KERNEL);
+	if (!w->drain)
+		goto err_pc;
+	rc = cdx_wg_sealqs_create(w, w->gen);
+	if (rc == -EBUSY) {
+		rc = -EIO;
+		goto err_kept;
+	}
 	if (rc)
 		goto err_pc;
 	cdx_ft_wg_mac(dev, w->mac);
@@ -2649,7 +2904,6 @@ int cdx_wg_dev_add(struct net_device *dev, struct cdx_wg_dev **result)
 	if (!READ_ONCE(wg_rx_spread) && cpumask_weight(cpus))
 		w->rx_cpu = cpumask_nth(rx_turn++ % cpumask_weight(cpus), cpus);
 	WRITE_ONCE(w->dev, dev);
-	WRITE_ONCE(w->gen, w->gen + 1);
 	smp_store_release(&w->state, CDX_WG_OPEN);
 	*result = w;
 	return 0;
@@ -2658,10 +2912,15 @@ err_onif:
 	/* Releases a devman record with it, had there been one. */
 	remove_onif_by_index(w->itf.index);
 err_q:
-	cdx_wg_sealqs_destroy(w, w->nq);
+	if (!cdx_wg_queues_destroy(w, 0, w->nq))
+		goto err_kept;
 err_pc:
 	free_percpu(w->pc);
+err_kept:
+	/* A seal queue left in service counts into them: they stay. */
 	w->pc = NULL;
+	kfree(w->drain);
+	w->drain = NULL;
 err_bind:
 	cdx_wg_unbind();
 	return rc;
@@ -2674,6 +2933,7 @@ EXPORT_SYMBOL_NS_GPL(cdx_wg_dev_add, "ASK_CDX_FLOWTABLE");
 void cdx_wg_dev_del(struct cdx_wg_dev **wdev)
 {
 	struct cdx_wg_dev *w = *wdev;
+	unsigned int nsteer;
 
 	cdx_ft_assert_held();
 	ASSERT_RTNL();
@@ -2682,16 +2942,30 @@ void cdx_wg_dev_del(struct cdx_wg_dev **wdev)
 	*wdev = NULL;
 	/* Its receive steers and outer headers first: they name the device,
 	 * compared only. A header a frame in flight notes after this the
-	 * adapter frees: its device is not registered (cdx_wg_outer_get()). */
-	cdx_wg_steers_drop(w->dev);
+	 * adapter frees: its device is not registered (cdx_wg_outer_get()).
+	 * The steers' queues go below, with the seal queues. */
+	nsteer = cdx_wg_steers_take(w->dev, w->drain);
 	cdx_wg_outers_drop(w->dev);
 	/* Then nothing resolves to it any more and nothing dequeued uses it;
 	 * its queues drain to their pools before the slot can be taken again
-	 * (cdx_destroy_fq() waits out the callbacks). */
+	 * (cdx_destroy_fqs() waits out the callbacks). */
 	smp_store_release(&w->state, CDX_WG_FREE);
 	remove_onif_by_index(w->itf.index);
-	cdx_wg_sealqs_destroy(w, w->nq);
-	free_percpu(w->pc);
+	/* A seal hands a frame on to the next CPU's seal queue (cdx_wg_seal())
+	 * only while its callback sees the device open: such callbacks have all
+	 * returned once a grace period has passed, their enqueues committed.
+	 * The one drain of every queue of the device then retires them all and,
+	 * before it takes any out of service, waits until every portal is past
+	 * what it holds -- those enqueues and their rejections among it --
+	 * dequeuing again a seal queue one of them reached after its drain:
+	 * no seal queue goes with a frame on its way to it. One bound for the
+	 * lot, under RTNL. */
+	synchronize_net();
+	if (cdx_wg_queues_destroy(w, nsteer, w->nq))
+		free_percpu(w->pc);
+	cdx_wg_steer_unlinked();
+	kfree(w->drain);
+	w->drain = NULL;
 	w->pc = NULL;
 	WRITE_ONCE(w->dev, NULL);
 	/* Last: nothing of this device's calls into WireGuard any more. */
@@ -2829,6 +3103,31 @@ static void cdx_wg_cgr_exit(struct qman_cgr *cgr)
 	qman_release_cgrid(cgr->cgrid);
 }
 
+/* The first `n` slots' hole objects (struct cdx_wg_steer). */
+static void cdx_wg_holes_destroy(unsigned int n)
+{
+	while (n--)
+		qman_destroy_fq(&cdx_wg_steers[n].hole, 0);
+}
+
+/* Each slot's hole object: FQID 0, which no enqueue reaches, never
+ * initialised; only its lookup key, which a rejection's tag names. */
+static int cdx_wg_holes_create(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < CDX_WG_STEERS; i++) {
+		struct qman_fq *hole = &cdx_wg_steers[i].hole;
+
+		hole->cb.ern = cdx_wg_hole_ern;
+		if (qman_create_fq(QM_EQCR_FQID_NULL, QMAN_FQ_FLAG_NO_MODIFY, hole)) {
+			cdx_wg_holes_destroy(i);
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
+
 static void cdx_wg_exit(void)
 {
 	unsigned int i;
@@ -2854,6 +3153,9 @@ static void cdx_wg_exit(void)
 	cdx_wg_outers_drop(NULL);
 	remove_proc_entry("cdx_wireguard", NULL);
 	unregister_netdevice_notifier(&cdx_wg_netdev_nb);
+	/* Every steer queue gone, and every portal past its holes'
+	 * rejections with it (cdx_destroy_fq()). */
+	cdx_wg_holes_destroy(CDX_WG_STEERS);
 	cdx_wg_cgr_exit(&cdx_wg_rx_cgr);
 	cdx_wg_cgr_exit(&cdx_wg_cgr);
 }
@@ -2876,9 +3178,12 @@ int cdx_wg_init(void)
 	rc = cdx_wg_cgr_init(&cdx_wg_rx_cgr, CDX_WG_RX_QUEUE_FRAMES);
 	if (rc)
 		goto err_cgr;
-	rc = register_netdevice_notifier(&cdx_wg_netdev_nb);
+	rc = cdx_wg_holes_create();
 	if (rc)
 		goto err_rx_cgr;
+	rc = register_netdevice_notifier(&cdx_wg_netdev_nb);
+	if (rc)
+		goto err_holes;
 	/* Root's only, as /proc/ask_flowtable/ is: a reader on a loop keeps a
 	 * waiter on the transaction, and every batched job then waits out
 	 * cdx_ft_let_waiters()' bound between all its batches. */
@@ -2888,6 +3193,8 @@ int cdx_wg_init(void)
 	register_cdx_deinit_func(cdx_wg_exit);
 	return 0;
 
+err_holes:
+	cdx_wg_holes_destroy(CDX_WG_STEERS);
 err_rx_cgr:
 	cdx_wg_cgr_exit(&cdx_wg_rx_cgr);
 err_cgr:

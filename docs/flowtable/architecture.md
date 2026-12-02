@@ -653,8 +653,11 @@ adapter's worker's, which kicks the tick. Each steered frame asks the answer
 again, under the ruleset in force (`cdx_wg_may_receive()`), and one declined
 takes the port's own receive, which crosses the hooks, so a rule that comes to
 act on the peer's packets holds them from the first frame after its commit;
-the tick then takes the steer's entry and queue out and keeps its tuple, held
-until a later answer clears it.
+the tick then takes the steer's entry out and keeps its tuple, held until a
+later answer clears it, and its queue, whose frames go to the stack meanwhile
+and which the next install feeds again: only a steer's end tears its queue
+down, never the hooks coming and going, and that teardown waits until no
+CPU's portal holds anything of the queue (`qman_portals_quiesce()`, A442).
 
 An answer is good for three seconds (`CDX_WG_OUTER_TTL`) from when its walk
 read the facts, which bounds what it read beside the ruleset: the outer

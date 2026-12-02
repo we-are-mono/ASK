@@ -1773,6 +1773,10 @@ struct qman_cgr {
 #define QMAN_FQ_STATE_BLOCKOOS       0xe0000000 /* if any are set, no OOS */
 #define QMAN_FQ_STATE_CGR_EN         0x10000000 /* CGR enabled */
 #define QMAN_FQ_STATE_VDQCR          0x08000000 /* being volatile dequeued */
+/* Changing by a retirement whose answer was abandoned past its bound
+ * (qman_retire_fq_timeout()): its FQRNI, should it have retired at once, is
+ * what says it did. */
+#define QMAN_FQ_STATE_RETIRE_LATE    0x04000000
 
 /* Flags to qman_init_fq() */
 #define QMAN_INITFQ_FLAG_SCHED       0x00000001 /* schedule rather than park */
@@ -1902,6 +1906,38 @@ int qman_affine_portal_dqrr_held(int cpu, u32 fqid);
  * for a report of where a frame waits. -ENODEV without a portal.
  */
 int qman_affine_portal_dqrr_pending(int cpu);
+
+/**
+ * qman_portals_quiesce - every affine portal past what its rings hold now
+ * @timeout_us: how long it may take, in all
+ *
+ * Waits until each portal's CPU has polled every entry QMan had put in its
+ * dequeue ring, so the callbacks for them have returned; then, a grace period
+ * on, until QMan has taken every command committed to each enqueue ring, the
+ * enqueues and order restoration commands those callbacks made among them;
+ * then until each CPU has handled every message QMan had written to its
+ * message ring, the rejections of those commands among them. A frame queue
+ * retired before the call, emptied, and its ORL gone (FQRL), is named nowhere
+ * in a portal once it returns 0: what it still names may then be released.
+ * A dequeue ring is lookup-keyed when polled, so this is what retirement alone
+ * does not give a queue several portals dequeue, or one not held active.
+ *
+ * What it takes of QMan, inferred from the reference manual and NXP's driver,
+ * not measured: (a) a dequeue or message ring's producer index, read through
+ * the cache-inhibited window, is never behind the valid bits software polls --
+ * behind, a ring would read emptier than it is, and the wait end early; (b)
+ * QMan consumes an enqueue command only once it has acted on it, a rejection
+ * written to the message ring included, so the message ring read after the
+ * enqueue ring holds every rejection of what that ring held; (c) a queue's
+ * retirement notification comes after every entry QMan dequeued of it is in a
+ * dequeue ring, a queue not held active included. The steer queues' holes do
+ * not lean on (b): their rejections name a permanent object.
+ *
+ * Sleeps; the caller's own CPU polls its portal meanwhile. -ETIMEDOUT, said in
+ * the log with the CPU and the ring, when a portal does not get there in time:
+ * a CPU not polling, or QMan not taking commands.
+ */
+int qman_portals_quiesce(unsigned int timeout_us);
 
 /**
  * qman_drain_ern - consume pending enqueue rejection notifications
@@ -2136,6 +2172,25 @@ int qman_retire_fq(struct qman_fq *fq, u32 *flags);
  * was released as ERNs at the time of retirement, they must all be consumed.
  */
 int qman_oos_fq(struct qman_fq *fq);
+
+/**
+ * qman_retire_fq_timeout - qman_retire_fq(), waiting at most @timeout_us
+ * qman_oos_fq_timeout - qman_oos_fq(), waiting at most @timeout_us
+ *
+ * For a teardown that must not wait for good, with interrupts masked, on a
+ * portal QMan stopped answering. -EAGAIN when the portal still owed an earlier
+ * command's answer past the bound: nothing was written, and the call may be
+ * made again. -ETIMEDOUT when this command's answer does not come in time,
+ * and the portal owes it (its next command waits for it first). The command
+ * may still take effect. A retirement left so keeps the queue in the portal's
+ * retirement table, changing, until the notification that it retired -- its
+ * FQRNI if it did at once, else its FQRN -- which may never come. An out of
+ * service left so may be carried out later, and the queue, still retired
+ * here, is then refused out of service for good. Either way, nothing says
+ * when the caller may release the queue; it keeps the object.
+ */
+int qman_retire_fq_timeout(struct qman_fq *fq, u32 *flags, unsigned int timeout_us);
+int qman_oos_fq_timeout(struct qman_fq *fq, unsigned int timeout_us);
 
 /**
  * qman_fq_flow_control - Set the XON/XOFF state of a FQ

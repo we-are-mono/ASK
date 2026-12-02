@@ -172,19 +172,31 @@ enum qm_mr_cmode {		/* matches QCSP_CFG::MM */
 #define QM_DQRR_SIZE		16
 #define QM_MR_SIZE		8
 
+/* Each ring also counts, from the portal's setup on, the entries its CPU has
+ * moved its cursor past: commands committed to the enqueue ring, entries polled
+ * from the dequeue ring, messages consumed from the message ring. A counter's
+ * low bits are the ring position of its cursor, so against the index QMan
+ * publishes for the ring it tells how far QMan or the CPU has got, a ring gone
+ * round more than once meanwhile included, where two indices alone would not.
+ * Written by the portal's own CPU only, read by any (qman_portals_quiesce()). */
 struct qm_eqcr {
 	struct qm_eqcr_entry *ring, *cursor;
 	u8 ci, available, ithresh, vbit;
+	u32 committed;
 };
 
 struct qm_dqrr {
 	const struct qm_dqrr_entry *ring, *cursor;
 	u8 pi, ci, fill, ithresh, vbit;
+	u32 polled;
 };
 
 struct qm_mr {
 	const struct qm_mr_entry *ring, *cursor;
 	u8 pi, ci, fill, ithresh, vbit;
+	/* Low bits against MR_PI_CINH's index and wrap bit: a full ring of
+	 * eight reads apart from an empty one. */
+	u32 consumed;
 };
 
 struct qm_mc {
@@ -242,6 +254,7 @@ static inline void EQCR_INC(struct qm_eqcr *eqcr)
 	eqcr->cursor = EQCR_CARRYCLEAR(partial);
 	if (partial != eqcr->cursor)
 		eqcr->vbit ^= QM_EQCR_VERB_VBIT;
+	WRITE_ONCE(eqcr->committed, eqcr->committed + 1);
 }
 
 static inline int qm_eqcr_init(struct qm_portal *portal,
@@ -261,6 +274,7 @@ static inline int qm_eqcr_init(struct qm_portal *portal,
 	qm_cl_invalidate(EQCR_CI);
 	pi = qm_in(EQCR_PI_CINH) & (QM_EQCR_SIZE - 1);
 	eqcr->cursor = eqcr->ring + pi;
+	eqcr->committed = pi;
 	eqcr->vbit = (qm_in(EQCR_PI_CINH) & QM_EQCR_SIZE) ?
 			QM_EQCR_VERB_VBIT : 0;
 	eqcr->available = QM_EQCR_SIZE - 1 -
@@ -483,6 +497,26 @@ static inline u8 qm_eqcr_get_fill(struct qm_portal *portal)
 	return QM_EQCR_SIZE - 1 - eqcr->available;
 }
 
+/* From any CPU, of a portal another owns: how many of the commands committed
+ * to its enqueue ring QMan has taken, and how many were committed, at one
+ * moment. False while the owner commits meanwhile: ask again. */
+static inline bool qm_eqcr_taken(struct qm_portal *portal, u32 *taken,
+				 u32 *committed)
+{
+	u32 c = READ_ONCE(portal->eqcr.committed);
+	u8 ci;
+
+	rmb();
+	ci = qm_in(EQCR_CI_CINH) & (QM_EQCR_SIZE - 1);
+	rmb();
+	if (READ_ONCE(portal->eqcr.committed) != c)
+		return false;
+	/* At most one short of the ring is outstanding: unambiguous. */
+	*taken = c - ((c - ci) & (QM_EQCR_SIZE - 1));
+	*committed = c;
+	return true;
+}
+
 
 /* ---------------- */
 /* --- DQRR API --- */
@@ -595,6 +629,7 @@ static inline int qm_dqrr_init(struct qm_portal *portal,
 
 	/* Recalculate cursor as we may have consumed frames */
 	dqrr->cursor = dqrr->ring + dqrr->ci;
+	dqrr->polled = dqrr->ci;
 	return 0;
 }
 
@@ -623,6 +658,7 @@ static inline u8 qm_dqrr_next(struct qm_portal *portal)
 	register struct qm_dqrr *dqrr = &portal->dqrr;
 	DPA_ASSERT(dqrr->fill);
 	dqrr->cursor = DQRR_INC(dqrr->cursor);
+	WRITE_ONCE(dqrr->polled, dqrr->polled + 1);
 	return --dqrr->fill;
 }
 
@@ -815,6 +851,24 @@ static inline u8 qm_dqrr_get_maxfill(struct qm_portal *portal)
 	return (qm_in(CFG) & 0x00f00000) >> 20;
 }
 
+/* From any CPU, of a portal another owns: the polled count at which its CPU
+ * will have passed every entry QMan has put in its dequeue ring by now. False
+ * while the owner polls meanwhile: ask again. */
+static inline bool qm_dqrr_put_by_now(struct qm_portal *portal, u32 *target)
+{
+	u32 polled = READ_ONCE(portal->dqrr.polled);
+	u8 pi;
+
+	rmb();
+	pi = qm_in(DQRR_PI_CINH) & (QM_DQRR_SIZE - 1);
+	rmb();
+	if (READ_ONCE(portal->dqrr.polled) != polled)
+		return false;
+	/* At most DQRR_MAXFILL, one short of the ring: unambiguous. */
+	*target = polled + ((pi - polled) & (QM_DQRR_SIZE - 1));
+	return true;
+}
+
 
 /* -------------- */
 /* --- MR API --- */
@@ -843,6 +897,7 @@ static inline int qm_mr_init(struct qm_portal *portal, enum qm_mr_pmode pmode,
 	mr->ci = qm_in(MR_CI_CINH) & (QM_MR_SIZE - 1);
 	mr->cursor = mr->ring + mr->ci;
 	mr->fill = qm_cyc_diff(QM_MR_SIZE, mr->ci, mr->pi);
+	mr->consumed = (qm_in(MR_PI_CINH) - mr->fill) & (2 * QM_MR_SIZE - 1);
 	mr->vbit = (qm_in(MR_PI_CINH) & QM_MR_SIZE) ? QM_MR_VERB_VBIT : 0;
 	mr->ithresh = qm_in(MR_ITR);
 	cfg = (qm_in(CFG) & 0xfffff0ff) |
@@ -877,6 +932,7 @@ static inline u8 qm_mr_next(struct qm_portal *portal)
 	register struct qm_mr *mr = &portal->mr;
 	DPA_ASSERT(mr->fill);
 	mr->cursor = MR_INC(mr->cursor);
+	WRITE_ONCE(mr->consumed, mr->consumed + 1);
 	return --mr->fill;
 }
 
@@ -982,6 +1038,29 @@ static inline u8 qm_mr_get_ithresh(struct qm_portal *portal)
 static inline void qm_mr_set_ithresh(struct qm_portal *portal, u8 ithresh)
 {
 	qm_out(MR_ITR, ithresh);
+}
+
+/* From any CPU, of a portal another owns: the consumed count at which its CPU
+ * will have handled every message QMan has written to its message ring by now.
+ * False while the owner consumes meanwhile: ask again. */
+static inline bool qm_mr_put_by_now(struct qm_portal *portal, u32 *target)
+{
+	u32 consumed = READ_ONCE(portal->mr.consumed);
+	u8 pi, outstanding;
+
+	rmb();
+	/* The index and its wrap bit: a full ring is not an empty one. */
+	pi = qm_in(MR_PI_CINH) & (2 * QM_MR_SIZE - 1);
+	rmb();
+	if (READ_ONCE(portal->mr.consumed) != consumed)
+		return false;
+	/* At most the ring's eight: more is a read that cannot be (an index
+	 * caught between its bits, say), asked again rather than waited for. */
+	outstanding = (pi - consumed) & (2 * QM_MR_SIZE - 1);
+	if (outstanding > QM_MR_SIZE)
+		return false;
+	*target = consumed + outstanding;
+	return true;
 }
 
 

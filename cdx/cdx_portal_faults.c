@@ -210,8 +210,10 @@ static void pf_backlog_teardown(bool made)
 	WRITE_ONCE(pf_backlog.holding, false);
 	for (i = 0; i < 500 && atomic_read(&pf_backlog.circulating) > 0; i++)
 		msleep(10);
-	if (made)
-		cdx_destroy_fq(&pf_backlog.fq);
+	/* A queue QMan did not let go keeps its frames, which name the
+	 * buffer: both stay, and so does the hold, refusing another. */
+	if (made && cdx_destroy_fq(&pf_backlog.fq))
+		return;
 	kfree(pf_backlog.buf);
 	pf_backlog.buf = NULL;
 	pf_backlog.active = false;
@@ -530,7 +532,8 @@ void cdx_portal_faults_steer_unlink(void)
 		raw_smp_processor_id(), ms, cpu, held, queued, fqid, state);
 }
 
-/* cdx_wg_steer_unlink(), its entry and queue gone. */
+/* After cdx_wg_steer_unlink(): its entry gone, its queue torn down -- in the
+ * same drain as the device's other queues at an unregistration -- or kept. */
 void cdx_portal_faults_steer_unlinked(void)
 {
 	unsigned long flags;

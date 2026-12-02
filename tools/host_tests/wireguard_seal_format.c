@@ -9,6 +9,7 @@
  * rewritten entries as buffer addresses. Such a frame is never handed to
  * the seal; the slow path drops it, counted.
  */
+#include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -55,7 +56,9 @@ struct qman_fq { u32 fqid; };
 struct eth_iface_info { struct qman_fq fwd_tx_fqinfo[DPAA_FWD_TX_QUEUES]; };
 struct cdx_wg_dev_pc { unsigned long sealed, slow, tx_fail, down; };
 struct cdx_wg_dev;
-struct cdx_wg_sealq { struct qman_fq fq; struct cdx_wg_dev *w; unsigned int cpu; };
+struct cdx_wg_sealq {
+	struct qman_fq fq; struct cdx_wg_dev *w; u32 gen; struct cdx_wg_dev_pc *pc; unsigned int cpu;
+};
 struct cdx_wg_dev { unsigned int nq; struct cdx_wg_sealq *sq; struct cdx_wg_dev_pc *pc; };
 
 struct wg_fastpath_outer;
@@ -166,8 +169,9 @@ static bool dequeue(struct cdx_wg_sealq *sq, struct cdx_wg_dev *w, struct dpa_bp
 {
 	bool sealed = cdx_wg_seal(sq, &wg, bp, fd);
 
+	assert(sq->w == w);
 	if (!sealed)
-		cdx_wg_seal_slow(w, &wg, fd);
+		cdx_wg_seal_slow(sq, &wg, fd);
 	return sealed;
 }
 
@@ -178,7 +182,7 @@ int main(void)
 	static u8 buffer[2048];
 	struct cdx_wg_dev_pc pc = { 0 };
 	struct cdx_wg_dev w = { .nq = 1, .pc = &pc };
-	struct cdx_wg_sealq sq = { .w = &w };
+	struct cdx_wg_sealq sq = { .w = &w, .pc = &pc };
 	struct dpa_bp bp = { sizeof(buffer) };
 	struct qm_fd fd = { .format = qm_fd_contig, .offset = 256, .length20 = 1000,
 			    .addr = (uintptr_t)buffer };

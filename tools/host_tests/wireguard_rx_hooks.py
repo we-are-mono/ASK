@@ -43,12 +43,15 @@ OUTER_FUNCTIONS = ("cdx_wg_outer_same", "cdx_wg_outer_answer", "cdx_wg_outer_fin
                    "cdx_wg_outer_may", "cdx_wg_dev_open_rcu", "cdx_wg_outer_get",
                    "cdx_wg_outer_set", "cdx_wg_outer_free",
                    "cdx_wg_outers_drop", "cdx_wg_outer_forget")
-STEER_FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_steer_same", "cdx_wg_steer_outer",
-                   "cdx_wg_steer_note", "cdx_wg_may_receive", "cdx_wg_steer_unlink",
-                   "cdx_wg_steer_clear", "cdx_wg_steer_hold", "cdx_wg_steer_install",
+STEER_FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_find_gone", "cdx_wg_steer_same",
+                   "cdx_wg_steer_outer",
+                   "cdx_wg_steer_note", "cdx_wg_may_receive", "cdx_wg_steer_unlinked",
+                   "cdx_wg_rxq_tear",
+                   "cdx_wg_steer_unlink", "cdx_wg_steer_take", "cdx_wg_steer_clear",
+                   "cdx_wg_steer_hold", "cdx_wg_steer_install",
                    "cdx_wg_steer_backoff", "cdx_wg_steer_owned", "cdx_wg_steer_hooks",
                    "cdx_wg_steer_failed", "cdx_wg_steer_late", "cdx_wg_steer_kick",
-                   "cdx_wg_steer_tick_fn", "cdx_wg_steer_work_fn", "cdx_wg_steers_drop")
+                   "cdx_wg_steer_tick_fn", "cdx_wg_steer_work_fn", "cdx_wg_steers_take")
 
 
 def function(source, name):
@@ -125,7 +128,7 @@ def test_the_steer_queue_asks_of_every_frame():
     assert rx.index("cdx_wg_may_receive(q)") < rx.index("o->receive(wg, skb);")
     install = function(source, "cdx_wg_steer_install")
     assert "const struct cdx_wg_outer rx = cdx_wg_steer_outer(s);" in install
-    assert "q = cdx_wg_rxq_create(&rx, w, gen, cpu, ordered);" in install
+    assert "q = cdx_wg_rxq_create(&rx, w, gen, cpu, ordered, &s->hole);" in install
     assert "q->rx = *rx;" in function(source, "cdx_wg_rxq_create")
     show = function(source, "cdx_wg_show")
     assert "steers_held %u" in show and "st.held" in show

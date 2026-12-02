@@ -60,11 +60,18 @@ struct list_head { struct list_head *next, *prev; };
 struct rb_node { int unused; };
 struct cpumask { unsigned long bits; };
 typedef struct cpumask cpumask_t;
+#define for_each_cpu(cpu, mask) \
+	for ((cpu) = 0; (cpu) < NCPU; (cpu)++) if ((mask)->bits & (1UL << (cpu)))
 struct device { int unused; };
 struct platform_device { struct device dev; };
 struct napi_struct { int unused; };
 struct net_device { void *priv; const char *name; };
-struct module;
+/* cdx as a loaded module: live, or in its init or exit, when the kernel frees
+ * it whatever its count. */
+struct module { int state; };
+enum { MODULE_STATE_LIVE, MODULE_STATE_COMING, MODULE_STATE_GOING };
+static struct module this_module = { MODULE_STATE_LIVE };
+#define MODULE			1
 
 #define NCPU			4
 #define NR_CPUS			NCPU
@@ -107,6 +114,8 @@ struct module;
 #define DPA_ASSERT(x)		do { } while (0)
 #define lwsync()		do { } while (0)
 #define hwsync()		do { } while (0)
+#define rmb()			__atomic_thread_fence(__ATOMIC_ACQUIRE)
+#define might_sleep()		assert(!irqs_off[current_cpu])
 #define dcbf(p)			((void)(p))
 #define dcbi(p)			((void)(p))
 #define dcbt_ro(p)		((void)(p))
@@ -132,7 +141,11 @@ struct module;
 #define dma_map_single(d, p, s, dir) ((dma_addr_t)(uintptr_t)(p))
 #define dma_mapping_error(d, a)	((void)(d), (void)(a), 0)
 #define DMA_TO_DEVICE		1
+#define NSEC_PER_USEC		1000ULL
 #define NSEC_PER_MSEC		1000000ULL
+#define NSEC_PER_SEC		1000000000ULL
+#define USEC_PER_SEC		1000000UL
+#define div_u64(a, b)		((u64)(a) / (b))
 #define GFP_KERNEL		0
 #define upper_32_bits(v)	((u32)((u64)(v) >> 32))
 #define lower_32_bits(v)	((u32)(v))
@@ -140,7 +153,13 @@ struct module;
 #define PTR_ERR(p)		((long)(p))
 #define ERR_PTR(e)		((void *)(long)(e))
 #define MAX_IRQNAME		16
-#define THIS_MODULE		((struct module *)0)
+#define THIS_MODULE		(&this_module)
+#define be24_to_cpu(x)		(x)
+#define U8_MAX			0xff
+typedef struct { int counter; } atomic_t;
+#define atomic_set(v, i)	__atomic_store_n(&(v)->counter, (i), __ATOMIC_RELAXED)
+#define atomic_inc(v)		__atomic_fetch_add(&(v)->counter, 1, __ATOMIC_RELAXED)
+#define atomic_xchg(v, i)	__atomic_exchange_n(&(v)->counter, (i), __ATOMIC_SEQ_CST)
 
 #define CONFIG_FSL_QMAN_FQ_LOOKUP	1
 #define CONFIG_FSL_DPA_CAN_WAIT		1
@@ -157,6 +176,7 @@ static void model_schedule(void);
 #define pr_info(...)			model_log(__VA_ARGS__)
 #define pr_debug(...)			do { } while (0)
 #define pr_warn_ratelimited(...)	model_log(__VA_ARGS__)
+#define pr_err_ratelimited(...)		model_log(__VA_ARGS__)
 #define dev_err(d, ...)			model_log(__VA_ARGS__)
 #define BUG_ON(c)	do { if (c) model_bug(#c, __func__); } while (0)
 
@@ -173,7 +193,14 @@ static u8 model_readb(const volatile void *a);
 #define __raw_readb(a)		model_readb(a)
 static void cpu_relax(void);
 static void udelay(unsigned long us);
+static void usleep_range(unsigned long lo, unsigned long hi);
+static void synchronize_rcu(void);
+static void synchronize_rcu_expedited(void);
 static u64 now_ns;
+static u64 ktime_get_ns(void) { return now_ns; }
+/* The CPUs: which runs the code now, with what masked. */
+static int current_cpu;
+static bool irqs_off[NCPU];
 /* linux/iopoll.h, on the modelled clock. */
 #define read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, delay_before_read, args...) \
 	({ \
@@ -223,9 +250,6 @@ static struct qman_fq *fqtree_find(struct dpa_rbtree *t, u32 fqid)
 	return NULL;
 }
 
-/* The CPUs: which runs the code now, with what masked. */
-static int current_cpu;
-static bool irqs_off[NCPU];
 static u64 masked_since[NCPU];
 static int preempt;
 
@@ -304,15 +328,24 @@ static unsigned int module_pins;
 static int rcu_depth;
 static void rcu_read_lock(void) { rcu_depth++; }
 static void rcu_read_unlock(void) { assert(rcu_depth > 0); rcu_depth--; }
-static void __module_get(struct module *m) { (void)m; module_pins++; }
+static void violation(const char *fmt, ...);
+/* A pin keeps cdx's code under a queue left in service only while cdx is live:
+ * in its init or exit the module goes anyway. */
+static void __module_get(struct module *m)
+{
+	assert(m == THIS_MODULE);
+	if (m->state != MODULE_STATE_LIVE)
+		violation("a queue was left in service while cdx was not live: the module is freed whatever its count, and QMan calls into freed text");
+	module_pins++;
+}
 static bool cdx_ft_failed(void) { return false; }
+/* The scenarios run as the control mutex's holder. */
+static void cdx_ft_assert_held(void) { }
 static void cdx_create_type_fqid_info_in_procfs(struct qman_fq *fq, int dir, void *e, void *a)
 {
 	(void)fq; (void)dir; (void)e; (void)a;
 }
 static void cdx_remove_fqid_info_in_procfs(u32 fqid) { (void)fqid; }
-static u64 ktime_get_ns(void) { return now_ns; }
-static void usleep_range(unsigned long lo, unsigned long hi);
 static void synchronize_net(void);
 
 static const cpumask_t affine_mask = { (1UL << NCPU) - 1 };
@@ -487,6 +520,9 @@ static void model_bug(const char *what, const char *where)
 }
 
 static unsigned int logged;
+/* Holes said rejected one by one, and teardowns' summaries of them. */
+static unsigned int hole_lines, hole_summaries;
+
 static void model_log(const char *fmt, ...)
 {
 	char text[240];
@@ -498,6 +534,8 @@ static void model_log(const char *fmt, ...)
 	if (strstr(text, "no fq for dq"))
 		violation("the SDK found no queue for a frame in cpu %d's dequeue ring and dropped it, its buffer never returned (QMan: no fq for dq)",
 			  current_cpu);
+	hole_lines += !!strstr(text, "rx order: hole ");
+	hole_summaries += !!strstr(text, "holes of fqid");
 	if (logged++ < 200)
 		printf("[%8.3f ms] cpu%d: %s%s", now_ns / 1e6, current_cpu, text,
 		       text[0] && text[strlen(text) - 1] == '\n' ? "" : "\n");
@@ -769,12 +807,17 @@ static void ern(int cpu, const struct qm_eqcr_entry *e, u8 rc, const void *issue
 		const struct mfq *orp)
 {
 	struct qm_mr_entry m;
+	u8 *orp_bytes = (u8 *)&m + offsetof(struct qm_mr_entry, ern.rc) + 1;
 
 	memset(&m, 0, sizeof(m));
 	m.ern.verb = e->__dont_write_directly__verb & ~QM_EQCR_VERB_VBIT;
 	m.ern.seqnum = e->seqnum;
 	m.ern.rc = rc;
-	m.ern.orp = e->orp;
+	/* As QMan writes it, most significant byte first, whatever the CPU's
+	 * byte order makes of the SDK's bit-field. */
+	orp_bytes[0] = e->orp >> 16;
+	orp_bytes[1] = e->orp >> 8;
+	orp_bytes[2] = e->orp;
 	m.ern.fqid = e->fqid;
 	m.ern.tag = e->tag;
 	m.ern.fd = e->fd;
@@ -1008,9 +1051,13 @@ static void mc_initfq(int cpu, const struct qm_mcc_initfq *c, struct qm_mc_resul
 	f->retiring = f->fqrl_owed = false;
 }
 
+/* A queue whose pending retirement meets a stale FQRNI for its FQID. */
+static u32 stale_fqrni_fqid;
+
 static void mc_retire(int cpu, u32 fqid, struct qm_mc_result *r)
 {
 	struct mfq *f = mfq_of(fqid);
+	struct qm_mr_entry m;
 
 	if (!f || f->state != MF_SCHED || f->retiring) {
 		r->result = QM_MCR_RESULT_ERR_FQSTATE;
@@ -1021,16 +1068,41 @@ static void mc_retire(int cpu, u32 fqid, struct qm_mc_result *r)
 	/* Truly scheduled, or held active in a portal: the FQRN comes later. */
 	if (f->count || f->held) {
 		r->result = QM_MCR_RESULT_PENDING;
+		/* An earlier owner's FQRNI for this FQID, late in the ring: it
+		 * must not end this retirement. */
+		if (fqid == stale_fqrni_fqid) {
+			stale_fqrni_fqid = 0;
+			memset(&m, 0, sizeof(m));
+			m.fq.verb = QM_MR_VERB_FQRNI;
+			m.fq.fqid = fqid;
+			mr_post(cpu, &m, NULL);
+		}
 		return;
 	}
 	r->alterfq.fqs = f->norl ? QM_MR_FQS_ORLPRESENT : 0;
+	/* At once: the answer says so, and an FQRNI follows in the portal's
+	 * message ring. */
+	memset(&m, 0, sizeof(m));
+	m.fq.verb = QM_MR_VERB_FQRNI;
+	m.fq.fqs = r->alterfq.fqs;
+	m.fq.fqid = fqid;
+	m.fq.contextB = f->context_b;
+	mr_post(cpu, &m, NULL);
 	retired(f, fqid);
 }
+
+/* A queue whose next out of service QMan refuses once, empty as it is. */
+static u32 oos_refuse_fqid;
 
 static void mc_oos(u32 fqid, struct qm_mc_result *r)
 {
 	struct mfq *f = mfq_of(fqid);
 
+	if (fqid == oos_refuse_fqid) {
+		oos_refuse_fqid = 0;
+		r->result = QM_MCR_RESULT_ERR_NOTEMPTY;
+		return;
+	}
 	if (!f || f->state != MF_RETIRED) {
 		r->result = QM_MCR_RESULT_ERR_FQSTATE;
 		return;
@@ -1145,7 +1217,8 @@ static u32 model_readl(const volatile void *a)
 	case QM_REG_DQRR_CI_CINH:
 		return mp[cpu].dq_ci;
 	case QM_REG_MR_PI_CINH:
-		return mp[cpu].mr_pi;
+		/* The index and the wrap bit, which flips with the valid bit. */
+		return mp[cpu].mr_pi | ((mp[cpu].mr_vbit & QM_MR_VERB_VBIT) ? 0 : QM_MR_SIZE);
 	case QM_REG_MR_CI_CINH:
 		return mp[cpu].mr_ci;
 	default:
@@ -1169,11 +1242,19 @@ static void model_writel(u32 v, volatile void *a)
 		assert(!(v & (1 << 8)));
 		dq_consume(cpu, v & (QM_DQRR_SIZE - 1));
 		break;
-	case QM_REG_DQRR_VDQCR:
+	case QM_REG_DQRR_VDQCR: {
+		struct mfq *f = mfq_of(v & QM_VDQCR_FQID_MASK);
+
 		assert(!mp[cpu].vdq);
+		/* Its one entry would carry no frame, which the classifier's
+		 * queues' receive callbacks take for one. */
+		if (f && !f->count)
+			violation("cpu %d dequeued fqid 0x%x, empty: the completion carries no frame",
+				  cpu, v & QM_VDQCR_FQID_MASK);
 		mp[cpu].vdq = true;
 		mp[cpu].vdq_fqid = v & QM_VDQCR_FQID_MASK;
 		break;
+	}
 	case QM_REG_MR_CI_CINH:
 		mp[cpu].mr_ci = v & (QM_MR_SIZE - 1);
 		break;
@@ -1347,6 +1428,19 @@ static void synchronize_net(void)
 	model_tick();
 }
 
+static void synchronize_rcu(void)
+{
+	synchronize_net();
+}
+
+/* The quiesce's grace period: one per wait for the portals. */
+static unsigned int quiesces;
+static void synchronize_rcu_expedited(void)
+{
+	quiesces++;
+	synchronize_net();
+}
+
 static void model_run(u64 ns)
 {
 	u64 end = now_ns + ns;
@@ -1468,6 +1562,7 @@ static void setup(void)
 		opts.fqd.dest.channel = TX_CHANNEL;
 		assert(!qman_init_fq(&fwd[i], QMAN_INITFQ_FLAG_SCHED, &opts));
 	}
+	assert(!cdx_wg_holes_create());
 }
 
 static void steer_tuple(struct cdx_wg_steer *s, u16 sport)
@@ -1510,6 +1605,36 @@ static void teardown(struct cdx_wg_steer *s, bool hold)
 	in_teardown = false;
 	printf("[%8.3f ms] the unlink returned after %.3f ms\n", now_ns / 1e6,
 	       (now_ns - teardown_start) / 1e6);
+}
+
+/* The device's steers taken out together, as its release does
+ * (cdx_wg_dev_del()): one drain, one wait for the portals, one bound. */
+static void teardown_device(void)
+{
+	struct cdx_fq_drain d[CDX_WG_STEERS];
+	unsigned int n, waits = quiesces;
+
+	in_teardown = true;
+	teardown_start = now_ns;
+	teardown_fqid = cdx_wg_steers[0].rxq ? cdx_wg_steers[0].rxq->fq.fqid : 0;
+	printf("[%8.3f ms] release the device's steers\n", now_ns / 1e6);
+	n = cdx_wg_steers_take(&wgdev, d);
+	cdx_destroy_fqs(d, n);
+	cdx_wg_rxqs_release(d, n);
+	cdx_wg_steer_unlinked();
+	in_teardown = false;
+	printf("[%8.3f ms] the release of %u steer queues returned after %.3f ms, %u waits for the portals\n",
+	       now_ns / 1e6, n, (now_ns - teardown_start) / 1e6, quiesces - waits);
+	if (n != 2)
+		violation("the device's release took %u steer queues, not its two", n);
+	/* None when the queues never settled: their ORL held behind the muted
+	 * portal until the bound. */
+	if (quiesces - waits > 1)
+		violation("the device's release waited for the portals %u times, not once for all its queues",
+			  quiesces - waits);
+	if (now_ns - teardown_start > CDX_FQ_TEARDOWN_NS + 500 * MS)
+		violation("the device's release took %.3f s, past its one bound",
+			  (now_ns - teardown_start) / 1e9);
 }
 
 static void mute(int cpu, u64 ns)
@@ -1648,8 +1773,123 @@ static void scenario_no_fqrl(void)
 	model_run(10 * MS);
 }
 
+/* The device goes with two tunnels' steers, a CPU's portal muted across its
+ * release: ending inside the bound, or past it. */
+static void scenario_deleted(u64 mute_ns)
+{
+	wg_rx_spread = 1;
+	steer_tuple(&cdx_wg_steers[0], 51820);
+	install(&cdx_wg_steers[0]);
+	steer_tuple(&cdx_wg_steers[1], 51821);
+	install(&cdx_wg_steers[1]);
+	model_run(5 * MS);
+	mute(2, mute_ns);
+	model_run(MS);
+	teardown_device();
+	model_run(mute_ns + 10 * MS);
+}
+
+/* cdx in its exit -- or its failed init -- tears a queue down past the
+ * bound: the module goes whatever its count, so the queue may not be left;
+ * the teardown waits on, saying so, until the portal gets there. */
+static void scenario_not_live(void)
+{
+	ordered_steady();
+	this_module.state = MODULE_STATE_GOING;
+	mute(2, 5 * SEC);
+	model_run(MS);
+	teardown(&cdx_wg_steers[0], false);
+	if (now_ns - teardown_start < 5 * SEC)
+		violation("the teardown returned %.3f s in, before the muted portal had taken the queue's frames, cdx not live",
+			  (now_ns - teardown_start) / 1e9);
+	this_module.state = MODULE_STATE_LIVE;
+	model_run(10 * MS);
+}
+
+/* The device goes with two steers, one of whose ORL never empties: the other
+ * goes on without it, and it alone is left. */
+static void scenario_stuck_one(void)
+{
+	wg_rx_spread = 1;
+	steer_tuple(&cdx_wg_steers[0], 51820);
+	install(&cdx_wg_steers[0]);
+	steer_tuple(&cdx_wg_steers[1], 51821);
+	install(&cdx_wg_steers[1]);
+	model_run(5 * MS);
+	/* Fragments held behind sequence numbers a muted portal holds, the
+	 * first queue's FQRL never coming. */
+	no_fqrl_fqid = cdx_wg_steers[0].rxq->fq.fqid;
+	mute(2, 5 * MS);
+	model_run(MS);
+	teardown_device();
+	model_run(10 * MS);
+}
+
+/* A queue on one CPU's channel, held active by a muted portal, its
+ * retirement pending -- and an FQRNI for its FQID, an earlier owner's, late
+ * in the message ring: it must not end the retirement QMan has not done. */
+static void scenario_stale_fqrni(void)
+{
+	wg_rx_spread = 0;
+	wgreg.rx_cpu = 2;
+	steer_tuple(&cdx_wg_steers[0], 51820);
+	install(&cdx_wg_steers[0]);
+	model_run(5 * MS);
+	stale_fqrni_fqid = cdx_wg_steers[0].rxq->fq.fqid;
+	mute(2, 30 * MS);
+	model_run(MS);
+	teardown(&cdx_wg_steers[0], false);
+	if (stale_fqrni_fqid)
+		fatal("the retirement was never pending");
+	model_run(10 * MS);
+}
+
+/* cdx not live, and the teardown's retirement answered only past its bound,
+ * at once: its FQRNI is what says the queue retired, and the drain goes on. */
+static void scenario_late_retire(void)
+{
+	ordered_steady();
+	this_module.state = MODULE_STATE_GOING;
+	mp[0].mc_silent = true;
+	mp[0].mc_answer_at = now_ns + 50 * MS;
+	teardown(&cdx_wg_steers[0], false);
+	this_module.state = MODULE_STATE_LIVE;
+	model_run(10 * MS);
+}
+
+/* The teardown's portal still owes an earlier command's answer, which comes
+ * well inside the bound: nothing was written, so the command goes again. */
+static void scenario_owed_answer(void)
+{
+	struct qm_mcr_queryfq_np np;
+
+	ordered_steady();
+	mp[0].mc_silent = true;
+	mp[0].mc_answer_at = now_ns + 50 * MS;
+	if (qman_query_fq_np_timeout(&cdx_wg_steers[0].rxq->fq, &np, 1000) != -ETIMEDOUT)
+		fatal("a silent portal answered the query");
+	teardown(&cdx_wg_steers[0], false);
+	model_run(10 * MS);
+}
+
+/* QMan refuses the queue's out of service once, empty as it is: settled and
+ * taken out again, never dequeued empty. */
+static void scenario_refused(void)
+{
+	ordered_steady();
+	oos_refuse_fqid = cdx_wg_steers[0].rxq->fq.fqid;
+	teardown(&cdx_wg_steers[0], false);
+	if (oos_refuse_fqid)
+		fatal("the refusal was never asked for");
+	model_run(10 * MS);
+}
+
 int main(int argc, char **argv)
 {
+	/* Queues the scenario leaves in service, cdx pinned for each; -1 when it
+	 * does not say. */
+	int pins = -1;
+
 	assert(argc == 2);
 	scenario = argv[1];
 	setup();
@@ -1669,14 +1909,38 @@ int main(int argc, char **argv)
 		scenario_unanswered();
 	else if (!strcmp(scenario, "no-fqrl"))
 		scenario_no_fqrl();
+	else if (!strcmp(scenario, "deleted"))
+		scenario_deleted(30 * MS), pins = 0;
+	else if (!strcmp(scenario, "deleted-stuck"))
+		scenario_deleted(5 * SEC), pins = 2;
+	else if (!strcmp(scenario, "stuck-one"))
+		scenario_stuck_one(), pins = 1;
+	else if (!strcmp(scenario, "not-live"))
+		scenario_not_live(), pins = 0;
+	else if (!strcmp(scenario, "late-retire"))
+		scenario_late_retire(), pins = 0;
+	else if (!strcmp(scenario, "stale-fqrni"))
+		scenario_stale_fqrni(), pins = 0;
+	else if (!strcmp(scenario, "owed-answer"))
+		scenario_owed_answer(), pins = 0;
+	else if (!strcmp(scenario, "refused"))
+		scenario_refused(), pins = 0;
 	else
 		fatal("no scenario %s", scenario);
 	finish();
+	if (pins >= 0 && module_pins != (unsigned int)pins)
+		violation("%u queues left in service, not %d", module_pins, pins);
+	/* With no queue left, every hole rejected was a teardown's own, which
+	 * its release sums up in a line rather than saying each. */
+	if (!module_pins && hole_lines)
+		violation("%u holes rejected during cdx's own teardowns were said one by one",
+			  hole_lines);
 	if (nfound) {
 		printf("%s: %u violations\n", scenario, nfound);
 		report();
 		return 1;
 	}
-	printf("%s: ok (%u frames, %u module pins)\n", scenario, nbufs, module_pins);
+	printf("%s: ok (%u frames, %u module pins, %u hole summaries)\n", scenario, nbufs,
+	       module_pins, hole_summaries);
 	return 0;
 }

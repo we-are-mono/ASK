@@ -242,7 +242,34 @@ struct dpa_iface_info {
 
 int find_pcd_fq_info(uint32_t fqid);
 void add_pcd_fq_info(struct dpa_fq *fq_info);
-void cdx_destroy_fq(struct qman_fq *fq);
+/* Takes @fq out of service and releases it: 0. Or, QMan not letting it go in
+ * time, leaves it as it is, says so and pins cdx: negative, and @fq is the
+ * caller's to keep for good, never freed or reused -- QMan, or a portal's ring,
+ * may still name it (devman.c). The list forms leave such a queue in no list
+ * and do not free it. */
+int __must_check cdx_destroy_fq(struct qman_fq *fq);
+/* One of several queues taken out of service and released together: `fq` in,
+ * `rc` out, what cdx_destroy_fq() would have returned for it; the rest is the
+ * drain's own. */
+struct cdx_fq_drain {
+	struct qman_fq *fq;
+	int rc;
+	u8 state;
+	/* Dequeue it again: QMan found frames in it after all. */
+	bool vdq;
+	/* Its flags and state at the last look, to tell a stall. */
+	u32 seen_flags;
+	u8 seen_state;
+};
+/* cdx_destroy_fq() for @n queues at once: one drain, one wait for the portals
+ * and one bound for them all, so a teardown under RTNL costs one bound however
+ * many queues it takes. True when every one was released, none given
+ * included. The caller's contract: no queue of the batch may enqueue to
+ * another while it runs -- those settled go out of service ahead of those
+ * still settling, so a frame one sent to another could reach it out of
+ * service. A device's release stops its seal queues handing frames on first
+ * (cdx_wg_dev_del()). */
+bool cdx_destroy_fqs(struct cdx_fq_drain *d, unsigned int n);
 /* A parked, tail-dropping queue an entry enqueues to in order to drop what it
  * matches; see devman.c. The id, created on first use, under the control lock;
  * torn down at unload after the ports stop. */

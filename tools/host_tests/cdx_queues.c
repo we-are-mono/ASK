@@ -20,8 +20,19 @@
 #define QMAN_FQ_STATE_CHANGING 1
 #define QMAN_FQ_STATE_ORL 2
 #define QMAN_FQ_STATE_NE 4
-#define QMAN_VOLATILE_FLAG_WAIT 1
-#define QMAN_VOLATILE_FLAG_FINISH 2
+#define QMAN_FQ_STATE_VDQCR 8
+#define NSEC_PER_USEC 1000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define U8_MAX 0xff
+#define NSEC_PER_SEC 1000000000ULL
+#define div_u64(a, b) ((a) / (b))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define GFP_KERNEL 0
+#define kcalloc(n, s, g) calloc((n), (s))
+#define THIS_MODULE NULL
+#define pr_warn(...) do { } while (0)
+#define pr_err(...) do { } while (0)
+#define pr_err_ratelimited(...) do { } while (0)
 #define QM_VDQCR_NUMFRAMES_TILLEMPTY 1
 #define QM_DQRR_STAT_FD_VALID 0x10
 #define QM_DQRR_STAT_UNSCHEDULED 0x02
@@ -54,6 +65,8 @@
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+/* What the drain asks of a queue QMan refused to take out of service. */
+struct qm_mcr_queryfq_np { u32 frm_cnt; };
 enum qman_fq_state { qman_fq_state_oos, qman_fq_state_sched, qman_fq_state_retired };
 enum qman_cb_dqrr_result { qman_cb_dqrr_consume, qman_cb_dqrr_stop };
 enum qm_fd_format { qm_fd_contig, qm_fd_sg };
@@ -65,6 +78,9 @@ struct qman_poll_ctx;
 struct net_device { bool carrier; u32 speed; unsigned int mtu; };
 struct qman_fq {
     unsigned fqid; bool acquired, proc; enum qman_fq_state state; u32 flags;
+    /* Looks at its state still to come before an asynchronous retirement
+     * completes. */
+    unsigned pending;
     struct {
         enum qman_cb_dqrr_result (*dqrr)(struct qman_portal *, struct qman_fq *,
                                        const struct qm_dqrr_entry *, bool,
@@ -109,7 +125,7 @@ static struct dpa_iface_info iface;
 /* The registered ports the resizers walk: this one. */
 static struct dpa_iface_info *dpa_interface_info = &iface;
 static struct net_device netdev;
-static unsigned calls, fail, live, pending, syncs, drains, pauses;
+static unsigned calls, fail, live, syncs, drains, pauses;
 static bool fault(void);
 /* The congestion groups, both counting frames: 77 the forwarding queues', 78
  * the one for SEC's. Allocated, set up (with what), held by a lock. */
@@ -197,13 +213,15 @@ static enum qman_cb_dqrr_result rx_drain(struct qman_portal *portal,
     if (dq->stat & QM_DQRR_STAT_FD_VALID) dpa_fd_release(NULL, &dq->fd);
     return qman_cb_dqrr_consume;
 }
-static void kfree(struct dpa_fq *fq)
+static void kfree_fq(struct dpa_fq *fq)
 {
     assert(!fq->fq_base.acquired);
     for (unsigned i = 0; i < 2 * DPAA_FWD_TX_QUEUES; i++)
         assert(!proc_fqs[i] || proc_fqs[i]->state == qman_fq_state_oos);
     free(fq);
 }
+/* A queue's storage, checked; anything else, the drain's own state. */
+#define kfree(p) _Generic((p), struct dpa_fq *: kfree_fq, default: free)(p)
 static bool fault(void) { return ++calls == fail; }
 /* Which of the port's two sets a queue belongs to. */
 static bool sec_fq(const struct qman_fq *fq)
@@ -248,18 +266,34 @@ static void qman_fq_state(struct qman_fq *fq, enum qman_fq_state *state, u32 *fl
 {
     assert(fq->acquired);
     if (fq->flags & QMAN_FQ_STATE_CHANGING) {
-        if (!pending--) { fq->flags &= ~QMAN_FQ_STATE_CHANGING; fq->state = qman_fq_state_retired; }
+        if (!fq->pending--) { fq->flags &= ~QMAN_FQ_STATE_CHANGING; fq->state = qman_fq_state_retired; }
     }
-    *state = fq->state; *flags = fq->flags;
+    *state = fq->state;
+    if (flags)
+        *flags = fq->flags;
 }
-static int qman_retire_fq(struct qman_fq *fq, void *flags)
-{ (void)flags; assert(fq->acquired); fq->flags = QMAN_FQ_STATE_CHANGING | QMAN_FQ_STATE_NE; pending = 1; return 1; }
+/* Every command answered within the bound the teardown gives it. */
+static unsigned mc_timeouts;
+static int qman_retire_fq_timeout(struct qman_fq *fq, void *flags, unsigned timeout_us)
+{
+    (void)flags; assert(fq->acquired && timeout_us); mc_timeouts++;
+    fq->flags = QMAN_FQ_STATE_CHANGING | QMAN_FQ_STATE_NE; fq->pending = 1; return 1;
+}
+/* What the drain waits for between retirement and out of service: every
+ * portal past what it held. */
+static unsigned quiesces;
+static int qman_portals_quiesce(unsigned timeout_us) { assert(timeout_us); quiesces++; return 0; }
+static u64 now_ns;
+static u64 ktime_get_ns(void) { return now_ns; }
+static unsigned module_pins;
+static void __module_get(void *module) { (void)module; module_pins++; }
 static int qman_volatile_dequeue(struct qman_fq *fq, unsigned flags, unsigned vdqcr)
 {
     struct qman_portal portal = {0};
     unsigned frames = drains % 3;
 
-    assert(flags == (QMAN_VOLATILE_FLAG_WAIT | QMAN_VOLATILE_FLAG_FINISH));
+    /* The drain never has the SDK wait: it waits itself, bounded. */
+    assert(!flags);
     assert(vdqcr == QM_VDQCR_NUMFRAMES_TILLEMPTY);
     assert(fq->state == qman_fq_state_retired && (fq->flags & QMAN_FQ_STATE_NE));
     /* QMan invokes this callback even for an empty VDQCR completion. */
@@ -297,10 +331,21 @@ static int qman_volatile_dequeue(struct qman_fq *fq, unsigned flags, unsigned vd
     drains++;
     return 0;
 }
-static int qman_oos_fq(struct qman_fq *fq)
-{ assert(fq->state == qman_fq_state_retired && !fq->flags); fq->state = qman_fq_state_oos; return 0; }
+static int qman_oos_fq_timeout(struct qman_fq *fq, unsigned timeout_us)
+{
+    assert(fq->state == qman_fq_state_retired && !fq->flags && timeout_us);
+    fq->state = qman_fq_state_oos; return 0;
+}
+/* Never asked here: every out of service above is taken. */
+static int qman_query_fq_np_timeout(struct qman_fq *fq, struct qm_mcr_queryfq_np *np, unsigned t)
+{
+    (void)fq; (void)np; (void)t; assert(!"queried a queue QMan took out of service"); return -EIO;
+}
 static void synchronize_net(void) { syncs++; }
-static void usleep_range(unsigned min, unsigned max) { (void)min; (void)max; assert(++pauses < 1000); }
+static void usleep_range(unsigned min, unsigned max)
+{
+    (void)max; assert(++pauses < 1000); now_ns += min * NSEC_PER_USEC;
+}
 #include "cdx_queues.inc"
 int main(void)
 {
@@ -345,8 +390,10 @@ int main(void)
          * fixed 128 frames whatever the pool holds. */
         assert(groups[1].thres == IPSEC_EGRESS_FRAMES && IPSEC_EGRESS_FRAMES == 128 &&
                IPSEC_EGRESS_FRAMES < IPSEC_BUFCOUNT);
-        unsigned before = syncs;
-        destroy_fwd_tx_fqs(&iface);
+        unsigned before = syncs, quiesced = quiesces;
+        /* Both sets out of service together, behind one quiesce. */
+        assert(destroy_fwd_tx_fqs(&iface));
+        assert(quiesces == quiesced + 1);
         assert(!live && syncs == before + 1 && !any_group() && !iface.eth_info.fwd_cgr_speed);
         assert(cgr_releases == released + (n > 1) + (n > 3) + 2);
         for (unsigned i = 0; i < 2 * DPAA_FWD_TX_QUEUES; i++) assert(!proc_fqs[i]);
@@ -426,10 +473,10 @@ int main(void)
     iface.eth_info.fwd_tx_fqinfo[0].cb.ern(NULL, &iface.eth_info.fwd_tx_fqinfo[0], &ern);
     expected_fd = NULL;
     assert(released_frames == released_before + 1);
-    destroy_fwd_tx_fqs(&iface);
+    assert(destroy_fwd_tx_fqs(&iface));
     assert(!live && !any_group());
     struct dpa_fq *head = NULL;
-    unsigned before = syncs;
+    unsigned before = syncs, quiesced = quiesces;
     for (unsigned i = 0; i < 3; i++) {
         struct dpa_fq *fq = calloc(1, sizeof(*fq));
         assert(fq);
@@ -439,10 +486,12 @@ int main(void)
         fq->list.next = (struct list_head *)head; head = fq;
     }
     cdx_destroy_fq_list(&head);
-    assert(!head && !live && syncs == before + 1);
+    assert(!head && !live && syncs == before + 1 && quiesces == quiesced + 1);
     cdx_destroy_fq_list(&head);
     assert(syncs == before + 1);
     assert(drains && syncs && empty_completions && released_frames);
+    /* Every command bounded, and no queue left behind. */
+    assert(mc_timeouts && !module_pins);
     assert(returned_frames + 1 == released_frames);
     printf("CDX queues: %u partial-creation faults, %u frames released, %u empty completions; congestion groups, asynchronous retirement, drain and retry passed\n",
            2 * set, released_frames, empty_completions);

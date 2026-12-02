@@ -638,24 +638,44 @@ arrived and 16 KiB of handshakes (A436).
 Each floor can be overridden with an environment variable named beside it
 (`ASK_WIREGUARD_MIN_GBPS` here).
 
-`flowtable_wireguard_steer_teardown.py` takes a tunnel's steer out while
-another CPU's portal still holds frames of its queue (A442). A mark rule on
-input for the peer's outer packets holds the steer (A498) while the download
-carries on in software; each round first arms cdx's `wg_steer_mute` knob
-(`CDX_DEBUG_FLOWTABLE`), which at the next steer unlink masks the portal
-interrupt of a CPU other than the first and the unlink's own, for 20, 300 or
-1500 ms, a timer enabling it again whatever the teardown is doing then. Once
-the mute has ended the rule goes, and the steer must come back and carry the
-download again. The kernel log must gain no `QMan: no fq for dq`, no KASAN
-report and no host-command timeout; no steer queue may be made on an FQID
-released while the mask stood, which would take the held frames with no line
-in the log (the knob's `reused`); and at least one round must have muted a
-portal holding frames across a whole unlink (`held` entries,
-`unlinked_muted`). `tools/host_tests/wireguard_steer_teardown.py`
-drives the same teardown, and the faults the rig cannot arrange (a portal
-QMan stops answering, an enqueue ring it consumes late, a retirement whose
-last notification never comes), through the production cdx and SDK code
-against a modelled QMan.
+`flowtable_wireguard_steer_teardown.py` takes a tunnel's steer out while a
+CPU's portal still holds frames of its queue (A442). Each case starts cdx's
+`wg_steer_mute` knob (`CDX_DEBUG_FLOWTABLE`, `"MS CPU FQID"`) under the
+download's traffic: it masks that CPU's portal interrupt at once, for that
+steer queue, until MS after the steer's next unlink, a timer ending it whatever
+the teardown is doing then; cdx's control workqueue, which runs every steer
+teardown, is kept off that CPU meanwhile (its `cpumask` in sysfs), since a
+teardown run there would wait for the mask through its own commands. The case
+waits until the knob reads entries of the queue itself in the muted ring
+(`queued_now`, counted on that CPU), then takes the steer out inside the mask:
+`held`, a mark rule on input for the peer's outer packets (A498), the rule
+then removed and the steer back, with no steer queue made or released (the
+knob's `made`, `released`) and no hole rejected; `moved`, the WAN host's end
+sending from another port, so the tick takes the steer on the old tuple out
+and tears its queue down, the mask ending 1.5 s on; `left`, the same ending
+4.5 s on, past the teardown's 3 s bound, so the queue is left in service and
+the new steer takes a fresh FQID; `deleted`, `ip link del` of the tunnel, its
+release taking the steer and the seal queues down in one drain under RTNL;
+`unordered`, the same with `wg_rx_spread=0`, the mask on the steer's own CPU,
+the source stopped and then letting a few segments through, so the ring holds
+a few of the queue's entries with room to spare. Every case requires the
+queue's own entries in the muted ring as its unlink began (`queued`), the
+unlink off the masked CPU (`unlink_cpu`), a teardown that outlasted a mask
+ending inside its bound (`unlinked_muted` 0), no `QMan: no fq for dq`, no FQID
+released under the mask taken again (`reused`), no KASAN report and no
+host-command timeout; only `left` may leave a queue. The knob also records,
+unjudged, the queue's state as QMan had it at the unlink and at the unmask
+(`fq_unlink`, `fq_end`) and when its FQID went (`released_ms`); the case, which
+of the tick and the device's release took a device's steer. Without the fix,
+`held`, `left` and `deleted` failed on silicon; `moved` and `unordered` passed
+there before the teardown was kept off the masked CPU and the ring left room
+(issues/A442.md). Each run of `left` leaves one queue for good, cdx pinned
+with it. A case's cleanup ends a mask still standing (`"0"`). `tools/host_tests/wireguard_steer_teardown.py` drives
+the same teardowns, and the faults the rig cannot arrange (a portal QMan stops
+answering, an enqueue ring it consumes late, a retirement whose last
+notification never comes or whose answer comes late, one queue of a batch
+that never settles, an unload that may not leave a queue), through the
+production cdx and SDK code against a modelled QMan.
 
 `flowtable_jumbo.py` carries MTU 9000 on every hop: offloaded NAT TCP at
 8 Gbit/s each way and byte-exact 8972-byte UDP, a VLAN at 9000, a LAN at 9000

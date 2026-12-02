@@ -832,6 +832,7 @@ static int create_ipsec_fqs(struct dpa_ipsec_sainfo *ipsecsa_info, uint32_t sche
 	const cpumask_t *affine_cpus;
 	uint32_t fqids_base;
 	int to_sec_fq = 0;
+	bool left = false;
 	uint8_t sa_id_name[8]="";
 
 	//get cpu portal channel info
@@ -1018,7 +1019,8 @@ err_ret3:
 		/* No caller has received this SA, so no producer can submit to
 		 * it. Wait out asynchronous retirement before releasing the
 		 * embedded queues, shared descriptor or module reference. */
-		cdx_destroy_fq(fq);
+		if (cdx_destroy_fq(fq))
+			left = true;
 		ipsec_delfq_from_exceptionfq_list(fq->fqid,&ipsecinfo);
 	}
 	if (ipsecsa_info->sa_proc_entry) {
@@ -1026,6 +1028,10 @@ err_ret3:
 		kfree(ipsecsa_info->sa_proc_entry);
 		ipsecsa_info->sa_proc_entry = NULL;
 	}
+	/* A queue left in service still has its FQID and the shared
+	 * descriptor, and lives in the SA: all stay, the caller keeps the SA. */
+	if (left)
+		return -EBUSY;
 err_ret2:
 	/* Reached only after the qman_alloc_fqid_range above succeeded (the
 	 * alloc-failure path jumps straight to err_ret1); the range is released
@@ -1347,7 +1353,7 @@ int cdx_dpa_get_ipsec_pool_info(uint32_t *bpid, uint32_t *buf_size)
 void *cdx_dpa_ipsecsa_alloc(struct ipsec_info *info, uint32_t handle)
 {
 	struct dpa_ipsec_sainfo *sainfo;
-	int tag;
+	int tag, rc;
 
 	/* An SA can still own SEC work while its deferred deletion runs.
 	 * Keep the pool and callback text loaded until all its queues are
@@ -1374,10 +1380,15 @@ void *cdx_dpa_ipsecsa_alloc(struct ipsec_info *info, uint32_t handle)
 	sainfo->key_tag = tag;
 	refcount_set(&ipsec_key_tag_refs[tag], 1);
 	//create fqs in scheduled state
-	if (create_ipsec_fqs(sainfo, 1, handle)) {
+	rc = create_ipsec_fqs(sainfo, 1, handle);
+	if (rc) {
 		ipsec_put_key_tag(sainfo->key_tag);
-		kfree(sainfo);
-		module_put(THIS_MODULE);
+		/* A queue it made could not be taken out again: it lives in
+		 * the SA, which stays, with the module reference. */
+		if (rc != -EBUSY) {
+			kfree(sainfo);
+			module_put(THIS_MODULE);
+		}
 		return NULL;
 	}
 	return sainfo;
