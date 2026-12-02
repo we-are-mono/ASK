@@ -671,7 +671,10 @@ boot, 277-410 against 111-230, the split from before the hold (A508). The
 teardown needs no hold: it waits out every portal for every queue, as it must
 for an ordered one, whose spread over the portals a hold would undo. Four
 tunnels both ways still leave the KASAN image's downloads a few tens of Mbit/s
-against some 250 up, as before the hold (A502).
+against some 250 up, as before the hold (A502): its CPUs cannot seal and open
+at once at that rate. On the PERF image every shape splits evenly -- one
+tunnel 2.4/2.1-2.2 Gbit/s up/down, two 0.96-1.36/0.84-1.30, four
+0.43-0.60/0.58-0.66 a tunnel.
 
 An answer is good for three seconds (`CDX_WG_OUTER_TTL`) from when its walk
 read the facts, which bounds what it read beside the ruleset: the outer
