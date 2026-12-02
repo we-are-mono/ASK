@@ -1,15 +1,17 @@
-# Tell the OpenWrt fork a new ASK release is tagged, so its ask-release workflow
-# bumps the pin, publishes a snapshot and drafts the release notes (the release
-# itself waits for a human approval there).
+# Tell the downstream image repos a new ASK release is tagged, so each one's
+# ask-release workflow bumps its pin, builds a test image and drafts the release
+# (the stable release itself waits for a human approval there).
 #
-# Fires on every mono-* tag push, including a tag force-pushed to a new commit (the
-# OpenWrt side re-bumps; an unchanged tag is a no-op there). A release that does not
-# list the OpenWrt tree's kernel line in RELEASED_LINES is skipped on that side.
+# Fires on every mono-* tag push, including a tag force-pushed to a new commit.
+# Each receiver skips a release whose RELEASED_LINES does not name its kernel
+# line, so every tag goes to every target. One target failing does not stop the
+# others (fail-fast off).
 #
-# SETUP (one-time): repo secret OPENWRT_DISPATCH_TOKEN = a fine-grained token with
-# "Contents: read and write" on we-are-mono/openwrt only (repository_dispatch needs it).
+# SETUP (one-time): repo secret ASK_DISPATCH_TOKEN = a fine-grained token with
+# "Contents: read and write" on exactly the repos in the matrix below
+# (repository_dispatch needs it).
 
-name: Notify OpenWrt of a release
+name: Notify downstream of a release
 
 on:
   push:
@@ -22,13 +24,18 @@ permissions:
 jobs:
   dispatch:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: [openwrt, vyos]
     steps:
-      - name: Send repository_dispatch to we-are-mono/openwrt
+      - name: Send repository_dispatch to we-are-mono/${{ matrix.repo }}
         env:
-          GH_TOKEN: ${{ secrets.OPENWRT_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ secrets.ASK_DISPATCH_TOKEN }}
+          REPO: we-are-mono/${{ matrix.repo }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh api repos/we-are-mono/openwrt/dispatches \
+          gh api "repos/$REPO/dispatches" \
             -f event_type=ask-release -f "client_payload[tag]=$TAG"
-          echo "dispatched ask-release for $TAG"
+          echo "dispatched ask-release for $TAG to $REPO"
