@@ -36,6 +36,45 @@ def by_key(state):
     return {(f["in"], f["proto"], f["src"], f["dst"]): f for f in state["flows"]}
 
 
+def one_generation(state, wanted):
+    """Whether each connection among the `wanted` keys has both its directions
+    in hardware from one Linux generation, as far as the rows can tell.
+
+    A retired generation's entry keeps its key until its deletion reaches the
+    adapter, and refuses its successor's offer for that key meanwhile; Linux
+    offers that direction again only once its packets come back to software,
+    when the entry has gone. So the keys can all be present while one of them
+    is still the predecessor's, which is replaced a few seconds later: a wait
+    for readmission that counts keys returns too early. A row's cookie is the
+    address of its direction's tuple inside the generation's flow, so one
+    generation's two directions always lie the same distance apart, and a
+    mixed pair cannot. That distance is the booted kernel's, so it is learned
+    from the first state in which two connections agree on it, and a lone
+    connection is held to it from then on; before that, a lone connection
+    passes."""
+    rows = [f for key, f in by_key(state).items() if key in wanted]
+    arriving = {(f["proto"], f["src"], f["dst"]): f for f in rows}
+    distances, paired = set(), 0
+    for f in rows:
+        # The other direction arrives as this one leaves: from its
+        # translated destination, to its translated source.
+        other = arriving.get((f["proto"], f["new_dst"], f["new_src"]))
+        if other is not None and other is not f:
+            distances.add(abs(int(f["cookie"], 16) - int(other["cookie"], 16)))
+            paired += 1
+    if len(distances) > 1:
+        return False
+    if distances and paired >= 4:  # each connection's pair is seen from both rows
+        GENERATION_DISTANCE.setdefault("learned", next(iter(distances)))
+    learned = GENERATION_DISTANCE.get("learned")
+    return not distances or learned is None or distances == {learned}
+
+
+# How far apart one generation's two directions lie, for this session's kernel
+# (one_generation()).
+GENERATION_DISTANCE = {}
+
+
 def keys(r, ids):
     result = set()
     for ident in ids:
@@ -81,13 +120,23 @@ def counted(state):
     return state["entries"] == state["handle_refs"] == rows
 
 
+def moved(before, after):
+    """The levels and counters two states disagree on -- among them the
+    retirement causes (`link_invalidations`, `route_invalidations`, ...) that
+    say why a flow was installed again. A whole state is too long for an
+    assertion message, which pytest cuts short before these."""
+    return {key: (before[key], after[key]) for key in sorted(after)
+            if key in before and isinstance(after[key], (int, str)) and before[key] != after[key]}
+
+
 def unchanged(r, before, after, ids):
     healthy(after)
     old, new = by_key(before), by_key(after)
     for key in keys(r, ids):
-        assert new[key]["cookie"] == old[key]["cookie"], (key, before, after)
-        assert int(new[key]["packets"]) >= int(old[key]["packets"]), (key, before, after)
-        assert int(new[key]["bytes"]) >= int(old[key]["bytes"]), (key, before, after)
+        detail = {"key": key, "old": old[key], "new": new[key], "moved": moved(before, after)}
+        assert new[key]["cookie"] == old[key]["cookie"], ("installed again mid-window", detail)
+        assert int(new[key]["packets"]) >= int(old[key]["packets"]), ("packets went backwards", detail)
+        assert int(new[key]["bytes"]) >= int(old[key]["bytes"]), ("bytes went backwards", detail)
 
 
 async def delete_connection(r, ident):

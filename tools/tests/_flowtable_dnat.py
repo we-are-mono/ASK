@@ -5,7 +5,7 @@ import json
 import re
 
 import pytest
-from _flowtable_connections import by_key, consistent, healthy, peer
+from _flowtable_connections import by_key, consistent, healthy, one_generation, peer
 from _flowtable_policy import CONFIG, apply, candidate, stop
 from _flowtable_rig import (
     DPORT,
@@ -69,7 +69,7 @@ async def warm(r, clients, expected):
     for _ in range(10):
         await clients.batch([0, 1])
         state = await r.state()
-        if state["entries"] == len(expected) and consistent(state):
+        if state["entries"] == len(expected) and consistent(state) and one_generation(state, set(expected)):
             translation_rows(r, state, expected)
             return state
     pytest.fail(f"NAT admission did not converge: {state}")

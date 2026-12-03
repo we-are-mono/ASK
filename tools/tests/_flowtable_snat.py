@@ -7,7 +7,7 @@ import json
 import re
 import socket
 
-from _flowtable_connections import FLOWS, consistent, healthy, peer
+from _flowtable_connections import FLOWS, by_key, consistent, healthy, one_generation, peer
 from _flowtable_policy import CONFIG, apply, candidate, stop
 from _flowtable_rig import DPORT, WAN_IP, artifact_dir, command, console_command, drive, read
 from _flowtable_tcp import cpu, cpu_delta, software_tx
@@ -87,7 +87,8 @@ async def snat_warm(r, p, external, port, label):
         except BaseException:
             await path_counters(r, f"{label}-counters-failed")
             raise
-    state = await drive(r, send, lambda s: s["entries"] == 2 and consistent(s))
+    state = await drive(r, send, lambda s: s["entries"] == 2 and consistent(s)
+                        and one_generation(s, set(by_key(s))))
     snat_flows(r, state, external, port)
     r.record(label, state)
     return state
