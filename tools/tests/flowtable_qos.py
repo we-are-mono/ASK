@@ -56,6 +56,7 @@ from _mcast_windows import (MulticastRig, learn, members, mroute_row, stream, su
                             wire_interface)
 from _mroute_capacity import _daemon
 from _mroute_capture import multicast_mac
+from _scapy_live import live_iface
 
 
 # ---- the scheduler ---------------------------------------------------------
@@ -683,7 +684,7 @@ def _lan_mac_toward_this_host(r):
     from scapy.all import Ether, Raw, sendp
 
     sendp(Ether(src=r.lan_mac, dst=r.dut_wan_mac, type=0x88b5) / Raw(b"ASK-capture-path".ljust(46, b".")),
-          iface=r.wan_if, verbose=False)
+          iface=live_iface(r.wan_if), verbose=False)
 
 
 async def _leaked_to_wan(r, during, bpf, linger=2.0):
@@ -702,7 +703,7 @@ async def _leaked_to_wan(r, during, bpf, linger=2.0):
 
     await asyncio.to_thread(_lan_mac_toward_this_host, r)
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=r.wan_if, store=True, started_callback=ready.set, filter=bpf)
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), store=True, started_callback=ready.set, filter=bpf)
     sniffer.start()
     try:
         assert await asyncio.to_thread(ready.wait, 5), "the WAN capture did not start"
@@ -1736,7 +1737,7 @@ async def _remark_agrees(r, family):
 
     async def measured(port):
         ready = threading.Event()
-        sniffer = AsyncSniffer(iface=r.wan_if, store=True, started_callback=ready.set,
+        sniffer = AsyncSniffer(iface=live_iface(r.wan_if), store=True, started_callback=ready.set,
                                filter=f"udp and src host {source} and dst port {port}")
         sniffer.start()
         try:

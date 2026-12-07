@@ -31,6 +31,7 @@ from _flowtable_service import (
     wait_service,
 )
 from _flowtable_service_vlan import attempts, balanced, denied
+from _scapy_live import live_iface
 from _topology import LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF
 
 IDENTITY = 'ask-recovery-mcast'
@@ -172,7 +173,7 @@ def send(r, groups, window, count):
         frames.append(ethernet / network / UDP(sport=PORT, dport=PORT))
     # Bridge multicast tests inject Ethernet directly on the wire;
     # the orchestrator's own bridge snooping must not decide its delivery.
-    sock = conf.L2socket(iface=getattr(r, 'multicast_send_if', r.wan_if))
+    sock = conf.L2socket(iface=live_iface(getattr(r, 'multicast_send_if', r.wan_if)))
     try:
         for sequence in range(count):
             payload = b'ASKMCv1:' + struct.pack('!II', window, sequence) + b'x' * 496

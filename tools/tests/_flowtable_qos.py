@@ -26,6 +26,7 @@ from _flowtable_rig import (
     read,
 )
 from _flowtable_udp_wire import wire_checksum
+from _scapy_live import live_iface
 from _topology import TARGET_LAN_IF, TARGET_WAN_IF, lan_run_python
 from ask_orch.client import Agent
 from ask_orch.uart import Console
@@ -537,7 +538,7 @@ async def captured(r, send):
     from scapy.all import IP, UDP, AsyncSniffer
 
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=r.wan_if, store=True, started_callback=ready.set,
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), store=True, started_callback=ready.set,
                            filter=f"udp and src host {r.lan_ip} and dst port {DPORT}")
     sniffer.start()
     try:

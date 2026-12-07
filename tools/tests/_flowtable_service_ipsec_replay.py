@@ -27,6 +27,7 @@ from _flowtable_service_ipsec import (
     sec_counter,
 )
 from _ipsec_helpers import sa_add, sa_replay_state
+from _scapy_live import live_iface
 from _topology import TARGET_WAN_IF, lan_run
 
 # An AES-128 key followed by the four-byte salt RFC 4106 and 4543 take with it.
@@ -281,7 +282,7 @@ class Inbound:
             else:
                 parts = [packet]
             wire += [Ether(src=self.r.wan_mac, dst=self.r.dut_wan_mac) / part for part in parts]
-        await asyncio.to_thread(sendp, wire, iface=self.r.wan_if, inter=0.005, verbose=False)
+        await asyncio.to_thread(sendp, wire, iface=live_iface(self.r.wan_if), inter=0.005, verbose=False)
 
 
 def phase(name, frames, delivered_seqs, *, rejected=0):

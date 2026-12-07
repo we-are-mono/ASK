@@ -63,6 +63,7 @@ from _flowtable_ip_options import (STALE, FarEnd, _assert_left_to_linux, _carrie
                                    _with_options)
 from _flowtable_qos import policed
 from _gated_tcp import GatedTcp
+from _scapy_live import live_iface
 from _topology import LAN_IPV6, TARGET_LAN_IF, TARGET_WAN_IF, lan_run
 import _flowtable_rig as ft
 from _flowtable_rig import DPORT, Echo, SPORT, command, console_command, drive, read
@@ -673,7 +674,7 @@ async def test_upload_fragments_whole(pppoe_rig):
     count, size = 32, SESSION_MTU - 20
     before, counters_before = await r.state(), await fragmenter(r)
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=SERVER_IF, filter=f"pppoes and ip src {r.lan_ip}",
+    sniffer = AsyncSniffer(iface=live_iface(SERVER_IF), filter=f"pppoes and ip src {r.lan_ip}",
                            store=True, started_callback=ready.set)
     sniffer.start()
     r.echo.reply = False

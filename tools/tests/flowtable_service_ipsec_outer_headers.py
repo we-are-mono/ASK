@@ -32,6 +32,7 @@ from _flowtable_service_ipsec import (Transform)
 from _flowtable_service_ipsec_natt import (NATT, PORTS)
 from _flowtable_service_ipsec_replay import (Inbound, arrivals, delivered, dut_counters, lan_listener)
 from _ipsec_transport import (Ready, options_header)
+from _scapy_live import live_iface
 from _topology import TARGET_WAN_IF
 
 OUTER6 = Transform(outer6=True)
@@ -162,7 +163,8 @@ async def test_outer_header_reaches_sec(ipsec_service, request):
             seq += COUNT
             frames, ends = zip(*(outer(r, shape, sa.sealed(n)) for n in seqs))
             before, seen, dropped = await dut_counters(r), await delivered(r), await rx_dropped(r)
-            await asyncio.to_thread(sendp, list(frames), iface=r.wan_if, inter=0.01, verbose=False)
+            await asyncio.to_thread(sendp, list(frames), iface=live_iface(r.wan_if), inter=0.01,
+                                    verbose=False)
             got = await arrivals(r, sa.spi, seen, COUNT if ends[0] <= PARSE_REACH else 0)
             after = await dut_counters(r)
             record = {"case": case, "shape": name, "esp_ends": ends[0],

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from _flowtable_rig import (DPORT, SPORT, TABLE, WAN_IP, artifact_dir, command, drive,
                             flowtable_closing, read, tcp_closed_states)
+from _scapy_live import live_iface
 from _topology import TARGET_LAN_IF, TARGET_WAN_IF, lan_run_python
 from ask_orch.client import Agent
 from ask_orch.counters import kernel_tx_packets
@@ -207,7 +208,7 @@ async def capture_fin(r, conn):
     from scapy.all import IP, TCP, AsyncSniffer, wrpcap
     remote, port = getattr(r, "tcp_remote", (r.lan_ip, SPORT))
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=r.wan_if, store=True, started_callback=ready.set,
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), store=True, started_callback=ready.set,
                           filter=f"tcp and host {remote} and port {port} and port {DPORT}")
     sniffer.start()
     try:

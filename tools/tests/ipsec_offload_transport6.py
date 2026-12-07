@@ -51,6 +51,7 @@ from _ipsec_inbound_flow_offload import (sec_counter)
 from _ipsec_packet_offload_traffic import (decrypted_packets)
 from _ipsec_transport import (dut_counters, moved, numbered, options_header, received_on_dut, send,
                               sender as numbered_sender, transport_sa)
+from _scapy_live import live_iface
 
 PEER6 = "fc00:a8::1"
 PORT = 48994
@@ -150,7 +151,7 @@ class Steps(list):
 async def capture(r, ready_timeout=5, src=DUT_IPV6_WAN, dst=PEER6):
     from scapy.all import AsyncSniffer
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=wire_interface(r), store=True, started_callback=ready.set,
+    sniffer = AsyncSniffer(iface=live_iface(wire_interface(r)), store=True, started_callback=ready.set,
                            filter=f"ip6 and src host {src} and dst host {dst}")
     sniffer.start()
     assert await asyncio.to_thread(ready.wait, ready_timeout), "wire capture did not start"

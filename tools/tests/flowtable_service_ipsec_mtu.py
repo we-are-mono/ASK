@@ -50,6 +50,7 @@ from _flowtable_rig import (WAN_IP, command)
 from _flowtable_selective_neighbour import (keys, unchanged, warm)
 from _flowtable_service_ipsec import (INNER, Transform, flows_for, sec_counter)
 from _flowtable_service_ipsec_replay import (AEAD)
+from _scapy_live import live_iface
 
 # What esp4 puts around a transform's payload: the cipher's block, which it
 # aligns to 4 bytes, and the IV it sends; GCM is a stream cipher with a block
@@ -136,7 +137,7 @@ async def narrow_pmtu(r):
               / Raw(struct.pack("!II", r.ipsec.active["out"], 1)))
     frame = (Ether(src=r.wan_mac, dst=r.dut_wan_mac) / IP(src=WAN_IP, dst=r.ipsec.outer)
              / ICMP(type=3, code=4, nexthopmtu=PATH_MTU) / quoted)
-    await asyncio.to_thread(sendp, frame, iface=r.wan_if, verbose=False)
+    await asyncio.to_thread(sendp, frame, iface=live_iface(r.wan_if), verbose=False)
 
 
 NARROWING = {"path": narrow_route, "pmtu": narrow_pmtu}

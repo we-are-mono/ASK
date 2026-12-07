@@ -57,6 +57,7 @@ from _ipsec_offload_egress_device import (PEER, wan_outer)
 from _ipsec_packet_offload_traffic import (decrypted_packets)
 from _ipsec_transport import (dut_counters, moved, numbered, received_on_dut, send, sender as
                               numbered_sender, transport_sa)
+from _scapy_live import live_iface
 
 PORT = 48992
 FULL_PORT = 48993
@@ -221,7 +222,7 @@ async def test_offloaded_transport_sa_carries_full_size_frames(rig, policy_first
         fragments = await fragments_sent(r)
         # Everything the DUT sends the peer, as the wire carries it.
         ready = threading.Event()
-        sniffer = AsyncSniffer(iface=wire_interface(r), store=True, started_callback=ready.set,
+        sniffer = AsyncSniffer(iface=live_iface(wire_interface(r)), store=True, started_callback=ready.set,
                                filter=f"ip and src host {outer} and dst host {PEER}")
         sniffer.start()
         assert await asyncio.to_thread(ready.wait, 5), "wire capture did not start"

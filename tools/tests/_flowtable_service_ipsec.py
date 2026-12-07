@@ -35,6 +35,7 @@ from _flowtable_service_vlan import balanced, denied
 from _flowtable_tcp import software_tx
 from _flowtable_tunnel import Capture
 from _ipsec_inbound_flow_offload import AUTH, CIPHER, sec_counter
+from _scapy_live import live_iface
 from _topology import (DUT_IPV6_WAN, LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, WAN_IPV6, has_address,
                        lan_run_python)
 from ask_orch.client import Agent
@@ -546,7 +547,8 @@ async def plaintext_probe(r, p, label):
         frame = (Ether(src=r.wan_mac, dst=r.dut_wan_mac) / IP(src=INNER, dst=LAN_INNER) /
                  UDP(sport=DPORT, dport=FIRST) / Raw(marker))
         # L2 injection bypasses the peer's required outbound XFRM policy.
-        await asyncio.to_thread(sendp, frame, iface=r.wan_if, count=64, inter=0.01, verbose=False)
+        await asyncio.to_thread(sendp, frame, iface=live_iface(r.wan_if), count=64, inter=0.01,
+                                verbose=False)
         await asyncio.sleep(0.2)
         result = await p.rpc('wire_probe', changes={'action': 'status'})
         r.record(label, result)

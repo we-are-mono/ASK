@@ -18,6 +18,7 @@ from _mcast_helpers import (
     read_pcap_count,
     spawn_parallel_tcpdumps,
 )
+from _scapy_live import live_iface
 from _topology import (
     LAN_NIC,
     TARGET_LAN_IF,
@@ -359,7 +360,7 @@ def send_stream_from_vision(group: str, family: int, seconds: float,
     frame = (Ether(dst=mac) / layer / UDP(sport=MCAST_PORT, dport=MCAST_PORT)
              / Raw(b"x" * 512))
     total = int(seconds * pps)
-    sendp(frame, iface=iface, count=total, inter=1.0 / pps, verbose=False)
+    sendp(frame, iface=live_iface(iface), count=total, inter=1.0 / pps, verbose=False)
 
 
 def wan_source_address(family: int) -> str:

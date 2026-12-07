@@ -19,6 +19,7 @@ import pytest
 
 from _flowtable_rig import read
 from _flowtable_tcp import software_tx
+from _scapy_live import live_iface
 from _topology import LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, lan_run, lan_run_python
 from ask_orch.counters import kernel_tx_packets
 
@@ -136,6 +137,7 @@ class FarEnd:
         self.ready = threading.Event()
         self.ends = {}
         self.segment = segment
+        self.iface = iface
         self.sniffer = AsyncSniffer(iface=iface, filter=bpf, store=False, prn=self._seen,
                                     started_callback=self.ready.set)
 
@@ -146,6 +148,7 @@ class FarEnd:
             self.ends[(ipaddress.ip_address(destination), int(tcp.dport))] = (int(tcp.seq), int(tcp.ack))
 
     async def start(self):
+        live_iface(self.iface)
         self.sniffer.start()
         assert await asyncio.to_thread(self.ready.wait, 5), "the WAN capture did not start"
 

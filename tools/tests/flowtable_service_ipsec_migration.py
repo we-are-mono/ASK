@@ -18,6 +18,7 @@ from _flowtable_service_ipsec_replay import (
     peer_errors, xfrm_mib,
 )
 from _ipsec_helpers import iface_index, sa_add, sa_replay_state
+from _scapy_live import live_iface
 from _topology import TARGET_LAN_IF, TARGET_WAN_IF
 
 
@@ -100,7 +101,7 @@ async def probe(r, inbound, numbers, expected, *, destination=None):
         packet.src, packet.dst = r.ipsec.peer, destination or r.ipsec.outer
         del packet.chksum
         frames.append(Ether(src=r.wan_mac, dst=r.dut_wan_mac) / packet)
-    await asyncio.to_thread(sendp, frames, iface=r.wan_if, inter=0.005, verbose=False)
+    await asyncio.to_thread(sendp, frames, iface=live_iface(r.wan_if), inter=0.005, verbose=False)
     got = await arrivals(r, inbound.spi, seen, len(expected))
     assert got == Counter(expected), (numbers, expected, got)
 

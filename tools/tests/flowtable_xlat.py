@@ -39,6 +39,7 @@ import pytest
 import pytest_asyncio
 
 from _flowtable_rig import WAN_IP, command, read
+from _scapy_live import live_iface
 from _topology import (DUT_IPV6_LAN, LAN_IPV6, LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, WAN_IPV6,
                        lan_run, lan_run_python)
 from ask_orch.artifacts import artifact_dir
@@ -257,7 +258,7 @@ class Xlat:
 
     async def send(self, frames):
         from scapy.all import sendp
-        await asyncio.to_thread(sendp, frames, iface=self.r.wan_if, verbose=False, inter=0.02)
+        await asyncio.to_thread(sendp, frames, iface=live_iface(self.r.wan_if), verbose=False, inter=0.02)
 
     @asynccontextmanager
     async def capture(self, label: str):
@@ -265,7 +266,7 @@ class Xlat:
         once the block ends; also kept as a pcap artifact."""
         from scapy.all import AsyncSniffer, wrpcap
         ready = threading.Event()
-        sniffer = AsyncSniffer(iface=self.r.wan_if, store=True, started_callback=ready.set,
+        sniffer = AsyncSniffer(iface=live_iface(self.r.wan_if), store=True, started_callback=ready.set,
                                filter=f"ether src {self.r.dut_wan_mac} and tcp")
         sniffer.start()
         frames: list[bytes] = []

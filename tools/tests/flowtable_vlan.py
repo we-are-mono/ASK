@@ -25,6 +25,7 @@ from _flowtable_rig import (DPORT, SPORT, TABLE, WAN_IP, artifact_dir, assert_un
 from _flowtable_connections import counted
 from _flowtable_udp_wire import udp_wire_payload
 from _gated_tcp import GatedTcp
+from _scapy_live import live_iface
 from ask_orch.counters import kernel_tx_packets
 
 
@@ -162,7 +163,7 @@ iifname != "{r.dut_vlan_if}" counter drop
  }}
 }}''')
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=r.wan_if, store=True, started_callback=ready.set,
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), store=True, started_callback=ready.set,
                           filter=f"ether src {r.dut_wan_mac} or ether src {r.lan_mac}")
     reports, expected = {}, []
     sniffer.start()

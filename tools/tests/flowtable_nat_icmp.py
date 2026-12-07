@@ -25,6 +25,7 @@ from _flowtable_connections import FLOWS, peer
 from _flowtable_policy import CONFIG, apply, candidate, stop
 from _flowtable_rig import DPORT, WAN_IP, artifact_dir, command, console_command
 from _flowtable_snat import snat_flows, snat_warm
+from _scapy_live import live_iface
 from _topology import LAN_NIC, TARGET_WAN_IF
 from ask_orch.uart import Console
 
@@ -111,8 +112,8 @@ async def test_icmp_error_is_translated(connections, kind):
                                                    "marker": marker.hex(), "samples": 4,
                                                    "incoming_only": True})
                 try:
-                    await asyncio.to_thread(sendp, error, iface=r.wan_if, count=ERRORS, inter=0.02,
-                                            verbose=False)
+                    await asyncio.to_thread(sendp, error, iface=live_iface(r.wan_if), count=ERRORS,
+                                            inter=0.02, verbose=False)
                     await asyncio.sleep(0.3)
                     result = await p.rpc("wire_probe", changes={"action": "status"})
                 finally:

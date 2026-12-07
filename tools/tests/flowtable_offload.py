@@ -28,6 +28,7 @@ from ask_orch.counters import kernel_tx_packets
 from ask_orch.uart import Console
 from _topology import LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, kernel_rx_packets, lan_run_python
 from _flowtable_udp_wire import udp_wire_payload
+from _scapy_live import live_iface
 
 # Per-boot floor for the cumulative counters health checks compare against;
 # the rig fixture refreshes it for every test.
@@ -151,7 +152,7 @@ async def test_reference_and_lifecycle(rig):
     baseline = {flow["in"]: int(flow["packets"]) for flow in installed["flows"]}
     from scapy.all import AsyncSniffer, Ether, IP, UDP, wrpcap
     capture_ready = threading.Event()
-    sniffer = AsyncSniffer(iface=r.wan_if, filter=f"udp port {DPORT}", store=True,
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), filter=f"udp port {DPORT}", store=True,
                           started_callback=capture_ready.set)
     sniffer.start()
     try:
@@ -288,7 +289,7 @@ print(json.dumps(results))
     ready = threading.Event()
     # An IP/UDP filter can discard the malformed frames whose absence is being
     # tested. Match only Ethernet, then search their unique markers as raw bytes.
-    sniffer = AsyncSniffer(iface=r.wan_if, store=True, started_callback=ready.set,
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), store=True, started_callback=ready.set,
                           filter=f"ether src {r.dut_wan_mac} or ether src {r.lan_mac}",
                           timeout=60)
     controls, report = set(), {"installed": before}

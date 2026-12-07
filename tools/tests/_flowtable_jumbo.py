@@ -25,6 +25,7 @@ from _flowtable_connections import healthy
 from _flowtable_mtu import fragmenter
 from _flowtable_rig import DPORT, SPORT, TABLE, WAN_IP, artifact_dir, command, ct_listing, read
 from _flowtable_tcp import software_tx
+from _scapy_live import live_iface
 from _topology import LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, lan_run, lan_run_python
 from ask_orch.client import Agent
 from ask_orch.lifecycle import checked
@@ -463,7 +464,7 @@ async def wan_capture(r, label, source=None):
     from scapy.all import AsyncSniffer, wrpcap
     source = source or getattr(r, "wan_source", r.lan_ip)
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=r.wan_if, filter=f"ip src {source} and ip dst {WAN_IP}",
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), filter=f"ip src {source} and ip dst {WAN_IP}",
                            store=True, started_callback=ready.set)
     sniffer.start()
     frames = []

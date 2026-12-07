@@ -20,6 +20,7 @@ from _flowtable_service import (FIRST, OBSERVE_TABLE)
 from _flowtable_selective_neighbour import (warm)
 from _flowtable_service_ipsec import (INNER, LAN_INNER, Transform, Wire, flows_for, hardware)
 from _flowtable_service_ipsec_replay import (AEAD, esp, sa_state, xfrm_mib)
+from _scapy_live import live_iface
 
 
 @pytest.mark.parametrize("ipsec_service", [Transform(), AEAD["rfc4106-icv16"]],
@@ -163,7 +164,7 @@ async def test_ipsec_provenance_outbound_root(ipsec_service):
         # Match Ethernet, not plain `ip`: also catch a leaked internal VLAN.
         wire.filter = f"ether host {r.wan_mac}"
         async with wire:
-            await asyncio.to_thread(sendp, frames, iface=r.wan_if, inter=0.01, verbose=False)
+            await asyncio.to_thread(sendp, frames, iface=live_iface(r.wan_if), inter=0.01, verbose=False)
             await asyncio.sleep(2)
         packets = rdpcap(str(wire.path))
         controls = [packet for packet in packets if packet[Ether].src == r.wan_mac

@@ -20,6 +20,7 @@ from _flowtable_connections import (FLOWS, by_key, consistent, peer)
 from _flowtable_rig import (DPORT, SPORT, WAN_IP, command, read)
 from _flowtable_selective_neighbour import (hardware, keys, warm)
 from _flowtable_tcp import (connection, hardware_transfer, installed, software_tx, tcp_table)
+from _scapy_live import live_iface
 
 
 async def test_recovery(connections):
@@ -252,7 +253,8 @@ async def test_tcp_into_smaller_path(rig):
                      / IP(src=WAN_IP, dst=r.lan_ip, flags="DF")
                      / TCP(sport=DPORT, dport=SPORT, flags="A")
                      / Raw(b"M" * (SMALL_PATH - 39)))
-            answer = await asyncio.to_thread(srp1, probe, iface=r.wan_if, timeout=3, verbose=False)
+            answer = await asyncio.to_thread(srp1, probe, iface=live_iface(r.wan_if), timeout=3,
+                                             verbose=False)
             after, counters_after = await r.state(), await fragmenter(r)
             moved = {label: counters_after[label] - counters_before[label] for label in counters_before}
             r.record("mtu-tcp-oversized-df", {"answer": answer.summary() if answer else None,

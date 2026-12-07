@@ -22,6 +22,7 @@ from _mcast_e2e import (
     wan_source_address,
 )
 from _mcast_helpers import multicast_on
+from _scapy_live import live_iface
 from _topology import TARGET_WAN_IF, lan_run_python
 from ask_orch.counters import kernel_rx_packets
 from _mroute_capture import assert_results, multicast_mac, payload
@@ -171,7 +172,7 @@ def _send(config, count=COUNT):
     frames = [Ether(dst=multicast_mac(config["group"])) / layer /
               UDP(sport=PORT, dport=PORT) / Raw(payload(config["token"], i))
               for i in range(count)]
-    sendp(frames, iface=os.environ.get("ASK_WAN_INJECT_IF", ""),
+    sendp(frames, iface=live_iface(os.environ.get("ASK_WAN_INJECT_IF", "")),
           inter=1 / PPS, verbose=False)
 
 

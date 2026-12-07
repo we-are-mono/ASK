@@ -8,6 +8,7 @@ from _flowtable_rig import DPORT, WAN_IP
 from _flowtable_service import FIRST
 from _flowtable_service_ipsec import INNER, LAN_INNER
 from _flowtable_service_ipsec_replay import esp, sa_state
+from _scapy_live import live_iface
 from _topology import LAN_NIC, TARGET_WAN_IF
 
 SPI_B = 0xB2800001
@@ -36,7 +37,7 @@ async def inject(r, p, spi, marker, *, sport=DPORT, size=256, seq=100000, source
                                        "marker": marker.hex(), "samples": 2,
                                        "incoming_only": True})
     try:
-        await asyncio.to_thread(sendp, frames, iface=r.wan_if, inter=0.01, verbose=False)
+        await asyncio.to_thread(sendp, frames, iface=live_iface(r.wan_if), inter=0.01, verbose=False)
         await asyncio.sleep(2)
         wire = await p.rpc("wire_probe", changes={"action": "status"})
     finally:

@@ -81,6 +81,7 @@ from _flowtable_tunnel import (
     _tunnel_text,
 )
 from _ipsec_inbound_flow_offload import (crypto, sec_counter)
+from _scapy_live import live_iface
 
 pytestmark = [
     pytest.mark.requires("smcrouted"),
@@ -953,7 +954,7 @@ def _inject_stream(seconds, pps, port):
     frame = (Ether(dst=mac)
              / IP(src=orchestrator_source(), dst=GROUP, ttl=STREAM_TTL)
              / UDP(sport=port, dport=port) / Raw(b"x" * 512))
-    sendp(frame, iface=INJECT_IF, count=int(seconds * pps), inter=1.0 / pps,
+    sendp(frame, iface=live_iface(INJECT_IF), count=int(seconds * pps), inter=1.0 / pps,
           verbose=False)
 
 

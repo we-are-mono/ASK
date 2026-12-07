@@ -21,6 +21,7 @@ from _flowtable_rig import (
     read,
 )
 from _flowtable_tcp import software_tx
+from _scapy_live import live_iface
 from _topology import FULL_FRAME, LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, lan_run_python
 
 # A path below a full frame on either port, built by the cases that need one.
@@ -192,7 +193,7 @@ print(json.dumps({{"answers": answers}}))
 '''
     before, counters_before = await r.state(), await fragmenter(r)
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=r.wan_if, filter=f"ip src {r.lan_ip} and ip dst {WAN_IP}",
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), filter=f"ip src {r.lan_ip} and ip dst {WAN_IP}",
                            store=True, started_callback=ready.set)
     sniffer.start()
     r.echo.reply = False
@@ -326,7 +327,7 @@ print(json.dumps({{'sent': {count}}}))
 '''
     before, counters_before = await r.state(), await fragmenter(r)
     ready = threading.Event()
-    sniffer = AsyncSniffer(iface=r.wan_if, filter=f"ip src {r.lan_ip} and ip dst {WAN_IP}",
+    sniffer = AsyncSniffer(iface=live_iface(r.wan_if), filter=f"ip src {r.lan_ip} and ip dst {WAN_IP}",
                            store=True, started_callback=ready.set)
     sniffer.start()
     r.echo.reply = False

@@ -99,6 +99,7 @@ from _flowtable_pppoe import (
     _session_text,
 )
 from _flowtable_policy import (CONFIG, apply, stop)
+from _scapy_live import live_iface
 
 pytestmark = [
     pytest.mark.requires("pppd", "smcrouted"),
@@ -745,7 +746,7 @@ def _inject_streams(channels, seconds, pps):
             frame = frame / Dot1Q(vlan=IPTV_VID)
         frames.append(frame / IP(src=orchestrator_source(), dst=group, ttl=STREAM_TTL)
                       / UDP(sport=port, dport=port) / Raw(b"x" * 512))
-    sendp(frames * int(seconds * pps), iface=INJECT_IF,
+    sendp(frames * int(seconds * pps), iface=live_iface(INJECT_IF),
           inter=1.0 / (pps * len(frames)), verbose=False)
 
 

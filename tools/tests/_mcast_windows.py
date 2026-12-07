@@ -41,6 +41,7 @@ from _mroute_capture import MAGIC, multicast_mac, payload
 from _flowtable_rig import (artifact_dir, command, read, stop_boot_daemon)
 from _mcast_e2e import (dut_mac, wan_source_address)
 from _mroute_capacity import (_capture, _finish, _python)
+from _scapy_live import live_iface
 
 COUNT, PPS, PORT = 256, 320, 47420
 # A second stream of the same (S,G), for a case that needs two told apart by
@@ -149,7 +150,7 @@ def send_wire(configs: list[dict], iface: str) -> None:
     from scapy.all import sendp
     batches = [frames(config) for config in configs]
     interleaved = [f for batch in zip(*batches, strict=True) for f in batch]
-    sendp(interleaved, iface=iface, inter=1 / (PPS * len(configs)), verbose=False)
+    sendp(interleaved, iface=live_iface(iface), inter=1 / (PPS * len(configs)), verbose=False)
 
 
 async def send_lan(lan, configs: list[dict], iface: str = LAN_NIC) -> None:

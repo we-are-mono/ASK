@@ -17,6 +17,7 @@ import sys
 import uuid
 from _topology import lan_run_python
 from _mcast_wire_capture import multicast_mac, payload
+from _scapy_live import live_iface
 
 CAPTURE_SOURCE = Path(__file__).with_name("_mcast_wire_capture.py").read_text()
 
@@ -134,7 +135,7 @@ def send(frames_to_send: list, iface: str | None = None, pps: int = 200) -> None
     """Inject on the orchestrator's DUT-facing wire, at a rate the software
     path keeps up with so a loss is never the CPU's."""
     from scapy.all import conf
-    sock = conf.L2socket(iface=iface or os.environ.get("ASK_WAN_INJECT_IF", ""))
+    sock = conf.L2socket(iface=live_iface(iface or os.environ.get("ASK_WAN_INJECT_IF", "")))
     try:
         import time
         for frame in frames_to_send:

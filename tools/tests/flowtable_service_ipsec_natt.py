@@ -35,6 +35,7 @@ from _flowtable_rig import (command, read)
 from _flowtable_selective_neighbour import (warm)
 from _flowtable_service_ipsec import (INNER, Transform, flows_for, hardware, negative, plaintext_probe)
 from _flowtable_service_ipsec_replay import (sa_state)
+from _scapy_live import live_routes
 
 
 @pytest.mark.parametrize("ipsec_service", [NATT], ids=["dut4500-peer31000"], indirect=True)
@@ -58,6 +59,7 @@ async def test_non_esp_beside_offloaded_natt(ipsec_service):
         await warm(r, p, [0, 1, 2, 3], "natt-coexist-baseline", flows[:4])
         before, received = await r.state(), await udp_in()
         ike = b"\0\0\0\0" + secrets.token_bytes(8) + bytes(8) + b"\x21\x20\x22\x08" + bytes(8)
+        live_routes()
         send([IP(src=r.ipsec.peer, dst=r.ipsec.outer) / UDP(sport=peer_port, dport=dut) / Raw(data)
               for data in [b"\xff"] * 4 + [ike] * 4], verbose=False)
         await asyncio.sleep(1)
