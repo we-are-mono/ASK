@@ -6713,20 +6713,21 @@ static void test_batched_retirement(void)
     assert(ft_errors == errors + 1 && ft_installs - installs == ft_deletes - deletes);
 
     /* A deletion that finds the transaction held waits for none of it: it
-     * retires the generation instead, counted once however often Linux
-     * repeats it, and leaves a record naming its entry, holding the handle.
-     * The retirement work takes the entry out in its next run by that record,
-     * behind one barrier and without walking the table, and drops the record
-     * a repeat left once the entry is gone. Until then the stale entry's
-     * cookie refuses a new generation rather than being taken for it; once
-     * it is gone the new one is admitted. */
+     * retires the generation instead -- one Linux deletes while it is only
+     * closing, which no teardown has invalidated -- and leaves a record naming
+     * its entry, holding the handle, counted once for each deletion deferred,
+     * a repeat included. The retirement work takes the entry out in its next
+     * run by that record, behind one barrier and without walking the table,
+     * and drops the record a repeat left once the entry is gone. A new
+     * generation offered under the stale entry's cookie meanwhile is never
+     * taken for it: the stale one is retired, so it goes first. */
     {
         struct nf_flow_offload_handle gens[3] = { { .refs = 1 }, { .refs = 1 }, { .refs = 1 } };
         struct nf_flow_offload_handle next = { .refs = 1 };
         unsigned tries = transaction_tries, queued, rejected, records = nowait_allocations;
         unsigned checks;
         u64 deferrals = ft_destroy_deferrals;
-        struct cdx_ft_entry *stale;
+        struct cdx_ft_entry *stale, *reused;
 
         fixture();
         assert(!ft_retire_scan && !ft_deferred_destroys.first);
@@ -6752,28 +6753,100 @@ static void test_batched_retirement(void)
         assert(unlinks == unlinked && !owed && settles == before);
         assert(nowait_allocations == records + 1 && gens[1].refs == 3 && !ft_retire_scan);
         assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
-        assert(transaction_tries == tries + 2 && ft_destroy_deferrals == deferrals + 1);
+        assert(transaction_tries == tries + 2 && ft_destroy_deferrals == deferrals + 2);
         assert(ft_count == 3 && unlinks == unlinked);
         assert(nowait_allocations == records + 2 && gens[1].refs == 4 && !ft_retire_scan);
         transaction_busy = false;
-        /* The next generation of the same direction, under the same cookie. */
+        /* The next generation of the same direction, under the same cookie:
+         * told the deletion was done, Linux freed the flow, and a new one
+         * took its address. The entry the cookie finds is another
+         * generation's, retired, so it is dead: it goes first, proven out,
+         * and the offer is admitted at once rather than after the work's
+         * run. A late offer of the retired generation then meets the live
+         * successor under that cookie and is refused, the successor kept.
+         * The work's run finds the cookie naming a handle neither record
+         * holds, and drops both, unlinking nothing more. */
         cls.command = FLOW_CLS_REPLACE;
         cls.nf_handle = &next;
         rejected = ft_rejects;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+        reused = ft_find(&binding, cls.cookie);
+        assert(reused && ft_owner_is_handle(reused->owner, &next) && next.refs == 2);
+        assert(ft_rejects == rejected && ft_count == 3 && live_hw == 3);
+        assert(unlinks == unlinked + 1 && settles == before + 1 && !owed);
+        assert(gens[1].refs == 3 && !next.invalid && !ft_retire_scan);
+        cls.nf_handle = &gens[1];
         assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ESTALE);
-        assert(ft_rejects == rejected + 1 && ft_find(&binding, cls.cookie) == stale);
-        assert(next.refs == 1 && !next.invalid && ft_count == 3 && !ft_retire_scan);
+        assert(ft_rejects == rejected + 1 && ft_find(&binding, cls.cookie) == reused);
+        assert(ft_count == 3 && unlinks == unlinked + 1 && next.refs == 2 && !next.invalid);
         checks = handle_validity_checks;
         flush_work(&ft_retire_work);
         assert(!work_queued_retire && unlinks == unlinked + 1 && settles == before + 1 && !owed);
-        assert(!ft_find(&binding, cls.cookie) && ft_count == 2 && gens[1].refs == 1);
+        assert(ft_find(&binding, cls.cookie) == reused && ft_count == 3 && gens[1].refs == 1);
         assert(handle_validity_checks == checks && !ft_deferred_destroys.first);
-        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
-        assert(ft_owner_is_handle(ft_find(&binding, cls.cookie)->owner, &next) &&
-               next.refs == 2 && ft_count == 3);
         while (ft_entries.next != &ft_entries)
             assert(ft_remove(list_entry(ft_entries.next, struct cdx_ft_entry, list)) == 0);
         assert(gens[0].refs == 1 && gens[2].refs == 1 && next.refs == 1);
+        assert(!ft_count && !live_hw && !allocated && !ft_handle_refs && !ft_invalid);
+        assert(ft_errors == errors + 1);
+    }
+
+    /* A deletion deferred for a generation Linux tore down first: the
+     * teardown invalidated the handle before it sent the deletion (patch
+     * 142), so the deferral marks nothing, and is counted all the same. Its
+     * successor, offered for the same key under a cookie of its own before the
+     * retirement work runs, takes the key at once: the old direction is
+     * unlinked and proven out before the new one goes in, reporting its last
+     * delta through its own handle as it goes. The work's run then finds no
+     * entry by the record, unlinks nothing more and drops it. */
+    {
+        struct nf_flow_offload_handle torn = { .refs = 1 }, successor = { .refs = 1 };
+        unsigned records = nowait_allocations, checks;
+        u64 deferrals = ft_destroy_deferrals, rejected = ft_rejects;
+        u64 invalidations = ft_admission_invalidations;
+        struct cdx_ft_entry *stale, *taken;
+
+        fixture();
+        connection_rule(0);
+        cls.nf_handle = &torn;
+        assert(ft_replace(&binding, &cls) == 0);
+        stale = ft_find(&binding, cls.cookie);
+        stale->hw->stats = (struct cdx_ft_counters){ .packets = 7, .bytes = 700, .lastused = 990 };
+        assert(nf_flow_offload_handle_invalidate(&torn));
+        work_queued_retire = false;
+        transaction_busy = true;
+        cls.command = FLOW_CLS_DESTROY;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+        transaction_busy = false;
+        assert(ft_destroy_deferrals == deferrals + 1 && work_queued_retire && !ft_retire_scan);
+        assert(nowait_allocations == records + 1 && torn.refs == 3);
+        assert(ft_find(&binding, cls.cookie) == stale && ft_count == 1 && live_hw == 1);
+        cls.command = FLOW_CLS_REPLACE;
+        cls.nf_handle = &successor;
+        cls.cookie += 500;
+        before = settles; unlinked = unlinks;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+        taken = ft_find(&binding, cls.cookie);
+        assert(taken && ft_owner_is_handle(taken->owner, &successor) && successor.refs == 2);
+        assert(ft_count == 1 && live_hw == 1 && unlinks == unlinked + 1);
+        assert(settles == before + 1 && !owed && ft_rejects == rejected);
+        assert(!successor.invalid && ft_admission_invalidations == invalidations);
+        assert(torn.refs == 2 && torn.reports == 1 && torn.packets[0] == 7);
+        /* A late offer of the torn-down generation, under its own cookie,
+         * carries its invalid handle: refused, the successor untouched. */
+        cls.nf_handle = &torn;
+        cls.cookie -= 500;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+        cls.nf_handle = &successor;
+        cls.cookie += 500;
+        assert(ft_rejects == rejected + 1 && ft_count == 1 && live_hw == 1 && unlinks == unlinked + 1);
+        assert(ft_find(&binding, cls.cookie) == taken && ft_owner_is_handle(taken->owner, &successor));
+        assert(!successor.invalid && successor.refs == 2 && torn.refs == 2);
+        checks = handle_validity_checks;
+        flush_work(&ft_retire_work);
+        assert(!work_queued_retire && unlinks == unlinked + 1 && handle_validity_checks == checks);
+        assert(!ft_deferred_destroys.first && torn.refs == 1 && ft_find(&binding, cls.cookie) == taken);
+        assert(ft_remove(taken) == 0 && successor.refs == 1);
         assert(!ft_count && !live_hw && !allocated && !ft_handle_refs && !ft_invalid);
         assert(ft_errors == errors + 1);
     }
@@ -7435,9 +7508,49 @@ static void test_tunnel_arrival_retry(void)
             ft_retire_workfn(NULL);
             remove_all();
 
-            /* A hardware key another generation still holds: the one Linux
-             * tore down, whose removal has not run yet. */
+            /* A hardware key the generation Linux tore down still holds,
+             * its removal not yet run: the teardown invalidated it (patch
+             * 142), so the key goes to the offer at once, the old direction
+             * unlinked and proven out before the new one goes in, and nothing
+             * is retired or refused. */
             struct nf_flow_offload_handle old = { .refs = 1 };
+            arrival_fixture(ipv6, tunnel);
+            cls.nf_handle = &old; cls.cookie = 900;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+            cls.nf_handle = &handle; cls.cookie = 901; pk.src++;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+            cls.cookie = 902; pk.src--;
+            assert(nf_flow_offload_handle_invalidate(&old));
+            invalidations = ft_admission_invalidations;
+            u64 rejected = ft_rejects;
+            unsigned settled = settles;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+            assert(!handle.invalid && ft_admission_invalidations == invalidations);
+            assert(ft_rejects == rejected && settles == settled + 1 && !owed);
+            assert(ft_count == 2 && !ft_find(&binding, 900) && old.refs == 1);
+            assert(ft_owner_is_handle(ft_find(&binding, 902)->owner, &handle));
+            remove_all();
+
+            /* Nor does a full table refuse it: the slot that key held is the
+             * one the offer takes. */
+            old = (struct nf_flow_offload_handle){ .refs = 1 };
+            arrival_fixture(ipv6, tunnel);
+            cls.nf_handle = &old; cls.cookie = 900;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+            assert(nf_flow_offload_handle_invalidate(&old));
+            cls.nf_handle = &handle; cls.cookie = 902;
+            unsigned held = ft_count;
+            ft_count = CDX_FT_MAX_ENTRIES;
+            assert(ft_replace(&binding, &cls) == 0);
+            assert(ft_count == CDX_FT_MAX_ENTRIES && old.refs == 1 && !ft_find(&binding, 900));
+            ft_count = held;
+            remove_all();
+
+            /* A key a generation still valid holds keeps it: one key, one
+             * entry. Linux has not torn that generation down -- another
+             * connection's on the tuple, say, whose conntrack the GC has yet
+             * to find dying -- and it goes within a GC pass. */
+            old = (struct nf_flow_offload_handle){ .refs = 1 };
             arrival_fixture(ipv6, tunnel);
             cls.nf_handle = &old; cls.cookie = 900;
             assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
@@ -11806,7 +11919,8 @@ static void test_xlat_pairs(void)
 
 /* One hardware key, one entry: a Netfilter flow and a translated direction
  * on the same port and tuple refuse each other in either order, and a key an
- * entry whose owner is retired still holds goes to the newcomer. */
+ * entry whose owner is retired still holds goes to the newcomer, in either
+ * order too. */
 static void test_xlat_collision(void)
 {
     struct cdx_ft_entry *nf;
@@ -11835,13 +11949,27 @@ static void test_xlat_collision(void)
     assert(ft_remove(nf) == 0);
     assert(xlat_admitted());
     assert(ft_replace(&binding, &cls) == -EEXIST && ft_count == 2);
+    /* A retired translated entry's key goes to a Netfilter offer before its
+     * retirement has run, unlinked and proven out first; the session's other
+     * direction leaves with the walk, and the session is said expired once
+     * both have. */
+    {
+        unsigned settled = settles;
+
+        ft_owner_invalidate(xlat_entry(1)->owner, &ft_link_invalidations);
+        assert(ft_replace(&binding, &cls) == 0 && ft_count == 2 && settles == settled + 1);
+        assert(!xlat_entry(0) && xlat_entry(1) && ft_xlat_count == 1 && xlat_expired_calls == 1);
+        nf = ft_find(&binding, cls.cookie);
+        assert(nf && ft_owner_valid(nf->owner));
+        ft_retire_workfn(NULL);
+        assert(ft_count == 1 && !ft_xlat_count && xlat_expired_calls == 2);
+        assert(ft_find(&binding, cls.cookie) == nf);
+    }
     /* A retired Netfilter entry's key goes to a translated offer. */
-    xlat_withdrawn();
-    assert(ft_replace(&binding, &cls) == 0 && ft_count == 1);
     handle.invalid = true;
     assert(xlat_admitted() && ft_count == 2 && !ft_find(&binding, cls.cookie));
-    /* Only the collision refused first was ever said expired. */
-    assert(handle.refs == 1 && xlat_expired_calls == 1);
+    /* Said expired: the collision refused first, and the session retired. */
+    assert(handle.refs == 1 && xlat_expired_calls == 2);
     xlat_withdrawn();
     assert(ask_xlat_unregister(&xlat_ops) == 0);
     assert(!allocated && !ft_count);

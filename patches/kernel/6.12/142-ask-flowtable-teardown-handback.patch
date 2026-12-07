@@ -37,24 +37,41 @@ back 30 - 30 = 0 seconds: it expired at once, the next datagram opened another
 connection, and everything counted on the first went with it. Take the
 flowtable's timeout off only for a flow that expired.
 
-Upstream fixes both defects: the first in d2d31ea8cd80 ("netfilter:
-conntrack: fix erronous removal of offload bit"), the second in fdbaf5163331
-("netfilter: flowtable: add CLOSING state"). Neither applies here.
-d2d31ea8cd80 repairs 03428ca5cee9 ("netfilter: conntrack: rework offload
-nf_conn timeout extension logic"), which this tree predates and which moved
-the IPS_OFFLOAD clear inside flow_offload_fixup_ct(); fdbaf5163331 brings a
-CLOSING state for TCP that this tree does not take. This is the same guard and
-the same expiry test applied to the older shape, so a kernel bump past
-d2d31ea8cd80 (6.15; fdbaf5163331 is in 6.14) drops this patch rather than
-conflicting.
+The first teardown also invalidates the flow's hardware handle, before
+IPS_OFFLOAD leaves the conntrack. Only the bit's going lets a new flow take
+the conntrack, so a successor generation exists only once its predecessor is
+invalid. A driver keys its hardware on less than the flowtable's tuple -- the
+physical ingress port and the addresses, not the device the flow was cached
+on -- so a flow cached anew on another device, after a port joins the table
+say, meets its predecessor's entry for the same key. Still valid while its
+deletion waited for the next GC pass or a deferred retirement, the
+predecessor could not be told from a live claimant, and the driver refused
+the successor's direction until the deletion landed, leaving it in software
+for seconds. Invalid, the predecessor lets its key go at once, and a late
+offer of it is refused rather than taking the key from its successor. The
+invalidation is one fully ordered atomic exchange, safe from the packet path,
+the collector and every sweep alike.
+
+Upstream runs the timeout fixup once per flow (d2d31ea8cd80, "netfilter:
+conntrack: fix erronous removal of offload bit"), and takes the flowtable's
+timeout off only for a flow that expired (fdbaf5163331, "netfilter: flowtable:
+add CLOSING state"), but still clears IPS_OFFLOAD on every call, and has no
+handle to invalidate. Neither commit applies here. d2d31ea8cd80 repairs
+03428ca5cee9 ("netfilter: conntrack: rework offload nf_conn timeout extension
+logic"), which this tree predates and which moved the IPS_OFFLOAD clear inside
+flow_offload_fixup_ct(); fdbaf5163331 brings a CLOSING state for TCP that this
+tree does not take. This is the same guard and the same expiry test applied to
+the older shape, with the clear and the invalidation under the guard as well,
+so a kernel bump past d2d31ea8cd80 (6.15; fdbaf5163331 is in 6.14) takes the
+newer line's version of this patch rather than dropping it.
 
 Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
- net/netfilter/nf_flow_table_core.c | 47 +++++++++++++++++++++++-------
- 1 file changed, 36 insertions(+), 11 deletions(-)
+ net/netfilter/nf_flow_table_core.c | 60 ++++++++++++++++++++++++------
+ 1 file changed, 49 insertions(+), 11 deletions(-)
 
 diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
-index c53900e58bc60..8e0b021917362 100644
+index c53900e58bc6..031b5e0a1351 100644
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
 @@ -341,10 +341,17 @@ static void flow_offload_fixup_tcp(struct ip_ct_tcp *tcp)
@@ -63,12 +80,12 @@ index c53900e58bc60..8e0b021917362 100644
  
 -static void flow_offload_fixup_ct(struct nf_conn *ct)
 +static inline bool nf_flow_has_expired(const struct flow_offload *flow)
- {
++{
 +	return nf_flow_timeout_delta(flow->timeout) <= 0;
 +}
 +
 +static void flow_offload_fixup_ct(struct flow_offload *flow)
-+{
+ {
 +	struct nf_conn *ct = flow->ct;
  	struct net *net = nf_ct_net(ct);
  	int l4num = nf_ct_protonum(ct);
@@ -124,7 +141,7 @@ index c53900e58bc60..8e0b021917362 100644
  static void flow_offload_del(struct nf_flowtable *flow_table,
  			     struct flow_offload *flow)
  {
-@@ -535,9 +551,18 @@ static void flow_offload_del(struct nf_flowtable *flow_table,
+@@ -535,9 +551,31 @@ static void flow_offload_del(struct nf_flowtable *flow_table,
  
  void flow_offload_teardown(struct flow_offload *flow)
  {
@@ -138,8 +155,21 @@ index c53900e58bc60..8e0b021917362 100644
 +	 * of the only refresh it can get: nf_flow_table_extend_ct_timeout()
 +	 * skips conntracks without IPS_OFFLOAD, and the new flow is forwarded in
 +	 * hardware, so no packet reaches the software path to set the bit again.
++	 *
++	 * The flow's hardware handle goes invalid first, before IPS_OFFLOAD
++	 * leaves the conntrack. Only that bit's going lets a new flow take the
++	 * conntrack (nft_flow_offload_eval()), so a new generation then exists
++	 * only once its predecessor is invalid, and a driver meeting the
++	 * predecessor's hardware key on the successor's offer -- its deletion
++	 * not yet run, or answered and deferred -- can tell the two apart: the
++	 * old one lets the key go, and a late offer of the old one is refused
++	 * rather than taking the key from the new. The invalidation is a fully
++	 * ordered exchange, so whoever finds the bit clear finds the handle
++	 * invalid, and it takes no lock: this runs from the packet path, the
++	 * GC and every sweep.
 +	 */
 +	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags)) {
++		nf_flow_offload_handle_invalidate(flow->hw_handle);
 +		clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
 +		flow_offload_fixup_ct(flow);
 +	}

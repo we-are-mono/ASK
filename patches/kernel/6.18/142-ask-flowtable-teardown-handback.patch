@@ -35,16 +35,31 @@ add CLOSING state"), but still clears IPS_OFFLOAD on every call: a cleanup
 sweep over the retiring flow's device takes the bit from the live flow's
 conntrack as before. Move the clear under the same guard.
 
+The first teardown also invalidates the flow's hardware handle, before
+IPS_OFFLOAD leaves the conntrack. Only the bit's going lets a new flow take
+the conntrack, so a successor generation exists only once its predecessor is
+invalid. A driver keys its hardware on less than the flowtable's tuple -- the
+physical ingress port and the addresses, not the device the flow was cached
+on -- so a flow cached anew on another device, after a port joins the table
+say, meets its predecessor's entry for the same key. Still valid while its
+deletion waited for the next GC pass or a deferred retirement, the
+predecessor could not be told from a live claimant, and the driver refused
+the successor's direction until the deletion landed, leaving it in software
+for seconds. Invalid, the predecessor lets its key go at once, and a late
+offer of it is refused rather than taking the key from its successor. The
+invalidation is one fully ordered atomic exchange, safe from the packet path,
+the collector and every sweep alike.
+
 Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
- net/netfilter/nf_flow_table_core.c | 13 +++++++++++--
- 1 file changed, 11 insertions(+), 2 deletions(-)
+ net/netfilter/nf_flow_table_core.c | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
 
 diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
-index 15d6c788e3362..f66ca472b355f 100644
+index 15d6c788e336..9fd3b2070511 100644
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
-@@ -576,9 +576,18 @@ static void flow_offload_del(struct nf_flowtable *flow_table,
+@@ -576,9 +576,31 @@ static void flow_offload_del(struct nf_flowtable *flow_table,
  
  void flow_offload_teardown(struct flow_offload *flow)
  {
@@ -57,8 +72,21 @@ index 15d6c788e3362..f66ca472b355f 100644
 +	 * of the only refresh it can get: nf_flow_table_extend_ct_timeout()
 +	 * skips conntracks without IPS_OFFLOAD, and the new flow is forwarded in
 +	 * hardware, so no packet reaches the software path to set the bit again.
++	 *
++	 * The flow's hardware handle goes invalid first, before IPS_OFFLOAD
++	 * leaves the conntrack. Only that bit's going lets a new flow take the
++	 * conntrack (nft_flow_offload_eval()), so a new generation then exists
++	 * only once its predecessor is invalid, and a driver meeting the
++	 * predecessor's hardware key on the successor's offer -- its deletion
++	 * not yet run, or answered and deferred -- can tell the two apart: the
++	 * old one lets the key go, and a late offer of the old one is refused
++	 * rather than taking the key from the new. The invalidation is a fully
++	 * ordered exchange, so whoever finds the bit clear finds the handle
++	 * invalid, and it takes no lock: this runs from the packet path, the
++	 * GC and every sweep.
 +	 */
 +	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags)) {
++		nf_flow_offload_handle_invalidate(flow->hw_handle);
 +		clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
  		flow_offload_fixup_ct(flow);
 +	}

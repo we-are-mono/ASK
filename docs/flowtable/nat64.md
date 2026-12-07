@@ -328,8 +328,9 @@ A translated pair gets one owner shared by its two directions
 * **A key collision** refuses in both orders, through `ft_key_holder()`:
   - a live Netfilter entry refuses a translated offer;
   - a live translated entry refuses a Netfilter offer (`-EEXIST`);
-  - a key whose holder's owner is retired goes to the translated newcomer at
-    once.
+  - a key whose holder's owner is retired goes to the newcomer at once, in
+    either order: unlinked before the newcomer is admitted, the barrier proven
+    first.
 * **`account(dir, …)`** only notes that a direction moved: the translator
   counts its sessions by their timers.
 * **Marks after publication.** After publishing, the admission rechecks both

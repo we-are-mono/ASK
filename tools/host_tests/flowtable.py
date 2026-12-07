@@ -360,7 +360,10 @@ def test_teardown_hands_back_the_timeout(tmp_path):
     once, with its protocol's timeout for the state it is in: whole for a
     flow torn down while it still carried traffic, and less the flowtable's
     own timeout only for one that expired idle. An unanswered UDP conntrack
-    handed back live does not expire on the spot."""
+    handed back live does not expire on the spot. The first teardown
+    invalidates the flow's hardware handle while the conntrack still carries
+    IPS_OFFLOAD, so no successor can take the conntrack before its predecessor
+    is invalid."""
     kernel = kernel_source()
     core = (kernel / "net/netfilter/nf_flow_table_core.c").read_text()
     table = (kernel / "include/net/netfilter/nf_flow_table.h").read_text()

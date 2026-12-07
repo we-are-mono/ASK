@@ -903,8 +903,9 @@ static bool ft_xlat_admissible(void)
  * is retired goes now, its retirement merely not yet run -- the previous
  * generation of the same session among them, which a re-offer meets first --
  * and one held for a live owner refuses the session. A Netfilter offer meets
- * a translated key the same way (ft_replace()). What this unlinks, the
- * worker's run settles. Under the transaction. */
+ * a held key the same way, a translated one's included (ft_replace()). An
+ * unlink that fails latches the backend, which then admits nothing. What this
+ * unlinks, the worker's run settles. Under the transaction. */
 static int ft_xlat_keys_free(const struct ask_xlat_flow *flow, const struct cdx_ft_rule *rule)
 {
 	struct cdx_ft_entry *holder;

@@ -318,13 +318,17 @@ struct ft_deferred_destroy {
 static struct llist_node *ft_deferred_backlog;
 static LLIST_HEAD(ft_deferred_destroys);
 
+/* Counted once for each deletion deferred, not by the mark: Linux's teardown
+ * marks the handle before it sends a deletion (patch 142), so the mark here is
+ * only ever a closing flow's -- a deletion 6.14 and later send while the flow
+ * is not yet torn down -- and counting it would count almost nothing. */
 static void ft_destroy_defer(const struct cdx_ft_binding *binding,
 			     const struct flow_cls_offload *cls)
 {
 	struct ft_deferred_destroy *deferred;
 
-	if (nf_flow_offload_handle_invalidate(cls->nf_handle))
-		atomic64_inc(&ft_destroy_deferrals);
+	atomic64_inc(&ft_destroy_deferrals);
+	nf_flow_offload_handle_invalidate(cls->nf_handle);
 	deferred = kmalloc(sizeof(*deferred), GFP_NOWAIT | __GFP_NOWARN);
 	if (deferred) {
 		deferred->binding = binding;
@@ -2861,8 +2865,9 @@ static u32 ft_key_hash(const struct cdx_ft_rule *rule)
 /* The entry, of whichever source, holding the hardware key @rule would take:
  * the classifier keys on the physical ingress port and the tuple alone, so a
  * second entry with the same key would shadow the first, never sit beside it.
- * Every source refuses on it, which is what refuses a collision between a
- * Netfilter flow and a translated direction in either order. */
+ * Every source refuses on one whose owner is live, which is what refuses a
+ * collision between a Netfilter flow and a translated direction in either
+ * order, and takes out one whose owner is retired before it admits. */
 struct cdx_ft_entry *ft_key_holder(const struct cdx_ft_rule *rule)
 {
 	struct cdx_ft_entry *other;
@@ -2965,16 +2970,31 @@ bool ft_install_current(const struct cdx_ft_entry *entry)
 
 static int ft_replace(struct cdx_ft_binding *binding, struct flow_cls_offload *cls)
 {
-	struct cdx_ft_entry *entry = ft_find(binding, cls->cookie);
+	struct cdx_ft_entry *entry = ft_find(binding, cls->cookie), *holder;
 	struct cdx_ft_rule rule;
 	u64 ipsec_genid = atomic64_read_acquire(&ft_ipsec_genid);
 	union nf_inet_addr next_hop;
 	int rc;
 
 	/* A delayed request must never replace a different flow generation
-	 * merely because its opaque directional cookie has the same value. */
-	if (entry && !ft_owner_is_handle(entry->owner, cls->nf_handle))
-		return ask_refuse(-ESTALE);
+	 * merely because its opaque directional cookie has the same value: an
+	 * entry under the cookie whose owner is still valid keeps it. A cookie
+	 * is reused only once its flow is freed, though, and a flow is freed
+	 * only torn down, which invalidated its handle (patch 142): an entry
+	 * of another generation whose owner is retired is dead, its retirement
+	 * merely not yet run -- a deletion Linux was told is done, deferred --
+	 * and goes now, proven out, rather than refuse the generation that
+	 * reused its cookie, which nothing may offer again. A deferred record
+	 * naming it holds its handle, so it cannot mistake the new entry for
+	 * it. */
+	if (entry && !ft_owner_is_handle(entry->owner, cls->nf_handle)) {
+		if (ft_owner_valid(entry->owner))
+			return ask_refuse(-ESTALE);
+		rc = ft_remove(entry);
+		if (rc)
+			return ask_refuse(rc);
+		entry = NULL;
+	}
 	/* An invalid generation is refused by the parse below. */
 	ft_offer_current(cls);
 	rc = ft_parse(binding, cls, &rule, &next_hop);
@@ -3006,8 +3026,28 @@ static int ft_replace(struct cdx_ft_binding *binding, struct flow_cls_offload *c
 		if (rc)
 			return ask_refuse(rc);
 	}
-	if (ft_key_holder(&rule))
-		return ask_refuse(-EEXIST);
+	/* One key, one entry. A holder whose owner is retired is on its way
+	 * out, its retirement merely not yet run, and goes now, proven out of
+	 * the classifier before this one goes in: above all the previous
+	 * generation of this connection, which Linux's teardown invalidated
+	 * before the conntrack could pass to this one (patch 142), and whose
+	 * deletion -- the next GC pass, the delete workqueue, a deferred
+	 * deletion's retirement run -- would otherwise keep this direction in
+	 * software until it landed. A holder whose owner still wants the key
+	 * keeps it: a translated session, another connection on the tuple
+	 * Linux has not torn down yet, or this generation under another
+	 * cookie. That is also what keeps a late offer of a generation from
+	 * taking its successor's key -- the late one is invalid, and the parse
+	 * above has refused it. A Netfilter offer and a translated one meet a
+	 * holder the same way (ft_xlat_keys_free()). */
+	holder = ft_key_holder(&rule);
+	if (holder) {
+		if (ft_owner_valid(holder->owner))
+			return ask_refuse(-EEXIST);
+		rc = ft_remove(holder);
+		if (rc)
+			return ask_refuse(rc);
+	}
 	if (ft_count >= CDX_FT_MAX_ENTRIES)
 		return ask_refuse(-ENOSPC);
 	if (ft_fault(1))
@@ -3441,16 +3481,18 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 	 * conntrack flush queues one for every flow. Each waiting for the
 	 * transaction put hundreds of workers to sleep behind whatever held
 	 * it (A327). A deletion that finds it held retires the generation
-	 * instead, as a dependency change does: the handle is marked, the
-	 * retirement worker takes the entry out in its next batch, and until
-	 * then the entry's cookie refuses a new generation (-ESTALE) rather
-	 * than being taken for it. The entry forwards until that batch, as it
-	 * did while a deletion waited here for the transaction; what changes
-	 * is only that Linux, told the deletion is done, may release its flow
-	 * first -- the entry's handle keeps the conntrack, so the batch still
-	 * reports what the entry counted -- and a new connection on the same
-	 * tuple meets the old entry until the batch, for no longer than the
-	 * wait was, its packets counted to the old conntrack meanwhile. */
+	 * instead, as a dependency change does: the handle is marked -- by
+	 * Linux's teardown already, unless the flow is only closing -- and the
+	 * retirement worker takes the entry out in its next batch. A new
+	 * generation offered meanwhile under its cookie or for its key is
+	 * never taken for it, and takes it out first (ft_replace()). The entry
+	 * forwards until either, as it did while a deletion waited here for
+	 * the transaction; what changes is only that Linux, told the deletion
+	 * is done, may release its flow first -- the entry's handle keeps the
+	 * conntrack, so the batch still reports what the entry counted -- and a
+	 * new connection on the same tuple meets the old entry until then, for
+	 * no longer than the wait was, its packets counted to the old conntrack
+	 * meanwhile. */
 	if (cls->command == FLOW_CLS_DESTROY && !cdx_ft_trybegin()) {
 		ft_destroy_defer(binding, cls);
 		return 0;
@@ -3494,8 +3536,10 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 			 * direction software keeps offering would otherwise take
 			 * RTNL and walk its path every second until a slot frees.
 			 * One nothing offers again goes on to admission, where a
-			 * key its previous generation still holds retires it
-			 * before capacity refuses it. */
+			 * key its torn-down previous generation still holds is
+			 * taken back first, freeing the slot it takes, and one a
+			 * live generation holds retires it before capacity
+			 * refuses it. */
 			rc = ask_refuse(-ENOSPC);
 		} else if (binding->parked) {
 			/* Declined without touching the flow: its handle stays
@@ -3528,11 +3572,14 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 			 * sibling would otherwise hold the generation from
 			 * hardware alone.
 			 *
-			 * A hardware key another generation of the connection
-			 * still holds, where nothing offers the direction again:
-			 * Linux queues the old generation's removal on another
-			 * workqueue than this offer, and it is gone within a GC
-			 * pass. Where software re-offers it, that suffices.
+			 * A hardware key a live generation still holds, where
+			 * nothing offers the direction again: one Linux has not
+			 * torn down yet -- another connection on the tuple whose
+			 * conntrack is dying, say -- which the GC tears down, and
+			 * queues its removal, within a pass. One Linux tore down
+			 * never refuses: its key goes to this offer
+			 * (ft_replace()). Where software re-offers the direction,
+			 * its next offer suffices.
 			 *
 			 * Capacity is not retried this way: the readmission would
 			 * compete for the same full table, and the direction that

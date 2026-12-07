@@ -125,9 +125,9 @@ fast path sees only the outer packet, which its tuple parser does not accept;
 the inner packet the tunnel device delivers arrives on a device the tuple does
 not name. Only the egress half's software traffic re-offers the flow, and that
 stops the moment the egress half is in hardware. So a refusal of the ingress
-half that clears by itself -- a lost RTNL, a hardware key still held by the
-connection's previous generation -- retires the whole generation, and native GC
-and the next packet readmit both halves, where a direction the fast path
+half that clears by itself -- a lost RTNL, a hardware key a live generation
+Linux has not torn down yet still holds -- retires the whole generation, and
+native GC and the next packet readmit both halves, where a direction the fast path
 forwards would simply wait for its next offer
 ([architecture](architecture.md#references-and-directional-resources)).
 

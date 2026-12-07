@@ -41,11 +41,10 @@ def one_generation(state, wanted):
     in hardware from one Linux generation, as far as the rows can tell.
 
     A retired generation's entry keeps its key until its deletion reaches the
-    adapter, and refuses its successor's offer for that key meanwhile; Linux
-    offers that direction again only once its packets come back to software,
-    when the entry has gone. So the keys can all be present while one of them
-    is still the predecessor's, which is replaced a few seconds later: a wait
-    for readmission that counts keys returns too early. A row's cookie is the
+    adapter or its successor's offer for that key takes it. So after a
+    turnover the keys can all be present while one of them is still the
+    predecessor's: a wait for readmission that counts keys returns too early.
+    A row's cookie is the
     address of its direction's tuple inside the generation's flow, so one
     generation's two directions always lie the same distance apart, and a
     mixed pair cannot. That distance is the booted kernel's, so it is learned

@@ -219,7 +219,7 @@ the module is loaded. The reader loads each one with `READ_ONCE()` or
 
 | Group | Keys |
 |---|---|
-| admission | `installs`, `deletes`, `rejects`, `errors`, `validated`, `busy`, `rearms`, `finals`, `destroy_deferrals` |
+| admission | `installs`, `deletes`, `rejects`, `errors`, `validated`, `busy`, `rearms`, `finals`, `destroy_deferrals` (Linux's deletions that found the transaction held and were left to the retirement worker, one for each direction deleted: Linux's teardown has already retired nearly every generation it deletes, so this counts deletions, not retirements) |
 | counter reports | `stats_passes` (counter passes that reached every entry), `stats_requests` (Netfilter's own requests for a flow's counters, which a pass keeps it from making) |
 | retirement causes | `neighbour_invalidations`, `route_invalidations`, `mtu_invalidations`, `link_invalidations`, `mac_invalidations`, `fdb_invalidations`, `stp_invalidations`, `qos_invalidations`, `admission_invalidations`, `ipsec_invalidations`, `ipsec_policy_invalidations`, `ipsec_next_hop_updates` |
 | software traffic control | `tc_refused` (offers refused because tc runs in software on a device the direction crosses, also counted in `rejects`), `tc_invalidations` (installed directions retired when it came to) |

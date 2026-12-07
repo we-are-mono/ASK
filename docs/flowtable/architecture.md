@@ -346,8 +346,9 @@ policy denial retires the generation, and only the walk under RTNL finds out
 either. Whatever passes is held to the exact bound there. A full table is
 refused the same way, before RTNL and counted as a reject, for a direction
 software keeps offering; one nothing offers again goes on to admission, where a
-hardware key its previous generation still holds retires it before capacity
-refuses it (see below).
+hardware key its torn-down previous generation still holds is taken back
+first, freeing the slot it takes, and one a live generation holds retires it
+before capacity refuses it (see below).
 
 The selected next hop needs a live ARP neighbour whose MAC matches the rewrite.
 PERMANENT, REACHABLE, STALE, DELAY and PROBE are eligible; NOARP, unresolved,
@@ -775,8 +776,25 @@ A direction reports success only after insertion. An offer for a direction
 already installed in the same generation is answered from its entry (below);
 one that arrives while a global latch is pending goes through admission, which
 takes the entry out if it no longer parses and replaces it if it parses
-differently. A conflicting cookie for the same hardware key is refused, as is
-a reused cookie with a different shared generation. Capacity or
+differently. A reused cookie is refused while the entry under it belongs to
+another generation that is still valid, so a delayed offer of an older
+generation never replaces a live one. An entry of a retired generation under
+the cookie is dead -- a cookie is reused only once its flow is freed, and a
+flow is freed only torn down -- and goes to the offer first, as a retired key
+holder does below; a deferred deletion's record holds the old handle, so it
+never mistakes the new entry for it. A hardware key another entry holds for
+an owner that still wants it is refused -- a translated session, another
+connection on the tuple Linux has not torn down yet, the same generation under
+another cookie -- since the classifier keys on the physical ingress port and
+the tuple alone and two entries cannot share one. A key held for a retired
+owner goes to the offer instead, unlinked and
+proven out of the classifier before the new entry goes in: above all the
+previous generation of the same connection, whose handle Linux's teardown
+invalidated before the conntrack could pass to the new one (patch 142), and
+whose own deletion -- the next GC pass, the delete workqueue, a deferred
+deletion's retirement run -- would otherwise keep the new direction in
+software until it landed. A late offer of that previous generation carries
+its invalid handle and is refused, so it never takes the key back. Capacity or
 unsupported-direction refusal can leave the other direction accelerated.
 `[HW_OFFLOAD]` is not proof of a pair.
 
@@ -827,10 +845,12 @@ adapter entry and hardware-owner `-ENOMEM`, and genuine native admission
 work/rule/action allocation failures, invalidate the opted-in generation,
 because memory pressure is when a retry a second later is least likely, and
 where nothing offers the direction again hardware activity in its installed
-sibling would keep the partial pair alive. A hardware key still held by
-another generation of the same connection (`-EEXIST`, whose removal Linux
-queues on a different workqueue from the new offer and completes within a GC
-pass) retires the generation only for a direction nothing offers again.
+sibling would keep the partial pair alive. A hardware key a live generation
+still holds (`-EEXIST`: one Linux has not torn down yet, such as another
+connection on the tuple whose conntrack is dying, which the GC tears down and
+queues the removal of within a pass) retires the generation only for a
+direction nothing offers again. A key a torn-down generation holds never
+refuses: it goes to the offer (above).
 Capacity (`-ENOSPC`) does not: a readmission would compete for the same full
 table, and the installed direction is worth more than a flow churning through
 it. Nor does a neighbour the adapter cannot use. For a routed direction Linux
@@ -931,7 +951,9 @@ Selective retirement invalidates a shared handle, stopping Linux's cached lookup
 immediately. Hardware retirement is asynchronous; native GC removes the obsolete
 generation and fresh traffic can be admitted after resolution. Cause counters
 count newly invalidated generations once per handle, not directions; concurrent
-causes can coalesce. Hardware retirement errors escalate to global recovery.
+causes can coalesce, and a generation Linux tore down first is invalid already
+(patch 142), so no cause counts it. Hardware retirement errors escalate to
+global recovery.
 
 A port about to stop is the exception: its directions and bridged pairs leave
 the hardware, reported and behind a completed barrier, before
@@ -1383,7 +1405,8 @@ The residuals, each bounded:
 - **A new connection on an old tuple.** Until a deferred deletion's batch, the
   old entry still forwards the tuple, so the first packets of a new connection
   on it are counted to the old conntrack -- for as long as a deletion would
-  have waited for the transaction.
+  have waited for the transaction, or until the new connection's own offer
+  for the key takes it from the old entry, whichever comes first.
 - **A counter mode changed in place.** The last delta folds by the mode the
   table had at Netfilter's last command about the flow, at most one statistics
   period old, as a read's delta covers the period before it.
