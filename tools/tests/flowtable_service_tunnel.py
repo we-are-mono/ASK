@@ -217,10 +217,13 @@ async def negative(r, p):
 
 async def test_recreated(tunnel_service):
     r, flows = tunnel_service, flows_for(tunnel_service)
-    # Removing an IPv4 nexthop conservatively retires all native flow
-    # generations. A 4o6 device owns one; a 6o4 device owns only IPv6 routes.
-    # Bindings and established sockets must survive in either case.
-    selective = r.shape.mode == '6o4'
+    # Deleting the tunnel device retires the flows through it and nothing
+    # else, in either shape. A 6o4 device carries only IPv6 routes. A 4o6
+    # device carries IPv4 ones, each its route's only nexthop: their death
+    # moves no lookup that did not leave by the device, the routes are
+    # flushed with their prefixes, none of which holds a control's addresses,
+    # and the device is no port's upper (A505). Bindings, established sockets
+    # and the controls' generations stay.
     service = await supervision_status(r)
     async with peer(r, flows, initial_ids=[0, 1, 2, 3, 5, 6], lease=360, listen_addresses=[r.shape.inner_orch]) as p:
         await warm(r, p, [0, 1, 2, 3], 'tunnel-baseline', flows[:4])
@@ -236,14 +239,13 @@ async def test_recreated(tunnel_service):
             started = time.monotonic()
             await console_command(r.service_console, 'ip', 'link', 'del', r.shape.device)
             try:
-                retired = await r.wait(lambda s: by_key(s).keys() == (keys([0, 1], flows) if selective else set())
+                retired = await r.wait(lambda s: by_key(s).keys() == keys([0, 1], flows)
                                        and s['tunnel_records'] == s['tunnel_slots'] == 0
-                                       and (consistent(s) or not selective), timeout=5)
+                                       and consistent(s), timeout=5)
                 retire_seconds = time.monotonic() - started
                 assert retire_seconds < 5
-                if selective:
-                    unchanged(initial, retired, [0, 1], flows)
-                assert retired['link_invalidations'] == before['link_invalidations'] + (2 if selective else 4)
+                unchanged(initial, retired, [0, 1], flows)
+                assert retired['link_invalidations'] == before['link_invalidations'] + 2
                 await warm(r, p, [0, 1], label + '-controls', flows[:2])
                 controls = await r.state()
                 await asyncio.sleep(0.2)
@@ -283,17 +285,13 @@ async def test_recreated(tunnel_service):
             assert hardware_seconds < 45
             assert int(after['tunnels'][0]['ifindex']) == new_index
             balanced(after, initial['errors'])
-            if selective:
-                unchanged(initial, after, [0, 1], flows)
+            unchanged(initial, after, [0, 1], flows)
             assert after['rearms'] == initial['rearms']
-            if selective:
-                moved = len(keys([2, 3], flows))
-                assert (after['installs'], after['deletes']) == (before['installs'] + moved, before['deletes'] + moved)
-            else:
-                # Recreating the nexthop can retire controls again. All
-                # displaced directions must balance and re-enter hardware.
-                assert after['installs'] - before['installs'] == after['deletes'] - before['deletes'] >= \
-                    len(keys([0, 1, 2, 3], flows))
+            # Recreating the device adds routes, whose prefixes hold no
+            # control's addresses, and revives no nexthop: only the tunnel's
+            # directions went and came back.
+            moved = len(keys([2, 3], flows))
+            assert (after['installs'], after['deletes']) == (before['installs'] + moved, before['deletes'] + moved)
             # The hardware proof's identities and busy count held for its
             # whole burst, longer than a health-check period: nothing
             # reapplied the policy since.

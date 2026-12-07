@@ -176,6 +176,14 @@ enum { NETDEV_GOING_DOWN, NETDEV_UNREGISTER, NETDEV_CHANGEMTU, NETDEV_CHANGEADDR
 enum { NEXTHOP_EVENT_DEL, NEXTHOP_EVENT_REPLACE, NEXTHOP_EVENT_RES_TABLE_PRE_REPLACE,
        NEXTHOP_EVENT_BUCKET_REPLACE, NEXTHOP_EVENT_HW_STATS_REPORT_DELTA };
 struct fib_notifier_info { int family; };
+/* What IPv4's nexthop sync hands the chain (call_fib_nh_notifiers()): the
+ * nexthop with its flags, and through it the route entry it is built into, of
+ * which only the count of its nexthops is modelled. */
+#define RTNH_F_DEAD 1
+#define RTNH_F_LINKDOWN 16
+struct fib_info { int fib_nhs; };
+struct fib_nh { struct fib_info *nh_parent; unsigned char fib_nh_flags; };
+struct fib_nh_notifier_info { struct fib_notifier_info info; struct fib_nh *fib_nh; };
 struct netevent_ipv4_route { struct net *net; __be32 dst; u8 prefixlen; };
 struct netevent_ipv6_route { struct net *net; struct in6_addr dst; u8 prefixlen; };
 static __be32 inet_make_mask(unsigned plen) { assert(plen <= 32); return htonl(plen ? ~0U << (32 - plen) : 0); }
@@ -9350,18 +9358,16 @@ static void test_selective_routes(void)
     ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &event);
     assert(ft_invalid); ft_invalid = 0;
 
-    /* A routing rule, in either family, and IPv4's built-in nexthop sync can
-     * each move any flow and any SA's outer path, with no prefix to scope
-     * them: every flow is retired and every SA asked again, and admission and
-     * the bindings stay up. A family this adapter forwards for neither of is
-     * ignored outright. */
+    /* A routing rule, in either family, can move any flow and any SA's outer
+     * path, with no prefix to scope it: every flow is retired and every SA
+     * asked again, and admission and the bindings stay up. A family this
+     * adapter forwards for neither of is ignored outright. IPv4's nexthop
+     * sync has cases of its own (test_nexthop_single_path() onwards). */
     static const struct { unsigned long event; int family; u64 *counter; } policy[] = {
         { FIB_EVENT_RULE_ADD, AF_INET, &ft_route_invalidations },
         { FIB_EVENT_RULE_DEL, AF_INET, &ft_route_invalidations },
         { FIB_EVENT_RULE_ADD, AF_INET6, &ft_route_invalidations },
         { FIB_EVENT_RULE_DEL, AF_INET6, &ft_route_invalidations },
-        { FIB_EVENT_NH_ADD, AF_INET, &ft_link_invalidations },
-        { FIB_EVENT_NH_DEL, AF_INET, &ft_link_invalidations },
     };
     for (unsigned i = 0; i < ARRAY_SIZE(policy); i++) {
         fixture();
@@ -9407,6 +9413,326 @@ static void test_selective_routes(void)
     ft_retire_workfn(NULL);
     assert(handle.invalid && !ft_count && !ft_handle_refs && !ft_neighbour_refs && !out.refs);
     assert(ft_installs == ft_deletes && ft_errors == errors);
+}
+
+/* IPv4 synchronizes the nexthops built into its routes as a device or an
+ * address comes and goes (fib_sync_down_dev(), fib_sync_up()), one event per
+ * nexthop, and only IPv4 lookups read them (A505). A route's only nexthop
+ * dead changes only what that route answered, all of which left by its
+ * device: the device's own event and the dead route's flush, raised in the
+ * same transition, retire those, and the nexthop event retires nothing
+ * itself. One gone link-down, one of several dying and one reviving each move
+ * lookups nothing names: every direction that looks an IPv4 route up is
+ * retired and every SA with an IPv4 peer asked again, and nothing of IPv6,
+ * which reports its own routes. */
+#define NH_DEAD (RTNH_F_DEAD | RTNH_F_LINKDOWN)
+
+/* One nexthop of a route built with @nhs of them, reported as the sync leaves
+ * its flags: dead and link-down for a device down, gone or out of addresses,
+ * link-down alone for a carrier lost, neither once revived. */
+static void nh_sync(unsigned long event, int nhs, unsigned char flags)
+{
+    struct fib_info fi = { .fib_nhs = nhs };
+    struct fib_nh nh = { .nh_parent = &fi, .fib_nh_flags = flags };
+    struct fib_nh_notifier_info info = { .info.family = AF_INET, .fib_nh = &nh };
+
+    assert(ft_fib_event(NULL, event, &info.info) == NOTIFY_DONE);
+}
+
+/* What fib_flush() notes of a route that died with its only nexthop: the
+ * subnet the fixture's IPv4 destination is on. */
+static void nh_flushed(void)
+{
+    struct netevent_ipv4_route flushed = { .net = &init_net, .dst = htonl(0xc6336400),
+                                           .prefixlen = 24 };
+
+    ft_neigh_event(NULL, NETEVENT_IPV4_ROUTE_UPDATE, &flushed);
+}
+
+/* Out of the hardware by its own means: removed while still valid. */
+static void nh_kept(void)
+{
+    assert(!handle.invalid && ft_count == 1 && !ft_invalid);
+    assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+    assert(!ft_count && !allocated && handle.refs == 1);
+}
+
+/* A route's only nexthop dead, on its own: no flow retired, of either
+ * family, and no SA asked. */
+static void test_nexthop_single_path(void)
+{
+    for (unsigned six = 0; six < 2; six++) {
+        if (six) fixture6(); else fixture();
+        assert(ft_replace(&binding, &cls) == 0);
+        u64 links = ft_link_invalidations, routes = ft_route_invalidations;
+        unsigned asked = ipsec_marked_route, all = ipsec_marked_all;
+        nh_sync(FIB_EVENT_NH_DEL, 1, NH_DEAD);
+        nh_sync(FIB_EVENT_NH_DEL, 1, NH_DEAD);
+        ft_retire_workfn(NULL);
+        assert(ft_link_invalidations == links && ft_route_invalidations == routes);
+        assert(ipsec_marked_route == asked && ipsec_marked_all == all);
+        nh_kept();
+    }
+    /* No other family raises these, and one that did would hand the chain
+     * something else: unknown, it stops admission, as any unknown event. */
+    struct fib_info fi = { .fib_nhs = 1 };
+    struct fib_nh nh = { .nh_parent = &fi, .fib_nh_flags = NH_DEAD };
+    struct fib_nh_notifier_info stray = { .info.family = AF_INET6, .fib_nh = &nh };
+    ft_invalid = 0;
+    ft_fib_event(NULL, FIB_EVENT_NH_DEL, &stray.info);
+    assert(ft_invalid); ft_invalid = 0;
+}
+
+/* What does retire the flows through a dying nexthop's device. */
+static void test_nexthop_dying_device(void)
+{
+    u64 links, routes;
+
+    /* Down, or away: the close's NETDEV_GOING_DOWN takes every flow through
+     * the device out of the hardware before NETDEV_DOWN's sync. */
+    fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    links = ft_link_invalidations;
+    device_event(&out, NETDEV_GOING_DOWN, false);
+    assert(handle.invalid && !ft_count && ft_link_invalidations == links + 1);
+    nh_sync(FIB_EVENT_NH_DEL, 1, NH_DEAD);
+    nh_flushed();
+    ft_retire_workfn(NULL);
+    assert(ft_link_invalidations == links + 1 && !allocated && handle.refs == 1);
+
+    /* Its last IPv4 address removed, the device staying up for IPv6: no
+     * device event, but every route through it dies with its nexthop and is
+     * flushed in the same RTNL hold, its prefix noted (patch 140). An IPv6
+     * flow through the device stays; an IPv4 flow under the prefix is
+     * retired as a route change. */
+    fixture6();
+    assert(ft_replace(&binding, &cls) == 0);
+    nh_sync(FIB_EVENT_NH_DEL, 1, NH_DEAD);
+    nh_flushed();
+    ft_retire_workfn(NULL);
+    nh_kept();
+    fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    links = ft_link_invalidations; routes = ft_route_invalidations;
+    nh_sync(FIB_EVENT_NH_DEL, 1, NH_DEAD);
+    nh_flushed();
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && !ft_count && !allocated && handle.refs == 1);
+    assert(ft_route_invalidations == routes + 1 && ft_link_invalidations == links);
+}
+
+/* Carrier lost with ignore_routes_with_linkdown set: the routes through the
+ * device stay, every lookup passing them over, unflushed, so no prefix is
+ * noted. The device's NETDEV_CHANGE retires the flows that name it, of either
+ * family. But a lookup such a route answered need not have named its device
+ * -- an encrypted flow names its SA's -- so the link-down nexthop retires
+ * every IPv4 direction, wherever it leaves, and asks the SAs with an IPv4
+ * peer; an IPv6 flow through another device stays. */
+static void test_nexthop_carrier_loss(void)
+{
+    union nf_inet_addr peer4 = v4(htonl(0xcb007101));
+    unsigned asked;
+    u64 links;
+
+    fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    links = ft_link_invalidations; asked = ipsec_marked_route;
+    ipsec_route_peer_family = AF_INET; ipsec_route_peer = peer4; ipsec_route_peer_covered = false;
+    decoy.carrier_lost = true;
+    nh_sync(FIB_EVENT_NH_DEL, 1, RTNH_F_LINKDOWN);
+    device_event(&decoy, NETDEV_CHANGE, false);
+    decoy.carrier_lost = false;
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && ft_link_invalidations == links + 1);
+    assert(ipsec_marked_route == asked + 1 && ipsec_route_peer_covered);
+    assert(!ft_count && !allocated && handle.refs == 1);
+    ipsec_route_peer_family = 0;
+
+    fixture6();
+    assert(ft_replace(&binding, &cls) == 0);
+    links = ft_link_invalidations;
+    decoy.carrier_lost = true;
+    nh_sync(FIB_EVENT_NH_DEL, 1, RTNH_F_LINKDOWN);
+    device_event(&decoy, NETDEV_CHANGE, false);
+    decoy.carrier_lost = false;
+    ft_retire_workfn(NULL);
+    assert(ft_link_invalidations == links);
+    nh_kept();
+
+    /* Through the device itself, its own event retires either family,
+     * counted once whatever else covers it. */
+    for (unsigned six = 0; six < 2; six++) {
+        if (six) fixture6(); else fixture();
+        assert(ft_replace(&binding, &cls) == 0);
+        links = ft_link_invalidations;
+        out.carrier_lost = true;
+        nh_sync(FIB_EVENT_NH_DEL, 1, RTNH_F_LINKDOWN);
+        device_event(&out, NETDEV_CHANGE, false);
+        out.carrier_lost = false;
+        assert(handle.invalid && ft_link_invalidations == links + 1);
+        ft_retire_workfn(NULL);
+        assert(!ft_count && !allocated && handle.refs == 1 && ft_link_invalidations == links + 1);
+    }
+}
+
+/* Every IPv4 direction retired, and every SA with an IPv4 peer asked again;
+ * nothing of IPv6 but what looks an IPv4 route up. */
+static void nexthop_broad(unsigned long event, int nhs, unsigned char flags)
+{
+    union nf_inet_addr peer4 = v4(htonl(0xcb007101)), peer6 = { .in6 = addr6(0x20010db8, 1) };
+    struct nf_flow_offload_handle other = { .refs = 1 };
+    u64 links, rearms = ft_rearms;
+    unsigned asked, all, bound = ft_bound;
+
+    /* An IPv6 flow and an SA with an IPv6 peer: neither. */
+    fixture6();
+    assert(ft_replace(&binding, &cls) == 0);
+    links = ft_link_invalidations; asked = ipsec_marked_route; all = ipsec_marked_all;
+    ipsec_route_peer_family = AF_INET6; ipsec_route_peer = peer6; ipsec_route_peer_covered = false;
+    nh_sync(event, nhs, flags);
+    ft_retire_workfn(NULL);
+    assert(!handle.invalid && ft_link_invalidations == links);
+    assert(ipsec_marked_route == asked + 1 && !ipsec_route_peer_covered && ipsec_marked_all == all);
+    nh_kept();
+
+    /* Two of them in a row are one change to the retirement worker: one
+     * walk retires both IPv4 flows, each counted once, and asks the SA with
+     * an IPv4 peer once. */
+    fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    cls.cookie++; pk.src++; cls.nf_handle = &other;
+    assert(ft_replace(&binding, &cls) == 0);
+    links = ft_link_invalidations; asked = ipsec_marked_route;
+    ipsec_route_peer_family = AF_INET; ipsec_route_peer = peer4; ipsec_route_peer_covered = false;
+    nh_sync(event, nhs, flags);
+    nh_sync(event, nhs, flags);
+    assert(!handle.invalid && !other.invalid && work_queued_retire);
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && other.invalid && !ft_invalid && ft_link_invalidations == links + 2);
+    assert(ipsec_marked_route == asked + 1 && ipsec_route_peer_covered && ipsec_marked_all == all);
+    assert(!ft_count && !ft_handle_refs && !ft_neighbour_refs && !allocated);
+    assert(handle.refs == 1 && other.refs == 1 && ft_bound == bound && ft_rearms == rearms);
+    ipsec_route_peer_family = 0;
+
+    /* A 6o4 flow looks its outer route up in IPv4. */
+    sit_out_fixture();
+    assert(ft_replace(&binding, &cls) == 0 && ft_count == 1);
+    links = ft_link_invalidations;
+    nh_sync(event, nhs, flags);
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && ft_link_invalidations == links + 1);
+    drop_dev_records();
+    assert(!ft_count && !allocated && !ft_neighbour_refs);
+
+    /* And an IPv6 flow an IPv4 SA encrypts resolves its next hop in IPv4. */
+    cross_fixture(AF_INET);
+    assert(ft_replace(&binding, &cls) == 0 && ft_count == 1);
+    links = ft_link_invalidations;
+    nh_sync(event, nhs, flags);
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && ft_link_invalidations == links + 1);
+    assert(!ft_count && !gateway.refs && !ft_neighbour_refs && !allocated);
+    peer_neigh = NULL;
+    neighbour.tbl = &arp_tbl;
+
+    /* A 4o6 flow is IPv4 inside. */
+    ip6tnl_out_fixture();
+    assert(ft_replace(&binding, &cls) == 0 && ft_count == 1);
+    links = ft_link_invalidations;
+    nh_sync(event, nhs, flags);
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && ft_link_invalidations == links + 1);
+    drop_dev_records();
+    assert(!ft_count && !allocated && !ft_neighbour_refs && !ip6tnl.refs);
+}
+
+/* One of a multipath route's nexthops dying rebalances the others. */
+static void test_nexthop_multipath(void)
+{
+    nexthop_broad(FIB_EVENT_NH_DEL, 2, NH_DEAD);
+}
+
+/* A nexthop reviving, its route's only one or not, can capture any lookup. */
+static void test_nexthop_revived(void)
+{
+    nexthop_broad(FIB_EVENT_NH_ADD, 1, 0);
+    nexthop_broad(FIB_EVENT_NH_ADD, 2, 0);
+}
+
+/* Which family's whole change retires a direction: its outer route's, if it
+ * leaves by a tunnel; the one its next hop is resolved in; its own, which its
+ * reverse is routed in. Each counts as that family's cause. */
+static void test_nexthop_family_cover(void)
+{
+    static struct ft_changes v4, v6;
+    struct cdx_ft_entry *entry;
+
+    v4.family[0] = &ft_link_invalidations;
+    v6.family[1] = &ft_route_invalidations;
+    /* A plain flow, by its own family alone. */
+    fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    entry = ft_find(&binding, cls.cookie);
+    assert(ft_family_cover(&v4, &entry->rule) == &ft_link_invalidations);
+    assert(!ft_family_cover(&v6, &entry->rule));
+    assert(ft_remove(entry) == 0 && !allocated);
+    fixture6();
+    assert(ft_replace(&binding, &cls) == 0);
+    entry = ft_find(&binding, cls.cookie);
+    assert(!ft_family_cover(&v4, &entry->rule));
+    assert(ft_family_cover(&v6, &entry->rule) == &ft_route_invalidations);
+    assert(ft_remove(entry) == 0 && !allocated);
+    /* A tunnel, by its outer route's as well. */
+    sit_out_fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    entry = ft_find(&binding, cls.cookie);
+    assert(ft_family_cover(&v4, &entry->rule) == &ft_link_invalidations);
+    assert(ft_family_cover(&v6, &entry->rule) == &ft_route_invalidations);
+    assert(ft_remove(entry) == 0);
+    drop_dev_records();
+    assert(!allocated);
+    ip6tnl_out_fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    entry = ft_find(&binding, cls.cookie);
+    assert(ft_family_cover(&v4, &entry->rule) == &ft_link_invalidations);
+    assert(ft_family_cover(&v6, &entry->rule) == &ft_route_invalidations);
+    assert(ft_remove(entry) == 0);
+    drop_dev_records();
+    assert(!allocated && !ip6tnl.refs);
+}
+
+/* A routing rule's change and IPv4 nexthop syncs noted before one run of the
+ * worker: one walk retires each direction once, counted as the rule's
+ * change, which covers everything; every SA is asked, and those with an IPv4
+ * peer by the family's change as well; and nothing stays noted for the next
+ * run. */
+static void test_nexthop_coalesced(void)
+{
+    union nf_inet_addr peer4 = v4(htonl(0xcb007101));
+    struct nf_flow_offload_handle other = { .refs = 1 };
+    struct fib_notifier_info rule6 = { .family = AF_INET6 };
+    unsigned asked = ipsec_marked_route, all = ipsec_marked_all;
+    u64 links, routes;
+
+    fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    cls.cookie++; pk.src++; cls.nf_handle = &other;
+    assert(ft_replace(&binding, &cls) == 0);
+    links = ft_link_invalidations; routes = ft_route_invalidations;
+    ipsec_route_peer_family = AF_INET; ipsec_route_peer = peer4; ipsec_route_peer_covered = false;
+    nh_sync(FIB_EVENT_NH_ADD, 1, 0);
+    ft_fib_event(NULL, FIB_EVENT_RULE_ADD, &rule6);
+    nh_sync(FIB_EVENT_NH_DEL, 2, NH_DEAD);
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && other.invalid && !ft_count && !allocated);
+    assert(ft_route_invalidations == routes + 2 && ft_link_invalidations == links);
+    assert(ipsec_marked_all == all + 1 && ipsec_marked_route == asked + 1 && ipsec_route_peer_covered);
+    assert(handle.refs == 1 && other.refs == 1);
+    ipsec_route_peer_family = 0;
+    fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    ft_retire_workfn(NULL);
+    nh_kept();
 }
 
 /* A VLAN device's counter record outlives its flows by design, so a scenario
@@ -12392,6 +12718,35 @@ static void test_xlat_routes(void)
     assert(!allocated);
 }
 
+/* An IPv4 nexthop sync's change to the whole family, on a NAT64 session: the
+ * upload arrives in IPv6 and leaves, next hop and all, in IPv4, the download
+ * the other way round. Each direction is covered by either family's, and the
+ * session goes on an IPv4 nexthop sync as one generation (A505). */
+static void test_xlat_nexthop_sync(void)
+{
+    static struct ft_changes v4, v6;
+    unsigned expired;
+    u64 links;
+
+    v4.family[0] = &ft_link_invalidations;
+    v6.family[1] = &ft_route_invalidations;
+    fixture();
+    xlat_setup(IPPROTO_TCP);
+    assert(ask_xlat_register(&xlat_ops) == 0);
+    assert(xlat_admitted());
+    for (unsigned d = 0; d < 2; d++) {
+        assert(ft_family_cover(&v4, &xlat_entry(d)->rule) == &ft_link_invalidations);
+        assert(ft_family_cover(&v6, &xlat_entry(d)->rule) == &ft_route_invalidations);
+    }
+    expired = xlat_expired_calls;
+    links = ft_link_invalidations;
+    nh_sync(FIB_EVENT_NH_ADD, 1, 0);
+    ft_retire_workfn(NULL);
+    assert(!ft_count && xlat_expired_calls == expired + 1 && ft_link_invalidations == links + 1);
+    assert(ask_xlat_unregister(&xlat_ops) == 0);
+    assert(!allocated);
+}
+
 /* A policy is asked about a translated direction's tuples in their own
  * families: what arrives and its reverse in one, what leaves and its reverse
  * in the other, and nothing between the two. */
@@ -12759,6 +13114,13 @@ int main(void)
     test_neighbours();
     test_selective_neighbours();
     test_selective_routes();
+    test_nexthop_single_path();
+    test_nexthop_dying_device();
+    test_nexthop_carrier_loss();
+    test_nexthop_multipath();
+    test_nexthop_revived();
+    test_nexthop_family_cover();
+    test_nexthop_coalesced();
     test_ipv6();
     test_cross_family_sa();
     test_vlan();
@@ -12821,6 +13183,7 @@ int main(void)
     test_xlat_register();
     test_xlat_ports();
     test_xlat_routes();
+    test_xlat_nexthop_sync();
     test_xlat_policy();
     test_xlat_paths();
     test_xlat_lifetime();

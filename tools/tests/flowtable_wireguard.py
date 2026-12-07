@@ -29,6 +29,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 
 import pytest
 import pytest_asyncio
@@ -677,6 +678,10 @@ TRICKLE_SECONDS = 45
 TRICKLE_STOP = "/tmp/ask_wg_removal_stop"
 # Datagrams the rig's own flow exchanges to prove itself in hardware.
 PROOF = 256
+# Seconds the rig's own generation is watched for after the tunnel's flows
+# have gone: a retirement of the deletion's own transition would reach it
+# through the retirement worker well within this, were anything to retire it.
+SETTLE = 3
 
 
 async def table_handle(r):
@@ -690,6 +695,17 @@ async def table_handle(r):
 def naming(state, dev):
     """The adapter's directions in or out by `dev`."""
     return [f for f in state["flows"] if dev in (f["in"], f["out"])]
+
+
+async def generation_settled(r, cookies):
+    """The adapter's state once the rig's generation `cookies` has gone, or
+    has stood for SETTLE seconds."""
+    deadline = time.monotonic() + SETTLE
+    while True:
+        state = await r.state()
+        if not r.held_entries(state) & cookies or time.monotonic() >= deadline:
+            return state
+        await asyncio.sleep(0.1)
 
 
 @pytest.mark.parametrize("wg_rig", [1], ids=["1T"], indirect=True)
@@ -776,22 +792,22 @@ print(json.dumps({{"sent": sent, "error": error}}))
     assert after["wg_devs"] == before["wg_devs"] - 1, (before, after)
     # The device's own flows went, as a link change.
     assert after["link_invalidations"] > before["link_invalidations"], (before, after)
-    # The rig's flow never crossed the device, but a routed flow's egress
-    # carries routes, and their nexthops die with it: fib_sync_down_dev()
-    # raises FIB_EVENT_NH_DEL for each, and the adapter retires every
-    # installed generation for that, bindings and admission left up
-    # (ft_fib_event()), as the route-cache flush of the same transition
-    # retires every software flow. That is the nexthop sync's policy, not
-    # A416's path, and its retirement worker takes the flow's entries out
-    # soon after the deletion: waited for, so the proof below runs on the
-    # generation that follows. What the flow may not lose is its way back:
-    # its next offer is admitted into the same table, with no rearm, and the
-    # entries then carry it in hardware -- each counts every datagram, the
-    # CPU sends next to none, conntrack says so.
-    record["retired"] = retired = await r.wait(lambda s: not r.held_entries(s) & cookies)
-    # Counted as a link change too, the device's own flow being the other.
-    assert retired["link_invalidations"] >= before["link_invalidations"] + 2, (before, retired)
-    assert retired["invalidated"] == 0 and retired["bindings"] == 2, retired
+    # The rig's flow never crossed the device, and its generation stays. The
+    # device's routes die with it: fib_sync_down_dev() raises
+    # FIB_EVENT_NH_DEL for each dead nexthop, each its route's only one,
+    # which moves no lookup that did not leave by the device (ft_nh_synced(),
+    # A505); the routes are flushed with their prefixes, the tunnel's /24 and
+    # the device's own addresses, none holding the flow's; and Netfilter's
+    # cleanup takes only flows arriving by the device. Nothing retires the
+    # generation, through the retirement worker or otherwise, in the time
+    # watched, and the proof below runs on it. What the flow may not lose is
+    # its way back either: an offer is admitted into the same table, with no
+    # rearm, and the entries carry it in hardware -- each counts every
+    # datagram, the CPU sends next to none, conntrack says so.
+    record["settled"] = left = await generation_settled(r, cookies)
+    record["kept"] = sorted(r.held_entries(left) & cookies)
+    assert record["kept"] == sorted(cookies), (cookies, left["flows"])
+    assert left["invalidated"] == 0 and left["bindings"] == 2, left
     readmitted = await r.admit(16, promiscuous=False, settled=lambda s: len(r.held_entries(s)) == 2)
     cookies = r.held_entries(readmitted)
     record["readmitted"] = sorted(cookies)

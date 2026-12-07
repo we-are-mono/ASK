@@ -67,8 +67,9 @@ def test_decoder_and_lifecycle(tmp_path):
              # match of it.
              "ft_prefix_holds", "ft_prefix_start", "ft_route_find", "ft_route_common", "ft_route_merge",
              "ft_route_changed", "ft_policy_changed", "ft_route_covered", "ft_route_noted",
-             "ft_routes_cover", "ft_changes_cover", "ft_changes_apply",
-             "ft_route_event", "ft_route6_event", "ft_neigh_event", "ft_retire_all", "ft_fib_event", "ft_nexthop_event",
+             "ft_routes_cover", "ft_family_cover", "ft_changes_cover", "ft_changes_apply",
+             "ft_route_event", "ft_route6_event", "ft_neigh_event", "ft_retire_all", "ft_retire_family",
+             "ft_nh_synced", "ft_fib_event", "ft_nexthop_event",
              "ft_ppp_rx_overhead", "ft_tunnel_under",
              "ft_dev_stats_release",
              "ft_dev_stats_get", "ft_dev_stats_put", "ft_dev_stats_gone",

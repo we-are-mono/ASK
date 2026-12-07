@@ -975,6 +975,10 @@ struct ft_changes {
 	/* A routing change with no prefix to scope it, which retires every
 	 * direction and follows every SA, and what it counts as. */
 	atomic64_t *every;
+	/* One that no prefix scopes but one family bounds, per family, IPv4
+	 * first, and what it counts as: it retires every direction that looks
+	 * a route up in the family and follows every SA whose peer is in it. */
+	atomic64_t *family[2];
 };
 
 /* What the notifiers noted, under ft_watch_lock; and what the retirement
@@ -1153,10 +1157,13 @@ static bool ft_route_covered(const struct ft_changes *c, u8 family,
 	return i && ft_prefix_holds(family, &route[i - 1].dst, route[i - 1].prefixlen, addr);
 }
 
-/* The same, as the SA watches are asked it (ft_ipsec_routes_moved()). */
+/* The same, as the SA watches are asked it (ft_ipsec_routes_moved()): a change
+ * to the whole of @family covers every address in it. */
 static bool ft_route_noted(const void *changes, u8 family, const union nf_inet_addr *addr)
 {
-	return ft_route_covered(changes, family, addr);
+	const struct ft_changes *c = changes;
+
+	return c->family[family == AF_INET6] || ft_route_covered(c, family, addr);
 }
 
 /* The routes a direction depends on. The outer route of an egress tunnel is
@@ -1176,18 +1183,42 @@ static bool ft_routes_cover(const struct ft_changes *c, const struct cdx_ft_rule
 	       ft_route_covered(c, rule->family, &rule->src);
 }
 
+/* What a change to the whole of a family retires a direction as, or NULL: the
+ * counter of the first family it looks a route up in that changed. That is
+ * the family of its outer route if it leaves by a tunnel, the one its next
+ * hop is resolved in, and its own, which its reverse is routed in. A 6o4
+ * flow's outer route is IPv4's; so is the next hop of an IPv6 flow an IPv4 SA
+ * encrypts, and of a direction translated into IPv4, whose next hop is
+ * resolved in the family it leaves in. */
+static atomic64_t *ft_family_cover(const struct ft_changes *c, const struct cdx_ft_rule *rule)
+{
+	atomic64_t *counter = NULL;
+
+	if (rule->out_tunnel.present)
+		counter = c->family[rule->out_tunnel.family == AF_INET6];
+	if (!counter)
+		counter = c->family[rule->next_hop_family == AF_INET6];
+	if (!counter)
+		counter = c->family[rule->family == AF_INET6];
+	return counter;
+}
+
 /* What retires a direction the noted changes cover, by the counter it is
  * counted under, or NULL. One already retired is passed over. @fl is the
  * walk's, zeroed once (ft_policy_covers()). */
 static atomic64_t *ft_changes_cover(const struct ft_changes *c,
 				    const struct cdx_ft_entry *entry, struct flowi *fl)
 {
+	atomic64_t *counter;
 	unsigned int i;
 
 	if (!ft_owner_valid(entry->owner))
 		return NULL;
 	if (c->every)
 		return c->every;
+	counter = ft_family_cover(c, &entry->rule);
+	if (counter)
+		return counter;
 	if (ft_routes_cover(c, &entry->rule))
 		return &ft_route_invalidations;
 	if (c->any_policy)
@@ -1221,10 +1252,13 @@ bool ft_changes_apply(void)
 		c->routes[f] = ft_changes.routes[f];
 		memcpy(c->route[f], ft_changes.route[f], c->routes[f] * sizeof(c->route[f][0]));
 		ft_changes.routes[f] = 0;
+		c->family[f] = ft_changes.family[f];
+		ft_changes.family[f] = NULL;
 	}
-	/* An SA whose peer is under a changed prefix is resolved again;
-	 * nothing re-offers an SA the way a packet re-offers a flow. */
-	if (c->routes[0] || c->routes[1])
+	/* An SA whose peer is under a changed prefix, or in a family that
+	 * changed whole, is resolved again; nothing re-offers an SA the way a
+	 * packet re-offers a flow. */
+	if (c->routes[0] || c->routes[1] || c->family[0] || c->family[1])
 		ft_ipsec_routes_moved(ft_route_noted, c);
 	c->policies = ft_changes.policies;
 	memcpy(c->policy, ft_changes.policy, c->policies * sizeof(c->policy[0]));
@@ -1236,7 +1270,8 @@ bool ft_changes_apply(void)
 	spin_unlock_bh(&ft_watch_lock);
 	if (c->every)
 		ft_ipsec_all_moved();
-	if (!c->routes[0] && !c->routes[1] && !c->policies && !c->any_policy && !c->every)
+	if (!c->routes[0] && !c->routes[1] && !c->family[0] && !c->family[1] &&
+	    !c->policies && !c->any_policy && !c->every)
 		return false;
 	memset(&fl, 0, sizeof(fl));
 	list_for_each_entry(entry, &ft_neigh_entries, neigh_list) {
@@ -1339,12 +1374,12 @@ int ft_neigh_event(struct notifier_block *nb, unsigned long event, void *ptr)
 /* Every flow retired and every SA asked to follow its path again, the bindings
  * and admission left up: for a routing change with no prefix to scope it.
  * Noted for the retirement worker like a prefix's change, so a burst of them
- * -- IPv4 raises one per nexthop it syncs -- costs one walk. The caller's RTNL
- * section also invalidates every cached route, so an admission still queued
- * revalidates against the new routing, as after a prefix's change; one that
- * revalidated in between (6.18 drops RTNL before a rule's flush) is retired
- * too if it is published before the worker's walk, which a walk inside the
- * notifier never reached. The first cause noted is what the walk counts. */
+ * costs one walk. The caller's RTNL section also invalidates every cached
+ * route, so an admission still queued revalidates against the new routing, as
+ * after a prefix's change; one that revalidated in between (6.18 drops RTNL
+ * before a rule's flush) is retired too if it is published before the worker's
+ * walk, which a walk inside the notifier never reached. The first cause noted
+ * is what the walk counts. */
 static void ft_retire_all(atomic64_t *counter)
 {
 	spin_lock_bh(&ft_watch_lock);
@@ -1352,6 +1387,65 @@ static void ft_retire_all(atomic64_t *counter)
 		ft_changes.every = counter;
 	spin_unlock_bh(&ft_watch_lock);
 	ft_retire_kick();
+}
+
+/* The same for a routing change that no prefix scopes but @family bounds:
+ * every direction that looks a route up in the family retired and every SA
+ * whose peer is in it asked to follow its path, and nothing of the other
+ * family. The first cause noted for the family is what the walk counts. */
+static void ft_retire_family(u8 family, atomic64_t *counter)
+{
+	unsigned int f = family == AF_INET6;
+
+	spin_lock_bh(&ft_watch_lock);
+	if (!ft_changes.family[f])
+		ft_changes.family[f] = counter;
+	spin_unlock_bh(&ft_watch_lock);
+	ft_retire_kick();
+}
+
+/* IPv4 synchronizing the nexthops built into its routes with a device's or an
+ * address's transition (fib_sync_down_dev(), fib_sync_up()), one event per
+ * nexthop; not the nexthop-object API, which ft_nexthop_event() answers. Only
+ * IPv4 lookups read these nexthops, so nothing that looks up IPv6 routes
+ * alone is retired here: IPv6 reports its own routes' changes (patch 140).
+ *
+ * A route's only nexthop dead changes only what that route answered, all of
+ * which left by the nexthop's device, and each transition that kills one has
+ * retired that already. A device going down or away raises NETDEV_GOING_DOWN
+ * first, or NETDEV_UNREGISTER, and either retires every direction through it
+ * (ft_netdev_event()). Every route dead with it -- or with the device's last
+ * address, or with its move under an L3 master -- is flushed in the same RTNL
+ * hold (fib_disable_ip()), which notes the route's prefix: every direction
+ * its lookups gave, and every SA whose peer they reached, is under it.
+ *
+ * A route gone link-down instead -- carrier lost with
+ * ignore_routes_with_linkdown set, the one way a nexthop is reported here
+ * without dying -- stays unflushed, passed over by lookups, and no prefix is
+ * noted. Its device's NETDEV_CHANGE retires every direction that names the
+ * device, but one that only looked the route up need not: an encrypted
+ * flow's names the SA's device, not the one its inner route left by. One of
+ * several nexthops dying rebalances the rest of its route, moving lookups
+ * that never used its device; and one reviving -- a multipath member, or a
+ * link-down route's carrier back -- can capture a lookup that now goes
+ * another way. Nothing names what any of these moves: every direction that
+ * looks an IPv4 route up is retired and every SA with an IPv4 peer asked
+ * again. */
+static void ft_nh_synced(unsigned long event, const struct fib_notifier_info *info)
+{
+	const struct fib_nh *nh;
+
+	/* Only IPv4 raises these, with this info (call_fib_nh_notifiers()):
+	 * one of another family is in a shape nothing here knows. */
+	if (info->family != AF_INET) {
+		ft_invalidate();
+		return;
+	}
+	nh = container_of_const(info, struct fib_nh_notifier_info, info)->fib_nh;
+	if (event == FIB_EVENT_NH_DEL && nh->fib_nh_flags & RTNH_F_DEAD &&
+	    nh->nh_parent->fib_nhs == 1)
+		return;
+	ft_retire_family(AF_INET, &ft_link_invalidations);
 }
 
 int ft_fib_event(struct notifier_block *nb, unsigned long event, void *ptr)
@@ -1381,11 +1475,7 @@ int ft_fib_event(struct notifier_block *nb, unsigned long event, void *ptr)
 		break;
 	case FIB_EVENT_NH_ADD:
 	case FIB_EVENT_NH_DEL:
-		/* IPv4 emits these while synchronizing built-in nexthops on
-		 * device/address transitions. A revived alternative can change
-		 * routing even for flows not using that device. These are not
-		 * notifications from the nexthop-object API. */
-		ft_retire_all(&ft_link_invalidations);
+		ft_nh_synced(event, info);
 		break;
 	case FIB_EVENT_RULE_ADD:
 	case FIB_EVENT_RULE_DEL:

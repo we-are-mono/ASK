@@ -204,6 +204,16 @@ always under RTNL**, because router advertisements install and withdraw routes
 from softirq. Consumers must be atomic-safe, and RTNL does not exclude a
 concurrent change.
 
+IPv6 also reports what its link sync changes in place, adding or deleting no
+route (`fib6_ifdown()`, `fib6_ifup()` in `route.c`, under the same lock): a
+nexthop passed over once its carrier goes, where the device sets
+`ignore_routes_with_linkdown`, or once a multipath member's device goes down,
+and taken again when either comes back. Lookups under the route's prefix move,
+so the event names that prefix. A link-down flag no lookup reads, on a device
+that does not ignore such routes, is not reported. IPv4's built-in nexthop sync
+reports through the FIB notifier instead, and retires only directions that look
+an IPv4 route up (A505).
+
 That leaves a window RTNL closes for IPv4 but not for IPv6: a route committed
 between admission's validation and the moment the new entry becomes visible to
 the notifier would reach neither. `ft_replace` therefore revalidates both
