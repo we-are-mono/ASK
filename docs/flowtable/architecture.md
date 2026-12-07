@@ -505,15 +505,55 @@ learners. Where it tightened, the worker retires every installed direction the
 new answer keeps out (`tc_invalidations`) and every bridged pair through the
 device; the counter pass and an installed direction's offers recheck the same
 against the sample, which catches a direction published after the worker
-looked. Where it only loosened, nothing is retired -- a pair admitted under
-the tighter answer is still right -- and the bridged pairs refused lately are
-asked again. A direction the answer lets through again is offered again only
-where software would offer it anyway; see what remains, below.
+looked. Where it let go of something, nothing it admitted is retired -- a pair
+admitted under the tighter answer is still right -- and the bridged pairs
+refused lately are asked again. A direction the answer lets through again is
+offered again by its own software traffic where the fast path carries it.
+Where the fast path does not -- every direction while an xfrm policy or a
+blocking default is configured, and one arriving through a tunnel, which only
+its sibling's software traffic offers -- nothing offers it again once its
+sibling is in hardware, whose counters keep the generation alive
+(`ft_software_reoffers()`): it would stay in software for the connection's
+life, hours for a long download through a tunnel. Refusing the
+sibling with it, as the router's own hooks are answered (below), would keep
+every tunnel upload in software for as long as ingress-only shaping stands,
+which is common and permanent. So the worker scans instead, under the backend
+transaction (`ft_tc_loosened()`): the installed directions through a device
+whose answer let go of something, found through the device's record -- a
+sibling crosses the very devices its direction does -- and retires each whose
+sibling is such a direction, is not installed, and saw something that could
+keep it out go from every device of its path, with nothing there keeping it
+out for certain now (`tc_invalidations`). The flow is offered again on its
+next packet, and both directions come in (A501). Both samples are asked the
+same questions: on the way in the answer for the sibling's protocol arriving
+plain, and, where an SA could decrypt it -- which only its own offer's walk
+would tell -- the ESP one too; on the way out what a device sends. A filter
+both samples show is no change, however often answers elsewhere come and go:
+the police the hardware applies to a plain TCP or UDP direction, which keep
+out only a decrypted sibling, retire nothing on their own. What the scan does
+retire on a change that may have let the sibling in, but did not -- the
+sibling refused for something else besides, or decrypted and still kept out --
+is offered once more, and its sibling refused as before.
 
-Two costs are accepted. The retire scan walks every installed direction with
-bottom halves off, but only after an answer tightened. And RTNL held for the
-walk, about once a second, is RTNL an admission's trylock can lose meanwhile:
-slightly more offers answered busy.
+Linux offers a flow's two directions back to back, each in a callback of its
+own, so a strip can be refused under the old answer -- first, where the
+connection was opened from beyond the tunnel -- and the scan run before its
+insert is admitted, finding nothing to retire. Each such refusal of a
+direction nothing offers again is recorded, by its generation's handle, with
+the scans run so far (`ft_tc_held`), and the sibling's admission asks after it
+(`ft_tc_held_admitted()`): a scan since the refusal, the refused direction
+still not installed and let in now, and the generation is retired then,
+counted the same way. A record is spent at that admission, and goes when a
+scan retires the generation or Linux deletes it; past those, the oldest of the
+256 goes first. While none is held, which is always where no such refusal is
+made, admission and deletion search nothing.
+
+Three costs are accepted. The retire scan walks every installed direction with
+bottom halves off, but only after an answer tightened. The sibling scan holds
+the backend transaction across the directions through a device whose answer
+let go of something, but only then. And RTNL held for the walk, about once a
+second, is RTNL an admission's trylock can lose meanwhile: slightly more offers
+answered busy.
 
 The bridged learner reads the same sample for a pair's ports and the devices
 below them, every filter counted: no flower profile is bound to a pair, and the
@@ -728,10 +768,6 @@ What remains:
 - a police filter is sampled at admission, as the conntrack mark is: one added
   after a direction was installed does not reach it until the direction is
   readmitted, and adding the filter retires nothing;
-- a direction software never offers again -- every direction while an xfrm
-  policy or a blocking default is configured, and one arriving through a tunnel
-  while its sibling stays in hardware (`ft_software_reoffers()`) -- stays in
-  software until it ends once tc has refused it, even after the tc goes;
 - an offloaded SA's inbound ESP is decrypted by SEC and reaches the classifier
   on the offline port, so it never crosses an ifb on a ppp device above the
   port, whatever is decided for the flow inside it;

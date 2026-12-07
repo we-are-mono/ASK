@@ -1308,16 +1308,23 @@ enum ft_mr_state ft_mr_admit(struct ft_mr_group *g,
 #define FT_TC_RX	BIT(1)
 #define FT_TC_RX_L4	BIT(2)
 #define FT_TC_RX_ESP	BIT(3)
+struct ft_tc_sample;
 bool ft_tc_known(void);
 bool ft_tc_any(void);
 u8 ft_tc_dev_bits(const struct net_device *dev);
 u8 ft_tc_index_bits(int ifindex);
+const struct ft_tc_sample *ft_tc_now(void);
+u8 ft_tc_sample_bits(const struct ft_tc_sample *s, const struct net_device *dev, int ifindex);
+const struct net_device *ft_tc_let_go(const struct ft_tc_sample *was,
+				      const struct ft_tc_sample *now, unsigned int *i);
 void ft_tc_kick(void);
 void ft_tc_exit(void);
-/* ask_flowtable_core.c, against that sample. */
+/* ask_flowtable_core.c, against that sample; and the sibling scan its worker
+ * asks for after an answer let go of something. */
 extern u64 ft_tc_refused;
 extern atomic64_t ft_tc_invalidations;
 bool ft_rule_tc_soft(const struct cdx_ft_rule *rule);
+void ft_tc_loosened(const struct ft_tc_sample *was, const struct ft_tc_sample *now);
 /* ask_flowtable_l2.c, for that sample's worker. */
 bool ft_l2_paired(void);
 

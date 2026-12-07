@@ -26,14 +26,20 @@
  * installed direction's offers read it again for those. A device whose answer
  * changed is said so in the log. Where the answer tightened, a direction
  * installed through the device that it now keeps out is retired within the
- * second, and so is every bridged pair through the device. Where it loosened,
- * nothing is retired: a direction it now lets through is offered again only
- * where software would offer it anyway (ft_software_reoffers()) -- not while
- * an xfrm policy is configured, nor one arriving through a tunnel while its
- * sibling stays in hardware, which stays in software until its flow ends --
- * and a bridged pair refused lately is asked again by its next frame. The
- * multicast learners ask tc for themselves, outside the transaction, and are
- * woken to.
+ * second, and so is every bridged pair through the device. Where it let go of
+ * something, nothing it admitted is retired: a direction it now lets through
+ * is offered again by its own software traffic (ft_software_reoffers()), and
+ * a bridged pair refused lately is asked again by its next frame. Not every
+ * direction is, though: one arriving through a tunnel is offered again only
+ * by its sibling's software traffic, and none is while an xfrm policy is
+ * configured, so once the sibling is in hardware, whose counters keep the
+ * generation alive, nothing would offer the direction again for the flow's
+ * life. The installed sibling of such a direction the old answer kept out and
+ * the new one lets in is retired instead, within the second, and the flow is
+ * offered again whole (ft_tc_loosened()); one admitted only after that scan
+ * is retired at its admission (ft_tc_held_admitted()). The multicast learners
+ * ask tc for themselves, outside the transaction, and are woken to, before
+ * that scan, which waits for the transaction.
  *
  * cdx's WireGuard fast path reads it too. It sends sealed frames and decrypted
  * packets straight onto a DPAA port's forwarding queues, and takes a peer's
@@ -45,12 +51,14 @@
  * memory for a pass, unload: it never goes on by a "no tc" nothing is asking
  * any more. The netdev chains on a port it asks of the port itself.
  *
- * Two costs are accepted. The retire scan walks every installed direction
+ * Three costs are accepted. The retire scan walks every installed direction
  * with bottom halves off, under ft_watch_lock, but only after an answer
- * tightened, which takes an operator's tc change. And RTNL held for the walk,
- * about once a second, is RTNL an admission's trylock can lose meanwhile
- * (cdx_ft_admission_begin()): slightly more offers answered busy, as any
- * other RTNL holder makes them.
+ * tightened, which takes an operator's tc change. The sibling scan holds the
+ * backend transaction across the installed directions through a device whose
+ * answer let go of something, but only then, which takes one too. And RTNL
+ * held for the walk, about once a second, is RTNL an admission's trylock can
+ * lose meanwhile (cdx_ft_admission_begin()): slightly more offers answered
+ * busy, as any other RTNL holder makes them.
  */
 #include "ask_flowtable_internal.h"
 
@@ -99,19 +107,50 @@ bool ft_tc_any(void)
 	return any;
 }
 
+/* What @s says of a device: by pointer, or by index for one a rule names only
+ * that way; nothing for neither. The published sample under RCU (ft_tc_now()),
+ * or one the worker holds, which only it frees. */
+u8 ft_tc_sample_bits(const struct ft_tc_sample *s, const struct net_device *dev, int ifindex)
+{
+	unsigned int i;
+
+	for (i = 0; s && (dev || ifindex) && i < s->n; i++)
+		if (dev ? s->dev[i].dev == dev : s->dev[i].ifindex == ifindex)
+			return s->dev[i].soft;
+	return 0;
+}
+
+/* The sample published last, or NULL while nothing is known. Under
+ * rcu_read_lock(), for as long as what it says is read. */
+const struct ft_tc_sample *ft_tc_now(void)
+{
+	return rcu_dereference(ft_tc_sample);
+}
+
+/* The next device, from *@i on, whose answer in @was the one in @now let go of
+ * something of, or NULL past the last: every such device had something to
+ * say before, so it is in @was. By pointer, which is only compared: a device
+ * since gone, its pointer another's, at worst names one more device to ask
+ * about. The worker's own samples (ft_tc_loosened()). */
+const struct net_device *ft_tc_let_go(const struct ft_tc_sample *was,
+				      const struct ft_tc_sample *now, unsigned int *i)
+{
+	const struct ft_tc_dev *d;
+
+	while (was && *i < was->n) {
+		d = &was->dev[(*i)++];
+		if (d->soft & ~ft_tc_sample_bits(now, d->dev, 0))
+			return d->dev;
+	}
+	return NULL;
+}
+
 static u8 ft_tc_find(const struct net_device *dev, int ifindex)
 {
-	const struct ft_tc_sample *s;
-	unsigned int i;
-	u8 soft = 0;
+	u8 soft;
 
 	rcu_read_lock();
-	s = rcu_dereference(ft_tc_sample);
-	for (i = 0; s && i < s->n; i++)
-		if (dev ? s->dev[i].dev == dev : s->dev[i].ifindex == ifindex) {
-			soft = s->dev[i].soft;
-			break;
-		}
+	soft = ft_tc_sample_bits(ft_tc_now(), dev, ifindex);
 	rcu_read_unlock();
 	return soft;
 }
@@ -231,7 +270,7 @@ static void ft_tc_workfn(struct work_struct *work)
 	struct ft_tc_sample *old, *new;
 	struct net_device *dev;
 	unsigned int n = 0;
-	bool tighter = false, looser = false, changed = false;
+	bool tighter = false, looser = false, let_go = false, changed = false;
 	u8 soft, was;
 
 	old = rcu_dereference_protected(ft_tc_sample, true);
@@ -266,6 +305,11 @@ static void ft_tc_workfn(struct work_struct *work)
 			ft_tc_report(dev, was, soft);
 			changed = true;
 			tighter |= !!(soft & ~was);
+			/* Any answer that went, the routed ones included: a
+			 * police the hardware applies going can let in a
+			 * direction only the plain answer kept out, a tunnel's
+			 * strip among them. */
+			let_go |= !!(was & ~soft);
 			/* A bridged pair meets the plain answers alone. Every
 			 * pair through a device whose answer tightened is
 			 * retired and asked again, which asks every refusal
@@ -291,8 +335,6 @@ static void ft_tc_workfn(struct work_struct *work)
 	rcu_assign_pointer(ft_tc_sample, new);
 	cdx_wg_tc_publish();
 	rtnl_unlock();
-	if (old)
-		kfree_rcu(old, rcu);
 	/* Published first, so an offer made meanwhile is judged by it, and so is
 	 * a pair asked again. */
 	if (tighter)
@@ -303,6 +345,14 @@ static void ft_tc_workfn(struct work_struct *work)
 		ft_mc_kick_all();
 		ft_mr_kick();
 	}
+	/* And so is an offer the sibling scan's retirements bring. Last, the
+	 * learners woken first: the scan waits for the transaction and holds
+	 * it. The old answer goes after the scan, which judges by it what was
+	 * let go of. */
+	if (let_go)
+		ft_tc_loosened(old, new);
+	if (old)
+		kfree_rcu(old, rcu);
 again:
 	if (ft_tc_wanted())
 		queue_delayed_work(cdx_ctl_wq, &ft_tc_work, FT_TC_INTERVAL);

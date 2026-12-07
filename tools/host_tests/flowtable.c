@@ -588,9 +588,41 @@ static void ft_l2_refusals_reset(void) { l2_refusal_resets++; }
 /* The tc sample (ask_flowtable_tc.c): what a case says a device runs in
  * software, found by pointer or by index as the adapter asks for it. Known
  * and empty unless a case says otherwise. */
-static struct { const struct net_device *dev; int ifindex; u8 soft; } tc_sample[6];
+struct tc_dev { const struct net_device *dev; int ifindex; u8 soft; };
+static struct tc_dev tc_sample[6];
 static unsigned tc_samples, tc_kicks, tc_exits;
 static bool tc_unknown;
+/* A sample as the adapter holds one, by pointer: the one published -- the
+ * case's, above -- or one a case keeps aside, as the worker keeps the answer
+ * a pass let go of to hand the walk it asks for (ft_tc_loosened()). */
+struct ft_tc_sample { const struct tc_dev *dev; unsigned n; };
+static const struct ft_tc_sample *ft_tc_now(void)
+{
+    static struct ft_tc_sample now;
+
+    now = (struct ft_tc_sample){ tc_sample, tc_samples };
+    return tc_unknown ? NULL : &now;
+}
+static u8 ft_tc_sample_bits(const struct ft_tc_sample *s, const struct net_device *dev, int ifindex)
+{
+    for (unsigned i = 0; s && (dev || ifindex) && i < s->n; i++)
+        if (dev ? s->dev[i].dev == dev : s->dev[i].ifindex == ifindex)
+            return s->dev[i].soft;
+    return 0;
+}
+/* The devices whose answer the published one let go of something of, as the
+ * worker's own iterator names them (flowtable_tc_sample.c runs that one). */
+static const struct net_device *ft_tc_let_go(const struct ft_tc_sample *was,
+                                             const struct ft_tc_sample *now, unsigned int *i)
+{
+    while (was && *i < was->n) {
+        const struct tc_dev *d = &was->dev[(*i)++];
+
+        if (d->soft & ~ft_tc_sample_bits(now, d->dev, 0))
+            return d->dev;
+    }
+    return NULL;
+}
 /* What a case has happen elsewhere the next time admission asks whether a
  * sample is known, or kicks for one: once each. */
 static void (*tc_known_hook)(void), (*tc_kick_hook)(void);
@@ -2372,6 +2404,18 @@ static struct basic bk, bm;
 static struct ipv4_addrs ik, im;
 static struct ports pk, pm;
 static struct tcp tk, tm;
+/* The records of refusals for tc live in the ring, counted off the ring
+ * itself: the adapter's own count, which spares it the search while it is
+ * zero, has to agree -- never more, never fewer, never wrapped below zero. */
+static unsigned held_live(void)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < FT_TC_HELD; i++)
+        n += !!ft_tc_held[i].handle;
+    assert(n == ft_tc_helds);
+    return n;
+}
 static void fixture(void)
 {
     /* Both ends plain by default: a case that wants a transform says so. */
@@ -2383,6 +2427,12 @@ static void fixture(void)
     ft_ipsec_genid = xfrm_genid = 0;
     assert(!ft_handle_refs && handle.refs <= 1);
     handle = (struct nf_flow_offload_handle){ .refs = 1 };
+    /* A new generation: the last one's deletion took any record of a
+     * refusal for tc with it (ft_tc_held_forget()). Whatever a case left,
+     * the count agreed with it. */
+    held_live();
+    memset(ft_tc_held, 0, sizeof(ft_tc_held));
+    ft_tc_helds = 0;
     assert(!gateway.refs && !alternate_gateway.refs && !neighbour.refs && !ft_neighbour_refs && ft_neigh_entries.next == &ft_neigh_entries);
     neighbour = (struct neighbour){ .tbl = &arp_tbl, .nud_state = NUD_PERMANENT,
                                   .ha = {2,0x11,0x22,0x33,0x44,0x55}, .dev = &out,
@@ -8327,6 +8377,541 @@ static void test_software_tc_arrival(void)
     ipsec_in_sa = 0;
 }
 
+/* The strip of the flow the insert fixture just admitted, offered as Linux
+ * offers it: the remote's packets arriving on `out` through the very tunnel
+ * the insert leaves by, the tuple turned round, leaving by `in` for the LAN
+ * host -- the same conntrack and handle, under the reply's cookie. Built on
+ * the insert's state rather than a fixture of its own: the insert is
+ * installed, holding the handle and the outer next hop. */
+static void strip_of_insert(struct net_device *tunnel)
+{
+    struct ports turned = { pk.dst, pk.src };
+
+    if (tunnel == &sit) {
+        struct in6_addr host = i6k.src;
+
+        i6k.src = i6k.dst;
+        i6k.dst = host;
+        route6.dst.dev = &in;
+        reverse_route6.dst.dev = tunnel;
+        neighbour.primary_key.in6 = host;
+    } else {
+        __be32 host = ik.src;
+
+        ik.src = ik.dst;
+        ik.dst = host;
+        route.dst.dev = &in;
+        reverse_route.dst.dev = tunnel;
+        neighbour.primary_key.ip = host;
+    }
+    pk = turned;
+    neighbour.dev = &in;
+    ingress_tunnel = egress_tunnel;
+    egress_tunnel = (struct nf_flow_tunnel){};
+    cls.nf_mtu = in.mtu;
+    cls.nf_ingress_ifindex = mk.ingress_ifindex = out.ifindex;
+    rule.action.entries[rule.action.num_entries - 1].dev = &in;
+    ethernet_dest(neighbour.ha);
+    source_mac(&in);
+    cls.cookie = 124;
+    cls.nf_dir = 1;
+}
+
+/* And back: the insert of the flow strip_of_insert() turned round, offered
+ * after its strip by the same generation -- the handle untouched, as Linux
+ * offers both directions of one flow in one work item. */
+static void insert_of_strip(struct net_device *tunnel)
+{
+    struct ports turned = { pk.dst, pk.src };
+
+    if (tunnel == &sit) {
+        struct in6_addr remote = i6k.src;
+
+        i6k.src = i6k.dst;
+        i6k.dst = remote;
+        route6.dst.dev = tunnel;
+        reverse_route6.dst.dev = &in;
+        neighbour.primary_key.in6 = remote;
+    } else {
+        __be32 remote = ik.src;
+
+        ik.src = ik.dst;
+        ik.dst = remote;
+        route.dst.dev = tunnel;
+        reverse_route.dst.dev = &in;
+        neighbour.primary_key.ip = remote;
+    }
+    pk = turned;
+    neighbour.dev = &out;
+    egress_tunnel = ingress_tunnel;
+    ingress_tunnel = (struct nf_flow_tunnel){};
+    cls.nf_mtu = tunnel->mtu;
+    cls.nf_ingress_ifindex = mk.ingress_ifindex = in.ifindex;
+    rule.action.entries[rule.action.num_entries - 1].dev = &out;
+    tunnel_ethernet_dest(tunnel);
+    source_mac(&out);
+    cls.cookie = 123;
+    cls.nf_dir = 0;
+}
+
+/* What the sample's worker hands the sibling scan when an answer let go
+ * of something: the answer before -- here one device's -- and the one it
+ * published, which is the case's own. */
+static void loosen(const struct net_device *dev, u8 soft)
+{
+    struct tc_dev was[] = { { dev, dev ? dev->ifindex : 0, soft } };
+
+    ft_tc_loosened(&(struct ft_tc_sample){ was, ARRAY_SIZE(was) }, ft_tc_now());
+}
+
+/* A direction nothing but a retirement offers again stays in software for its
+ * connection's life once tc refused it and its sibling went into hardware: a
+ * tunnel's strip, offered again only by its insert's software traffic, which
+ * stops once the insert is in hardware (ft_software_reoffers()); and every
+ * direction while a policy is configured. The hardware sibling's counters keep
+ * the generation alive, so nothing would ever offer it again. Once the tc that
+ * kept it out goes, the sibling scan the sample's worker asks for (ft_tc_loosened())
+ * retires the installed direction whose sibling is not installed, and the
+ * flow is offered again whole (A501). It leaves alone one whose sibling is in
+ * hardware, one whose sibling software offers again on its own, one no answer
+ * that went kept its sibling out, and one whose sibling the answer standing
+ * still keeps out. */
+static void test_software_tc_loosened(void)
+{
+    const u8 every_rx = FT_TC_RX | FT_TC_RX_L4 | FT_TC_RX_ESP;
+    struct cdx_ft_binding wan = { .dev = &out, .entries = LIST_HEAD_INIT(wan.entries) };
+    struct net_device *tunnels[] = { &sit, &ip6tnl };
+    u64 refused, retired;
+
+    for (unsigned t = 0; t < ARRAY_SIZE(tunnels); t++) {
+        struct net_device *tunnel = tunnels[t];
+
+        /* SQM's ifb on the WAN port, the port below the tunnel, shaping
+         * the download: the insert -- the upload, in from the LAN and out
+         * through the tunnel -- is admitted, and its strip refused before
+         * RTNL, counted, retiring nothing. */
+        if (tunnel == &sit) sit_out_fixture(); else ip6tnl_out_fixture();
+        cls.command = FLOW_CLS_REPLACE;
+        tc_only(&out, out.ifindex, every_rx);
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        assert(ft_find(&binding, cls.cookie)->rule.out_tunnel.present);
+        strip_of_insert(tunnel);
+        refused = ft_tc_refused;
+        assert(ft_tc_offer_refused(&cls, wan.dev));
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == -EOPNOTSUPP);
+        assert(ft_tc_refused == refused + 1 && ft_count == 1 && !handle.invalid);
+
+        /* An answer that tightens, or one on a device the strip does not
+         * cross, retires nothing; nor does one whose shaping went while
+         * another filter there still keeps the strip out. */
+        retired = ft_tc_invalidations;
+        loosen(NULL, 0);
+        loosen(&decoy, FT_TC_TX | every_rx);
+        loosen(&out, FT_TC_TX | every_rx);
+        tc_only(&out, out.ifindex, FT_TC_RX);
+        loosen(&out, every_rx);
+        assert(!handle.invalid && ft_tc_invalidations == retired);
+
+        /* The shaping goes: the insert is retired, counted as tc's, and its
+         * entry taken out by the retirement worker, so Netfilter offers the
+         * flow again whole. Every filter counts against a tunnelled
+         * arrival, so a police the hardware applies, which meters no outer
+         * packet, kept it out too. */
+        assert(held_live() == 1);
+        tc_samples = 0;
+        loosen(&out, FT_TC_RX);
+        assert(handle.invalid && ft_tc_invalidations == retired + 1);
+        /* The strip's record goes with the retirement. */
+        assert(!held_live());
+        ft_retire_workfn(NULL);
+        assert(!ft_count);
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+
+        /* The same once the tc on the tunnel's own device goes, or what the
+         * LAN port sends -- the way the strip leaves. */
+        for (unsigned where = 0; where < 2; where++) {
+            const struct net_device *dev = where ? &in : tunnel;
+            u8 soft = where ? FT_TC_TX : FT_TC_RX;
+
+            if (tunnel == &sit) sit_out_fixture(); else ip6tnl_out_fixture();
+            cls.command = FLOW_CLS_REPLACE;
+            tc_only(dev, dev->ifindex, soft);
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+            strip_of_insert(tunnel);
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == -EOPNOTSUPP);
+            tc_samples = 0;
+            retired = ft_tc_invalidations;
+            loosen(dev, soft);
+            assert(handle.invalid && ft_tc_invalidations == retired + 1);
+            ft_retire_workfn(NULL);
+            assert(!ft_count);
+            drop_dev_records();
+        }
+
+        /* An insert whose strip is in hardware is left alone: nothing about
+         * the flow is in software. */
+        if (tunnel == &sit) sit_out_fixture(); else ip6tnl_out_fixture();
+        cls.command = FLOW_CLS_REPLACE;
+        tc_samples = 0;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        strip_of_insert(tunnel);
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == 0 && ft_count == 2);
+        assert(ft_find(&wan, cls.cookie)->rule.in_tunnel.present);
+        retired = ft_tc_invalidations;
+        loosen(&out, every_rx);
+        assert(!handle.invalid && ft_tc_invalidations == retired && ft_count == 2);
+        while (ft_entries.next != &ft_entries)
+            assert(ft_remove(list_entry(ft_entries.next, struct cdx_ft_entry, list)) == 0);
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    }
+
+    /* A flow through no tunnel: its download meets the software fast path,
+     * whose refresh offers the flow again about once a second, so the
+     * upload in hardware is left alone when the shaping goes -- the
+     * download's next offer comes in on its own. */
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    tc_only(&out, out.ifindex, every_rx);
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+    tc_samples = 0;
+    retired = ft_tc_invalidations;
+    loosen(&out, every_rx);
+    assert(!handle.invalid && ft_tc_invalidations == retired);
+    assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+    drop_dev_records();
+    /* While a policy is configured, nothing offers the download again
+     * either: the same flow's upload is retired. */
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    xfrm_policies = true;
+    tc_only(&out, out.ifindex, every_rx);
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+    tc_samples = 0;
+    retired = ft_tc_invalidations;
+    loosen(&out, every_rx);
+    assert(handle.invalid && ft_tc_invalidations == retired + 1);
+    ft_retire_workfn(NULL);
+    assert(!ft_count);
+    drop_dev_records();
+    /* Judged as the download would be: the police the hardware applies to a
+     * UDP direction aside. A filter that stays keeps it out, and the upload
+     * stays; once the police alone are left, it comes in. */
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    xfrm_policies = true;
+    tc_only(&out, out.ifindex, every_rx);
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+    retired = ft_tc_invalidations;
+    loosen(&out, FT_TC_TX | every_rx);
+    assert(!handle.invalid && ft_tc_invalidations == retired);
+    tc_only(&out, out.ifindex, FT_TC_RX | FT_TC_RX_ESP);
+    loosen(&out, every_rx);
+    assert(handle.invalid && ft_tc_invalidations == retired + 1);
+    ft_retire_workfn(NULL);
+    assert(!ft_count);
+    drop_dev_records();
+    assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    tc_samples = 0;
+    tc_unknown = false;
+    xfrm_policies = false;
+}
+
+/* A filter the sample shows on the sibling's way in before an answer let go
+ * of something and after it went nowhere, and retires nothing however often
+ * answers come and go: the police the hardware applies to a plain UDP
+ * direction -- a flower police offloaded (RX and RX_ESP), a matchall one (RX)
+ * -- with a policy configured, where it keeps out only a sibling an SA
+ * decrypts, unknown here. Nor does what went where it cannot have kept the
+ * sibling out: what the WAN port sends, which the sibling arrives by. */
+static void test_software_tc_loosened_unchanged(void)
+{
+    const u8 police[] = { FT_TC_RX | FT_TC_RX_ESP, FT_TC_RX };
+    u64 retired;
+
+    for (unsigned p = 0; p < ARRAY_SIZE(police); p++) {
+        fixture(); cls.command = FLOW_CLS_REPLACE;
+        xfrm_policies = true;
+        tc_only(&out, out.ifindex, police[p]);
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        retired = ft_tc_invalidations;
+        for (unsigned again = 0; again < 3; again++) {
+            loosen(&out, police[p]);
+            loosen(&out, FT_TC_TX | police[p]);
+            loosen(&decoy, FT_TC_TX | FT_TC_RX | FT_TC_RX_L4 | FT_TC_RX_ESP);
+        }
+        assert(!handle.invalid && ft_tc_invalidations == retired && ft_count == 1);
+        assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+        drop_dev_records();
+    }
+    assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    tc_samples = 0;
+    xfrm_policies = false;
+}
+
+/* What the key a sibling would take is built from, and which filters judge
+ * it. A strip comes in through the translation its insert made: its key is
+ * the insert's translated tuple turned round, so a 4o6 insert behind SNAT
+ * whose strip is installed is left alone, and one whose strip is not is
+ * retired. And a sibling an SA decrypts arrives as ESP, which the port's
+ * police filters keep out where the hardware applies none of them to it: the
+ * encrypting direction, installed while they kept its sibling out, is retired
+ * once they go. */
+static void nat4o6_out_fixture(void)
+{
+    snat_fixture(true, true);
+    tunnel_devices();
+    route.dst.dev = &ip6tnl;
+    cls.nf_mtu = ip6tnl.mtu;
+    tnl6_hop(&egress_tunnel, out.ifindex);
+    tunnel_ethernet_dest(&ip6tnl);
+    outer_neighbour(&out, AF_INET6);
+}
+
+/* The strip of the NAT'd insert above: to the address and port the insert
+ * left from, edited back to the LAN host's. */
+static void strip_of_nat_insert(void)
+{
+    strip_of_insert(&ip6tnl);
+    ik.dst = htonl(0xcb007104);
+    pk.dst = htons(40000);
+    rule.action.entries[4].mangle.offset = 16;
+    rule.action.entries[4].mangle.val = htonl(0xc0000202);
+    memcpy(&rule.action.entries[5].mangle.val, (const u8[]){ 0, 0, 0x27, 0x10 }, 4);
+    memcpy(&rule.action.entries[5].mangle.mask, (const u8[]){ 0xff, 0xff, 0, 0 }, 4);
+}
+
+static void test_software_tc_loosened_keys(void)
+{
+    const u8 every_rx = FT_TC_RX | FT_TC_RX_L4 | FT_TC_RX_ESP;
+    struct cdx_ft_binding wan = { .dev = &out, .entries = LIST_HEAD_INIT(wan.entries) };
+    u64 retired;
+
+    /* Behind SNAT, the strip installed: left alone. */
+    nat4o6_out_fixture(); cls.command = FLOW_CLS_REPLACE;
+    tc_samples = 0;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+    struct cdx_ft_entry *insert = ft_find(&binding, cls.cookie);
+    assert(insert->rule.out_tunnel.present && is4(&insert->rule.new_src, htonl(0xcb007104)));
+    strip_of_nat_insert();
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == 0 && ft_count == 2);
+    assert(is4(&ft_find(&wan, cls.cookie)->rule.dst, htonl(0xcb007104)));
+    retired = ft_tc_invalidations;
+    loosen(&out, every_rx);
+    assert(!handle.invalid && ft_tc_invalidations == retired && ft_count == 2);
+    while (ft_entries.next != &ft_entries)
+        assert(ft_remove(list_entry(ft_entries.next, struct cdx_ft_entry, list)) == 0);
+    drop_dev_records();
+    /* And not installed, refused for what the WAN port receives: retired
+     * once that goes. */
+    nat4o6_out_fixture(); cls.command = FLOW_CLS_REPLACE;
+    tc_only(&out, out.ifindex, every_rx);
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+    strip_of_nat_insert();
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == -EOPNOTSUPP && ft_count == 1);
+    tc_samples = 0;
+    loosen(&out, every_rx);
+    assert(handle.invalid && ft_tc_invalidations == retired + 1);
+    ft_retire_workfn(NULL);
+    assert(!ft_count);
+    drop_dev_records();
+
+    /* An SA's direction, its decrypted sibling kept out by the police on the
+     * WAN port, which the hardware applies to no ESP: retired once they go. */
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    xfrm_policies = true; ipsec_sa = 7;
+    tc_only(&out, out.ifindex, FT_TC_RX | FT_TC_RX_ESP);
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+    assert(ft_find(&binding, cls.cookie)->rule.sa_handle == 7);
+    retired = ft_tc_invalidations;
+    tc_samples = 0;
+    loosen(&out, FT_TC_RX | FT_TC_RX_ESP);
+    assert(handle.invalid && ft_tc_invalidations == retired + 1);
+    ft_retire_workfn(NULL);
+    assert(!ft_count);
+    drop_dev_records();
+    assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    xfrm_policies = false; ipsec_sa = 0;
+}
+
+/* A strip is refused before its insert is offered where the connection was
+ * opened from beyond the tunnel: Netfilter offers the original direction
+ * first. An answer that let it in, published and scanned for between the
+ * two, finds no insert to retire -- so the insert's own admission does: it
+ * retires the generation if a sibling refused for tc before that scan is
+ * still not installed and the answer standing lets it in, and the flow is
+ * offered again whole. Once; and never without such a scan between, or when
+ * the answer standing still keeps the sibling out. */
+static void test_software_tc_refused_before_scan(void)
+{
+    const u8 every_rx = FT_TC_RX | FT_TC_RX_L4 | FT_TC_RX_ESP;
+    struct cdx_ft_binding wan = { .dev = &out, .entries = LIST_HEAD_INIT(wan.entries) };
+    u64 retired;
+
+    for (unsigned order = 0; order < 3; order++) {
+        for (unsigned tunnel = 0; tunnel < 2; tunnel++) {
+            struct net_device *dev = tunnel ? &ip6tnl : &sit;
+
+            if (tunnel) ip6tnl_out_fixture(); else sit_out_fixture();
+            tc_only(&out, out.ifindex, every_rx);
+            strip_of_insert(dev);
+            cls.command = FLOW_CLS_REPLACE;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == -EOPNOTSUPP && !ft_count);
+            assert(held_live() == 1);
+            retired = ft_tc_invalidations;
+            if (order == 0) {
+                /* The answer lets the strip in; the scan finds nothing. */
+                tc_samples = 0;
+                loosen(&out, every_rx);
+            } else if (order == 2) {
+                /* An answer let go of something, but not what keeps the
+                 * strip out. */
+                loosen(&out, FT_TC_TX | every_rx);
+            }
+            assert(ft_tc_invalidations == retired && !handle.invalid);
+            /* The insert, the same generation's other direction. */
+            insert_of_strip(dev);
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+            assert(handle.invalid == !order && ft_tc_invalidations == retired + !order);
+            /* Spent, whatever the admission decided. */
+            assert(!held_live());
+            if (!order) {
+                ft_retire_workfn(NULL);
+                assert(!ft_count);
+                drop_dev_records();
+                /* Spent: a later insert of a generation under the same
+                 * handle -- Linux's next, its handle at the same address --
+                 * is admitted and stays. */
+                handle = (struct nf_flow_offload_handle){ .refs = 1 };
+                assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+                assert(!handle.invalid && ft_tc_invalidations == retired + 1);
+            }
+            assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+            drop_dev_records();
+        }
+    }
+    /* A generation torn down takes its record with it, its deletion taken
+     * at once or deferred while the transaction was held: the next one
+     * under the same handle, admitted after a scan, is left alone. */
+    for (unsigned deferred = 0; deferred < 2; deferred++) {
+        sit_out_fixture();
+        tc_only(&out, out.ifindex, every_rx);
+        strip_of_insert(&sit);
+        cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == -EOPNOTSUPP && !ft_count);
+        assert(held_live() == 1);
+        handle.invalid = true;
+        cls.command = FLOW_CLS_DESTROY;
+        transaction_busy = deferred;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == 0);
+        transaction_busy = false;
+        assert(held_live() == (unsigned)deferred);
+        if (deferred)
+            ft_retire_workfn(NULL);
+        assert(!held_live());
+        tc_samples = 0;
+        retired = ft_tc_invalidations;
+        loosen(&out, every_rx);
+        handle = (struct nf_flow_offload_handle){ .refs = 1 };
+        insert_of_strip(&sit);
+        cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        assert(!handle.invalid && ft_tc_invalidations == retired);
+        assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+        drop_dev_records();
+    }
+    /* The refused direction itself admitted after a scan -- its sibling's
+     * software traffic offering the flow again, say -- has nothing to retire:
+     * the record was of its own refusal, and it is in now. */
+    for (unsigned tunnel = 0; tunnel < 2; tunnel++) {
+        struct net_device *dev = tunnel ? &ip6tnl : &sit;
+
+        if (tunnel) ip6tnl_out_fixture(); else sit_out_fixture();
+        tc_only(&out, out.ifindex, every_rx);
+        strip_of_insert(dev);
+        cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == -EOPNOTSUPP && !ft_count);
+        assert(held_live() == 1);
+        tc_samples = 0;
+        retired = ft_tc_invalidations;
+        loosen(&out, every_rx);
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == 0 && ft_count == 1);
+        assert(ft_find(&wan, cls.cookie)->rule.in_tunnel.present);
+        assert(!handle.invalid && ft_tc_invalidations == retired && !held_live());
+        assert(ft_remove(ft_find(&wan, cls.cookie)) == 0);
+        drop_dev_records();
+    }
+    assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    tc_samples = 0;
+}
+
+/* The other direction of the plain fixture's flow, offered by the same
+ * generation after it: arriving on `out`, leaving by `in` for the host the
+ * first came from, encrypted by an SA, under the reply's cookie. */
+static void encrypting_sibling(void)
+{
+    __be32 host = ik.src;
+
+    ik.src = ik.dst;
+    ik.dst = host;
+    pk = (struct ports){ pk.dst, pk.src };
+    route.dst.dev = &in;
+    reverse_route.dst.dev = &out;
+    neighbour.dev = &in;
+    neighbour.primary_key.ip = host;
+    cls.nf_ingress_ifindex = mk.ingress_ifindex = out.ifindex;
+    rule.action.entries[rule.action.num_entries - 1].dev = &in;
+    ethernet_dest(neighbour.ha);
+    source_mac(&in);
+    ipsec_in_sa = 0;
+    ipsec_sa = 7;
+    cls.cookie = 124;
+    cls.nf_dir = 1;
+}
+
+/* A connection opened from beyond an SA: its first direction is the one the
+ * SA decrypts, offered first. With a flower police on the port it arrives by,
+ * which the hardware applies to the plain TCP and UDP directions and to no
+ * ESP, it is let through before RTNL -- the offer cannot know of the SA -- and
+ * refused by the walk, which finds it; and recorded there, a policy being
+ * configured, so that nothing offers it again. The encrypting direction is
+ * admitted after it. With no scan between, the record says nothing: the
+ * refusal was judged by the answer standing, and retiring the generation for
+ * it would only see it refused again, every pass of Linux's GC. With a scan
+ * between that let the police go, the admission retires the generation. */
+static void test_software_tc_decrypted_refused_in_parse(void)
+{
+    const u8 police = FT_TC_RX | FT_TC_RX_ESP;
+    struct cdx_ft_binding wan = { .dev = &out, .entries = LIST_HEAD_INIT(wan.entries) };
+    u64 refused, retired;
+
+    for (unsigned scan = 0; scan < 2; scan++) {
+        fixture(); cls.command = FLOW_CLS_REPLACE;
+        xfrm_policies = true; ipsec_in_sa = 8;
+        tc_only(&in, in.ifindex, police);
+        assert(!ft_tc_offer_refused(&cls, binding.dev));
+        refused = ft_tc_refused; retired = ft_tc_invalidations;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP && !ft_count);
+        assert(ft_tc_refused == refused + 1 && held_live() == 1);
+        if (scan) {
+            tc_samples = 0;
+            loosen(&in, police);
+        }
+        encrypting_sibling();
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == 0 && ft_count == 1);
+        assert(ft_find(&wan, cls.cookie)->rule.sa_handle == 7);
+        assert(handle.invalid == !!scan && ft_tc_invalidations == retired + scan);
+        assert(!held_live());
+        if (scan)
+            ft_retire_workfn(NULL);
+        else
+            assert(ft_remove(ft_find(&wan, cls.cookie)) == 0);
+        assert(!ft_count);
+        drop_dev_records();
+    }
+    assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    tc_samples = 0;
+    xfrm_policies = false; ipsec_sa = ipsec_in_sa = 0;
+}
+
 /* A direction the MTU bound keeps out, offered again for as long as software
  * forwards it: refused before RTNL, never counted busy, retiring nothing. */
 static void test_mtu_before_admission(void)
@@ -13155,6 +13740,11 @@ int main(void)
     test_tunnel_received_hooks();
     test_software_tc();
     test_software_tc_arrival();
+    test_software_tc_loosened();
+    test_software_tc_loosened_keys();
+    test_software_tc_refused_before_scan();
+    test_software_tc_decrypted_refused_in_parse();
+    test_software_tc_loosened_unchanged();
     test_mtu_before_admission();
     test_mtu_refusal_sound();
     test_mtu_port_bound();

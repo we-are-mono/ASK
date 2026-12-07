@@ -66,9 +66,10 @@ def test_tc_is_never_asked_inside_the_transaction():
     classifier a concurrent delete unlinked, and its destroy can drain the
     port's egress, which takes the backend transaction. So the walk asserts
     it is outside it, and what decides inside it -- routed admission and its
-    rechecks, the bridged learner -- reads the sample a worker takes under
-    RTNL, which walks tc under none of the transaction, ft_watch_lock,
-    ft_mc_lock or any learner's lock."""
+    rechecks, the bridged learner, the sibling scan an answer letting go of
+    something asks for -- reads the sample a worker takes under RTNL, which
+    walks tc under none of the transaction, ft_watch_lock, ft_mc_lock or any
+    learner's lock."""
     source = flowtable_source()
     walk = function(source, "ft_dev_tc_soft_for")
     assert walk.index("cdx_ft_assert_not_held();") < walk.index("rtnl_dereference(")
@@ -77,7 +78,8 @@ def test_tc_is_never_asked_inside_the_transaction():
     asks = ("ft_dev_tc_soft(", "ft_dev_stack_tc_soft(", "ft_dev_tc_soft_routed(")
     for name in ("ft_l2_resolve", "ft_l2_admit", "ft_l2_current", "ft_parse",
                  "ft_entry_bounded", "ft_rule_callback", "ft_rule_tc_soft",
-                 "ft_tc_offer_refused"):
+                 "ft_tc_offer_refused", "ft_tc_loosened", "ft_tc_sibling_sides",
+                 "ft_tc_sibling_let_in", "ft_tc_held_admitted", "ft_sibling_installed"):
         body = function(source, name)
         for ask in asks:
             assert ask not in body, (name, ask)
@@ -131,18 +133,32 @@ def test_tc_is_never_asked_inside_the_transaction():
     assert worker.index("rcu_assign_pointer(") < worker.index("ft_tc_retire();")
     assert worker.index("rcu_assign_pointer(") < worker.index("ft_l2_refusals_reset();")
     assert "cdx_ft_begin" not in function(source, "ft_tc_retire")
+    # The sibling scan takes the transaction, so it runs once RTNL is let go,
+    # after the publication, and before the answer it judges what was let go
+    # of by is freed.
+    scan = worker.index("ft_tc_loosened(old, new);")
+    assert worker.rindex("rtnl_unlock();") < scan
+    assert scan < worker.index("kfree_rcu(old, rcu);", worker.index("rcu_assign_pointer("))
+    # The learners are told before it: it waits for the transaction.
+    for told in ("ft_l2_refusals_reset();", "ft_mc_kick_all();", "ft_mr_kick();"):
+        assert worker.index(told) < scan, told
+    loosened = function(source, "ft_tc_loosened")
+    assert loosened.index("cdx_ft_begin();") < loosened.index("list_for_each_entry(")
+    assert loosened.count("cdx_ft_begin();") == loosened.count("cdx_ft_end();") == 1
 
 
 def test_tc_sample_worker(tmp_path):
     """The worker that samples tc for the decisions taken inside the
     transaction, compiled from the adapter's source over stub devices: what it
     publishes and forgets, which installed directions a tighter answer
-    retires, and what it tells the bridged learner -- a tighter answer
-    retires every pair through the device, a looser one retires none and asks
-    the refusals again, and one only routed directions meet does neither --
-    and cdx's WireGuard fast path, which is told every device's answer each
-    pass, keeps the sampling going while a WireGuard device is registered,
-    and is told to forget it with the sample (A462)."""
+    retires, when it asks for the sibling scan -- after a pass whose answer
+    let go of anything, handed the answer it replaced and the one it
+    published (A501) -- and what it tells the bridged learner -- a tighter
+    answer retires every pair through the device, a looser one retires none
+    and asks the refusals again, and one only routed directions meet does
+    neither -- and cdx's WireGuard fast path, which is told every device's
+    answer each pass, keeps the sampling going while a WireGuard device is
+    registered, and is told to forget it with the sample (A462)."""
     header = (ROOT / "cdx/ask_flowtable_internal.h").read_text()
     bits = re.findall(r"^#define FT_TC_(?:TX|RX\w*)\s.*$", header, re.MULTILINE)
     assert len(bits) == 4, bits

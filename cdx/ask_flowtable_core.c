@@ -299,6 +299,87 @@ static bool ft_owner_is_handle(const struct ft_owner *owner,
 	return owner->ops == &ft_nf_owner_ops && ft_nf_handle(owner) == handle;
 }
 
+/* Directions refused for tc that software never offers again
+ * (ft_software_reoffers()): a tunnel's strip, which only its insert's software
+ * traffic offers, and every direction while an xfrm policy or a blocking
+ * default is configured. Linux offers a flow's original direction and then its
+ * reply in one work item, each its own callback under the transaction, so an
+ * answer letting such a direction in can be published, and scanned for
+ * (ft_tc_loosened()), between a refusal of it and its sibling's admission:
+ * the scan finds no sibling to retire, the sibling is admitted under the new
+ * answer, and its hardware counters then keep the generation alive with the
+ * refused direction in software until the connection ends. So each refusal
+ * is recorded here, by the generation's handle -- compared, never followed,
+ * and holding no reference -- with the direction refused and how many scans
+ * had run, and the sibling's admission asks (ft_tc_held_admitted()): a scan
+ * since the refusal, the refused direction still not installed and let in
+ * now, and the generation is retired after all.
+ *
+ * A record is spent at the first admission of either of its generation's
+ * directions, and goes when a scan retires the generation or Linux tears it
+ * down. Past those, at most FT_TC_HELD are kept, the oldest going first: a
+ * record survives the next FT_TC_HELD - 1 refusals of other generations,
+ * where the window it closes is the gap between two callbacks of one work
+ * item. A stale one -- its generation gone without a deletion reaching here,
+ * its handle's memory since another's -- costs at most that generation one
+ * readmission. In the transaction, as every admission and deletion is. */
+#define FT_TC_HELD 256U
+struct ft_tc_held {
+	const struct nf_flow_offload_handle *handle;
+	u32 scans;
+	u8 dir;
+};
+static struct ft_tc_held ft_tc_held[FT_TC_HELD];
+static unsigned int ft_tc_held_next;
+/* The records live in it: while none is, which is always where no such
+ * refusal is ever made, nothing searches it. */
+static unsigned int ft_tc_helds;
+/* Sibling scans run, each taking a number of its own. */
+static u32 ft_tc_scans;
+
+static struct ft_tc_held *ft_tc_held_find(const struct nf_flow_offload_handle *handle)
+{
+	unsigned int i;
+
+	for (i = 0; handle && ft_tc_helds && i < FT_TC_HELD; i++)
+		if (ft_tc_held[i].handle == handle)
+			return &ft_tc_held[i];
+	return NULL;
+}
+
+/* Direction @dir of @handle's generation refused for tc, nothing offering it
+ * again: recorded as of the scans run so far, in place of an earlier record
+ * of the generation, or else of the oldest. */
+static void ft_tc_held_note(const struct nf_flow_offload_handle *handle, u8 dir)
+{
+	struct ft_tc_held *held = ft_tc_held_find(handle);
+
+	if (!handle)
+		return;
+	if (!held) {
+		held = &ft_tc_held[ft_tc_held_next];
+		ft_tc_held_next = (ft_tc_held_next + 1) % FT_TC_HELD;
+		if (!held->handle)
+			ft_tc_helds++;
+	}
+	*held = (struct ft_tc_held){ .handle = handle, .scans = ft_tc_scans, .dir = dir };
+}
+
+/* A record done with: spent by an admission, or dropped. */
+static void ft_tc_held_spend(struct ft_tc_held *held)
+{
+	held->handle = NULL;
+	ft_tc_helds--;
+}
+
+static void ft_tc_held_forget(const struct nf_flow_offload_handle *handle)
+{
+	struct ft_tc_held *held = ft_tc_held_find(handle);
+
+	if (held)
+		ft_tc_held_spend(held);
+}
+
 /* A Linux deletion that found the transaction held (ft_rule_callback()):
  * what the retirement worker needs to find its entry without walking the
  * table. The binding is only compared, never dereferenced -- it may be
@@ -365,6 +446,8 @@ static bool ft_retire_deferred(void)
 			ft_unlink(entry);
 			n++;
 		}
+		/* Torn down: nothing is admitted for it again. */
+		ft_tc_held_forget(deferred->handle);
 		nf_flow_offload_handle_put(deferred->handle);
 		kfree(deferred);
 	}
@@ -2195,7 +2278,8 @@ static bool ft_fast_path(bool tunnel_in, bool decrypted)
  * A direction through a tunnel is offered again only by its sibling's
  * software traffic, which stops the moment the sibling is in hardware; and in
  * either case it is then the sibling's hardware counters that keep the
- * generation alive. */
+ * generation alive. Where tc kept such a direction out, the sibling is
+ * retired once it goes, so the flow is offered again (ft_tc_loosened()). */
 static bool ft_software_reoffers(const struct flow_cls_offload *cls)
 {
 	return cls->nf_tunnel_reverse &&
@@ -2232,20 +2316,23 @@ static u8 ft_tc_rx_bit(bool tunnel_in, bool decrypted, u8 proto)
 	}
 }
 
-/* What the sample says of one side's devices, together. */
-static u8 ft_tc_side(const struct net_device *port, const struct net_device *logical,
-		     const struct net_device *bridge, const struct cdx_ft_vlan *vlan, u8 vlans,
+/* What sample @s says of one side's devices, together. */
+static u8 ft_tc_side(const struct ft_tc_sample *s, const struct net_device *port,
+		     const struct net_device *logical, const struct net_device *bridge,
+		     const struct cdx_ft_vlan *vlan, u8 vlans,
 		     const struct cdx_ft_session *session, const struct cdx_ft_tunnel *tunnel)
 {
-	u8 soft = ft_tc_dev_bits(port) | ft_tc_dev_bits(logical) | ft_tc_dev_bits(bridge);
+	u8 soft = ft_tc_sample_bits(s, port, 0) | ft_tc_sample_bits(s, logical, 0) |
+		  ft_tc_sample_bits(s, bridge, 0);
 	u8 i;
 
 	for (i = 0; i < vlans; i++)
-		soft |= ft_tc_index_bits(vlan[i].ifindex);
+		soft |= ft_tc_sample_bits(s, NULL, vlan[i].ifindex);
 	if (session->present)
-		soft |= ft_tc_index_bits(session->lower_ifindex);
+		soft |= ft_tc_sample_bits(s, NULL, session->lower_ifindex);
 	if (tunnel->present)
-		soft |= ft_tc_index_bits(tunnel->ifindex) | ft_tc_index_bits(tunnel->lower_ifindex);
+		soft |= ft_tc_sample_bits(s, NULL, tunnel->ifindex) |
+			ft_tc_sample_bits(s, NULL, tunnel->lower_ifindex);
 	return soft;
 }
 
@@ -2263,18 +2350,25 @@ static u8 ft_tc_side(const struct net_device *port, const struct net_device *log
  * the whole stack counts on the way in. */
 bool ft_rule_tc_soft(const struct cdx_ft_rule *rule)
 {
+	const struct ft_tc_sample *s;
+	bool soft;
 	u8 in;
 
 	if (!ft_tc_any())
 		return false;
+	/* One sample for the whole question. */
+	rcu_read_lock();
+	s = ft_tc_now();
 	if (!rule->xlat_family && ft_fast_path(rule->in_tunnel.present, rule->in_sa_handle))
-		in = ft_tc_dev_bits(rule->in);
+		in = ft_tc_sample_bits(s, rule->in, 0);
 	else
-		in = ft_tc_side(rule->in, rule->in_logical, rule->in_bridge, rule->in_vlan,
+		in = ft_tc_side(s, rule->in, rule->in_logical, rule->in_bridge, rule->in_vlan,
 				rule->in_vlans, &rule->in_session, &rule->in_tunnel);
-	return (in & ft_tc_rx_bit(rule->in_tunnel.present, rule->in_sa_handle, rule->proto)) ||
-	       (ft_tc_side(rule->out, rule->out_logical, rule->out_bridge, rule->out_vlan,
+	soft = (in & ft_tc_rx_bit(rule->in_tunnel.present, rule->in_sa_handle, rule->proto)) ||
+	       (ft_tc_side(s, rule->out, rule->out_logical, rule->out_bridge, rule->out_vlan,
 			   rule->out_vlans, &rule->out_session, &rule->out_tunnel) & FT_TC_TX);
+	rcu_read_unlock();
+	return soft;
 }
 
 /* The same decided from the offer alone, before RTNL and the walk, for the
@@ -2671,6 +2765,10 @@ static int ft_parse(struct cdx_ft_binding *binding,
 	 * answered busy (ft_rule_callback()). */
 	if (ft_rule_tc_soft(out)) {
 		ft_tc_refused++;
+		/* Nothing offers it again: its sibling's admission asks after it
+		 * (ft_tc_held_admitted()). */
+		if (!ft_software_reoffers(cls))
+			ft_tc_held_note(cls->nf_handle, cls->nf_dir);
 		ask_dbg(ASK_DBG_DEVICE, "tc in software on %s or %s, or a device between\n",
 			netdev_name(out->in_logical), netdev_name(out->out_logical));
 		return ask_refuse(-EOPNOTSUPP);
@@ -2968,6 +3066,172 @@ bool ft_install_current(const struct cdx_ft_entry *entry)
 	return !atomic_read(&ft_invalid) && ft_owner_valid(entry->owner);
 }
 
+/* ---- a direction tc kept out that nothing offers again ----
+ *
+ * One arriving through a tunnel is offered again only by its sibling's
+ * software traffic, and none is while an xfrm policy or a blocking default is
+ * configured (ft_software_reoffers()). Once such a direction's sibling is in
+ * hardware, whose counters keep the generation alive, nothing offers it again
+ * until the connection ends, and refusing the sibling with it would keep the
+ * whole flow in software for as long as the tc stands -- every tunnel upload
+ * for as long as ingress-only shaping does (A501). So when an answer of the tc
+ * sample lets go of something, the sibling scan (ft_tc_loosened()) retires
+ * each installed direction whose sibling it let in, and a refusal it could
+ * not have seen the sibling of is answered at that sibling's admission
+ * (ft_tc_held_admitted()). Either way the flow is offered again whole. */
+
+/* What sample @s says of the devices of the sibling of the direction @rule
+ * describes -- the other direction of its flow -- on its way in, @in, and out,
+ * @out. The sibling arrives the way this direction leaves and leaves the way
+ * this one arrives, by the same devices, the tunnel's included: each
+ * direction's destination is the other's reverse one, and the walk of the one
+ * route names both sides (ft_parse()). Its way in is every device, as for a
+ * direction the software fast path does not carry, the only kind this is
+ * asked of. */
+static void ft_tc_sibling_sides(const struct ft_tc_sample *s, const struct cdx_ft_rule *rule,
+				u8 *in, u8 *out)
+{
+	*in = ft_tc_side(s, rule->out, rule->out_logical, rule->out_bridge, rule->out_vlan,
+			 rule->out_vlans, &rule->out_session, &rule->out_tunnel);
+	*out = ft_tc_side(s, rule->in, rule->in_logical, rule->in_bridge, rule->in_vlan,
+			  rule->in_vlans, &rule->in_session, &rule->in_tunnel);
+}
+
+/* The answers on its way in that can keep the sibling out (ft_tc_rx_bit()):
+ * the one for its protocol arriving plain, the narrowest, and where an SA
+ * could decrypt it -- no tunnel, TCP or UDP -- the ESP one, which only the
+ * walk of its own offer would tell. */
+static u8 ft_tc_sibling_rx(const struct cdx_ft_rule *rule)
+{
+	u8 rx = ft_tc_rx_bit(rule->out_tunnel.present, false, rule->proto);
+
+	if (!rule->out_tunnel.present &&
+	    (rule->proto == IPPROTO_TCP || rule->proto == IPPROTO_UDP))
+		rx |= ft_tc_rx_bit(false, true, rule->proto);
+	return rx;
+}
+
+/* Whether what a sample says of the sibling's devices, @in and @out, keeps it
+ * out for certain: the narrowest answer it can meet on the way in, or what a
+ * device sends on the way out. */
+static bool ft_tc_sibling_kept(const struct cdx_ft_rule *rule, u8 in, u8 out)
+{
+	return (in & ft_tc_rx_bit(rule->out_tunnel.present, false, rule->proto)) ||
+	       (out & FT_TC_TX);
+}
+
+/* Whether the entry's sibling is in the hardware for the same generation: the
+ * entry holding the key it would take -- its tuple the reverse of this one's
+ * translated one, arriving on the port this one leaves by -- is the
+ * generation's own. In the transaction, which the key index is under. */
+static bool ft_sibling_installed(const struct cdx_ft_entry *entry)
+{
+	const struct cdx_ft_rule *rule = &entry->rule;
+	const struct cdx_ft_rule key = {
+		.in = rule->out, .family = rule->family, .proto = rule->proto,
+		.src = rule->new_dst, .dst = rule->new_src,
+		.sport = rule->new_dport, .dport = rule->new_sport,
+	};
+	const struct cdx_ft_entry *holder = ft_key_holder(&key);
+
+	return holder && ft_owner_is_handle(holder->owner, ft_nf_handle(entry->owner));
+}
+
+/* A direction of @handle's generation just installed as @entry (ft_replace()):
+ * the generation's record of a refusal for tc is spent (ft_tc_held) -- by the
+ * refused direction's own admission, which needs nothing more, or by its
+ * sibling's, after which any later scan finds that sibling installed. A scan
+ * run since the refusal, though, could not have found the sibling to retire;
+ * so where the refused direction is still not installed and the answer
+ * standing lets it in, the generation is retired now, counted as the scan
+ * would have, and Linux offers the flow again whole. A refusal after the last
+ * scan was judged by the answer standing, which nothing has let go of since. */
+static void ft_tc_held_admitted(const struct cdx_ft_entry *entry,
+				struct nf_flow_offload_handle *handle)
+{
+	struct ft_tc_held *held = ft_tc_held_find(handle);
+	bool missed;
+	u8 in, out;
+
+	if (!held)
+		return;
+	missed = held->dir != entry->dir && held->scans != ft_tc_scans;
+	ft_tc_held_spend(held);
+	if (!missed || ft_sibling_installed(entry))
+		return;
+	rcu_read_lock();
+	ft_tc_sibling_sides(ft_tc_now(), &entry->rule, &in, &out);
+	rcu_read_unlock();
+	if (!ft_tc_sibling_kept(&entry->rule, in, out))
+		ft_handle_invalidate(handle, &ft_tc_invalidations);
+}
+
+/* Whether an installed direction has to be retired for its sibling to come in
+ * once an answer let go of something: a Netfilter generation's, whose sibling
+ * nothing but a retirement offers again, is not installed, and saw something
+ * that could keep it out go from every device of its path -- an answer it can
+ * meet on the way in, what a device sends on the way out -- with nothing there
+ * that keeps it out for certain now. The two samples are asked the same
+ * questions, so a filter both show is no change, however often answers
+ * elsewhere come and go: a police the hardware applies, say, which keeps out
+ * only a sibling an SA decrypts, unknown here. A sibling it lets in for all
+ * that can be told, but which is in fact refused for something else, or
+ * decrypted and kept out still, is offered once more and refused again. */
+static bool ft_tc_sibling_let_in(const struct cdx_ft_entry *entry,
+				 const struct ft_tc_sample *was, const struct ft_tc_sample *now)
+{
+	const struct cdx_ft_rule *rule = &entry->rule;
+	u8 in_was, out_was, in_now, out_now;
+
+	if (entry->owner->ops != &ft_nf_owner_ops || !ft_owner_valid(entry->owner) ||
+	    ft_fast_path(rule->out_tunnel.present, false))
+		return false;
+	ft_tc_sibling_sides(was, rule, &in_was, &out_was);
+	ft_tc_sibling_sides(now, rule, &in_now, &out_now);
+	if (!(in_was & ~in_now & ft_tc_sibling_rx(rule)) && !(out_was & ~out_now & FT_TC_TX))
+		return false;
+	return !ft_tc_sibling_kept(rule, in_now, out_now) && !ft_sibling_installed(entry);
+}
+
+/* The sibling scan, after an answer of the tc sample let go of something
+ * (ask_flowtable_tc.c): @was is the answer it replaced, @now the one it
+ * published. Only the directions through a device whose answer let go of
+ * something are asked, found through the device's record (struct ft_dep) --
+ * the sibling crosses the very devices its direction does -- and each one
+ * whose sibling that let in is retired as a tightened answer's are: the handle
+ * marked, so Linux's own flow stops using it, and the retirement worker takes
+ * the entry out. Netfilter offers the flow again on its next packet, and both
+ * directions are admitted against the new answer. Under the transaction, which
+ * holds the records and the key index still; once per answer that let go of
+ * something, an operator's tc change. */
+void ft_tc_loosened(const struct ft_tc_sample *was, const struct ft_tc_sample *now)
+{
+	const struct net_device *dev;
+	struct ft_dep_link *link;
+	struct ft_dep *dep;
+	unsigned int i = 0;
+
+	cdx_ft_begin();
+	/* A refusal recorded before this is one whose sibling this scan may
+	 * not find installed yet (ft_tc_held_admitted()). */
+	ft_tc_scans++;
+	if (READ_ONCE(ft_stopping))
+		goto out;
+	while ((dev = ft_tc_let_go(was, now, &i))) {
+		dep = ft_dep_find(FT_DEP_DEV, (unsigned long)dev);
+		if (!dep)
+			continue;
+		list_for_each_entry(link, &dep->links, node) {
+			if (!ft_tc_sibling_let_in(link->entry, was, now))
+				continue;
+			ft_tc_held_forget(ft_nf_handle(link->entry->owner));
+			ft_owner_invalidate(link->entry->owner, &ft_tc_invalidations);
+		}
+	}
+out:
+	cdx_ft_end();
+}
+
 static int ft_replace(struct cdx_ft_binding *binding, struct flow_cls_offload *cls)
 {
 	struct cdx_ft_entry *entry = ft_find(binding, cls->cookie), *holder;
@@ -3083,6 +3347,9 @@ static int ft_replace(struct cdx_ft_binding *binding, struct flow_cls_offload *c
 	 * Linux leaves the rest to the walk rather than retiring the flow on a
 	 * generation that any policy anywhere moves on. */
 	nf_flow_offload_handle_watch(cls->nf_handle);
+	/* A sibling refused for tc before a scan that could not find this
+	 * direction yet. */
+	ft_tc_held_admitted(entry, cls->nf_handle);
 	return 0;
 }
 
@@ -3527,8 +3794,14 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 		} else if (!entry && ft_tc_offer_refused(cls, binding->dev)) {
 			/* tc runs in software on a device the offer names: a
 			 * refusal, as one on the MTU bound is, never busy, and
-			 * retiring nothing. */
+			 * retiring nothing. Where nothing but a retirement
+			 * offers the direction again, its sibling is retired
+			 * once the tc goes (ft_tc_loosened()), or at its own
+			 * admission if that comes after the scan
+			 * (ft_tc_held_admitted()). */
 			ft_tc_refused++;
+			if (!ft_software_reoffers(cls))
+				ft_tc_held_note(cls->nf_handle, cls->nf_dir);
 			rc = ask_refuse(-EOPNOTSUPP);
 		} else if (!entry && ft_count >= CDX_FT_MAX_ENTRIES &&
 			   ft_software_reoffers(cls)) {
@@ -3616,6 +3889,8 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 		 * direction counted since its last report; a generation this
 		 * adapter retired first reported its own as it went. */
 		rc = entry ? ft_unlink(entry) : 0;
+		/* Torn down: nothing is admitted for it again. */
+		ft_tc_held_forget(cls->nf_handle);
 		if (cdx_ft_owed() >= FT_SETTLE_BOUND || ft_stopping)
 			ft_settle();
 		else if (cdx_ft_owed())

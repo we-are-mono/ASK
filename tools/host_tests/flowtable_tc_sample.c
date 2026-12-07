@@ -1,9 +1,9 @@
 /* The tc sample's worker (cdx/ask_flowtable_tc.c), compiled whole from the
  * production source over stub devices: what it publishes, which installed
- * directions it retires, what it tells the bridged learner as a device's
- * answer tightens or loosens, and what it tells cdx's WireGuard fast path.
- * tc itself is a per-device answer a case sets; mroute_tc.c tests the walk
- * that gives it. */
+ * directions it retires, when it asks for the sibling scan, what it tells the
+ * bridged learner as a device's answer tightens or loosens, and what it tells
+ * cdx's WireGuard fast path. tc itself is a per-device answer a case sets;
+ * mroute_tc.c tests the walk that gives it. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -250,7 +250,77 @@ static unsigned noted(const struct net_device *dev)
     abort();
 }
 
+/* The sibling scan of the installed directions an answer that let go of
+ * something asks for (ask_flowtable_core.c, which flowtable.c proves): here it
+ * only notes what each device's answer was and is, judged by the two samples
+ * it is handed, which the worker frees after the call. */
+struct ft_tc_sample;
+void ft_tc_loosened(const struct ft_tc_sample *was, const struct ft_tc_sample *now);
+static unsigned loosened;
+static unsigned loose_was[NDEV], loose_now[NDEV];
+/* The devices the worker's own iterator names as having let go of something,
+ * and what the learners had been told by the time of the scan. */
+static const struct net_device *let_go[NDEV];
+static unsigned lets_go, resets_at_scan, mc_kicks_at_scan, mr_kicks_at_scan;
+
 #include "tc_sample.inc"
+
+static unsigned sample_says(const struct ft_tc_sample *s, const struct net_device *dev)
+{
+    for (unsigned i = 0; s && i < s->n; i++)
+        if (s->dev[i].dev == dev)
+            return s->dev[i].soft;
+    return 0;
+}
+
+void ft_tc_loosened(const struct ft_tc_sample *was, const struct ft_tc_sample *now)
+{
+    /* With RTNL let go and no lock of the adapter's held: it takes the
+     * transaction. The new sample is the one published, the old one the
+     * pass compared it with, still there. */
+    assert(!rtnl && !ft_watch_lock && !ft_l2_lock && !rcu_depth);
+    assert(now && now == ft_tc_sample && was != now);
+    for (unsigned i = 0; i < NDEV; i++) {
+        loose_was[i] = sample_says(was, devices[i]);
+        loose_now[i] = sample_says(now, devices[i]);
+    }
+    lets_go = 0;
+    for (unsigned i = 0; ; ) {
+        const struct net_device *dev = ft_tc_let_go(was, now, &i);
+
+        if (!dev)
+            break;
+        assert(lets_go < NDEV);
+        let_go[lets_go++] = dev;
+    }
+    /* The learners were told first: the scan waits for the transaction. */
+    resets_at_scan = refusal_resets;
+    mc_kicks_at_scan = mc_kicks;
+    mr_kicks_at_scan = mr_kicks;
+    loosened++;
+}
+
+/* Whether the iterator named exactly @dev as having let go of something. */
+static bool only_let_go(const struct net_device *dev)
+{
+    return lets_go == 1 && let_go[0] == dev;
+}
+
+static unsigned was_of(const struct net_device *dev)
+{
+    for (unsigned i = 0; i < NDEV; i++)
+        if (devices[i] == dev)
+            return loose_was[i];
+    abort();
+}
+
+static unsigned now_of(const struct net_device *dev)
+{
+    for (unsigned i = 0; i < NDEV; i++)
+        if (devices[i] == dev)
+            return loose_now[i];
+    abort();
+}
 
 /* ---- cases ---------------------------------------------------------------- */
 
@@ -273,7 +343,7 @@ static void pass(void)
 {
     assert(ft_tc_work.queued);
     ft_tc_work.queued = false;
-    devs_changed = refusal_resets = mc_kicks = mr_kicks = reports = walks = 0;
+    devs_changed = refusal_resets = mc_kicks = mr_kicks = reports = walks = loosened = 0;
     wg_notes = wg_publishes = wg_forgets = 0;
     memset(wg_noted_now, 0, sizeof(wg_noted_now));
     ft_tc_work.fn(&ft_tc_work.work);
@@ -298,7 +368,7 @@ int main(void)
     ft_tc_kick();
     pass();
     assert(!walks && !ft_tc_known() && !ft_tc_any() && !ft_tc_work.queued);
-    assert(!wg_notes && !wg_publishes && !wg_standing);
+    assert(!wg_notes && !wg_publishes && !wg_standing && !loosened);
 
     /* A binding: every device asked under RTNL alone, the ones with
      * something to say published, by pointer and by index, and the next
@@ -312,7 +382,7 @@ int main(void)
     assert(!ft_tc_dev_bits(&lan) && !ft_tc_index_bits(lan.ifindex) && !ft_tc_dev_bits(NULL));
     assert(ft_tc_work.queued && ft_tc_work.delay == FT_TC_INTERVAL);
     /* Against no sample at all, any answer is a tighter one. */
-    assert(changed(&wan) && devs_changed == 1 && !refusal_resets && reports);
+    assert(changed(&wan) && devs_changed == 1 && !refusal_resets && reports && !loosened);
     /* cdx's WireGuard fast path is told every device's answer, the ones tc
      * runs nothing on too, and the pass published: tc on what the WAN
      * receives keeps a steered datagram on the port's own receive. */
@@ -324,41 +394,56 @@ int main(void)
     install(&download);
     pass();
     assert(!reports && !devs_changed && !refusal_resets && !mc_kicks && !mr_kicks);
-    assert(!up_owner.invalid && !down_owner.invalid);
+    assert(!up_owner.invalid && !down_owner.invalid && !loosened);
 
     /* cake at the WAN root: the answer tightens. The upload, which leaves
      * by the WAN port, is retired and counted; the download is not. Every
      * bridged pair through the port is retired and asked again, and both
-     * multicast learners woken. */
+     * multicast learners woken. Nothing was let go of, so no installed
+     * direction is asked for a sibling the answer used to keep out. */
     wan.answer = tx | rx | esp;
     retired = ft_tc_invalidations;
     pass();
     assert(up_owner.invalid && !down_owner.invalid && ft_tc_invalidations == retired + 1);
     assert(changed(&wan) && devs_changed == 1 && mc_kicks == 1 && mr_kicks == 1);
+    assert(!loosened);
     /* And the seal is kept off the port from this pass on. */
     assert(noted(&wan) == (CDX_WG_TC_TX | CDX_WG_TC_RX) && wg_publishes == 1);
 
-    /* cake goes: the answer only loosens. Nothing is retired, and no bridged
-     * pair through the port either -- each was admitted by an answer at
-     * least as tight, and keeping it is still right. A pair refused lately,
-     * perhaps for what went, is asked again. */
+    /* cake goes: the answer only loosens. Nothing it now keeps out is
+     * retired, and no bridged pair through the port either -- each was
+     * admitted by an answer at least as tight, and keeping it is still
+     * right. A pair refused lately, perhaps for what went, is asked again.
+     * And the sibling scan is asked for once, after the publication, to find
+     * an installed direction whose sibling nothing but a retirement offers
+     * again and the old answer kept out (A501): handed the answer the pass
+     * replaced and the one it published. */
     up_owner.invalid = false;
     wan.answer = rx | esp;
     retired = ft_tc_invalidations;
     pass();
     assert(!up_owner.invalid && ft_tc_invalidations == retired);
     assert(!devs_changed && refusal_resets == 1 && mc_kicks == 1 && mr_kicks == 1);
+    assert(loosened == 1 && was_of(&wan) == (tx | rx | esp) && now_of(&wan) == (rx | esp));
+    assert(!was_of(&lan) && !now_of(&lan) && only_let_go(&wan));
+    /* After the bridged learner and both multicast learners were told: the
+     * scan waits for the transaction, and holds it. */
+    assert(resets_at_scan == 1 && mc_kicks_at_scan == 1 && mr_kicks_at_scan == 1);
 
     /* A change only a routed direction meets -- the flower police filter
      * swapped for the matchall -- is no change to a bridged pair either way:
-     * a pair meets every filter. Loosening it asks no refusal again. */
+     * a pair meets every filter. Loosening it asks no refusal again. A
+     * routed direction meets it, though: an ESP or decrypted sibling the
+     * police kept out may now come in, so the sibling scan is asked for all
+     * the same. */
     wan.answer = rx;
     pass();
     assert(!devs_changed && !refusal_resets && mc_kicks == 1);
-    /* Nor does tightening it retire one. */
+    assert(loosened == 1 && was_of(&wan) == (rx | esp) && now_of(&wan) == rx && only_let_go(&wan));
+    /* Nor does tightening it retire one, or ask for the scan. */
     wan.answer = rx | l4 | esp;
     pass();
-    assert(!devs_changed && !refusal_resets && mc_kicks == 1);
+    assert(!devs_changed && !refusal_resets && mc_kicks == 1 && !loosened);
     /* A steered datagram is no routed direction, to which alone a flower
      * police profile is bound: to the fast path's receive every filter
      * counts, those police too. */
@@ -369,17 +454,27 @@ int main(void)
      * again. */
     wan.answer = tx | rx | l4 | esp;
     pass();
+    assert(!loosened);
     wan.answer = rx | l4 | esp;
     lan.answer = tx;
     pass();
     assert(changed(&lan) && devs_changed == 1 && refusal_resets == 1);
     assert(noted(&lan) == CDX_WG_TC_TX && noted(&wan) == CDX_WG_TC_RX);
+    /* The sibling scan too, for what the one let go of, judged by both
+     * answers whole: the other's tightening is in the new one. */
+    assert(loosened == 1 && was_of(&wan) == (tx | rx | l4 | esp) && now_of(&wan) == (rx | l4 | esp));
+    assert(!was_of(&lan) && now_of(&lan) == tx);
+    /* The device that tightened let go of nothing. */
+    assert(only_let_go(&wan));
     /* One device doing both at once: a tighter answer, whatever it also
-     * lets go of. Retiring its pairs asks every refusal again with it. */
+     * lets go of. Retiring its pairs asks every refusal again with it. What
+     * it let go of -- what the LAN port sends -- may have kept a sibling
+     * out, and the sibling scan is asked for that. */
     lan.answer = rx;
     pass();
     assert(changed(&lan) && devs_changed == 1 && !refusal_resets);
     assert(noted(&lan) == CDX_WG_TC_RX);
+    assert(loosened == 1 && was_of(&lan) == tx && now_of(&lan) == rx && only_let_go(&lan));
 
     /* No memory for a new sample: the last answer stands for admission, and
      * the next pass asks again. cdx, which decides every frame by it and is
@@ -391,10 +486,14 @@ int main(void)
     pass();
     assert(ft_tc_dev_bits(&lan) == rx && ft_tc_work.queued);
     assert(!wg_notes && !wg_publishes && wg_forgets == 1 && !wg_standing);
+    /* Nothing published, nothing walked: what was let go of is still the
+     * difference from the answer standing, which the next pass finds. */
+    assert(!loosened);
     alloc_fails = false;
     pass();
     assert(!ft_tc_dev_bits(&lan));
     assert(!noted(&lan) && wg_publishes == 1 && wg_standing);
+    assert(loosened == 1 && was_of(&lan) == rx && !now_of(&lan) && only_let_go(&lan));
 
     /* The binding goes and no pair is left: the sample is forgotten rather
      * than left to go stale, and the worker stops. A pair alone keeps it. */
@@ -421,6 +520,10 @@ int main(void)
     pass();
     assert(!ft_tc_known() && !ft_tc_work.queued);
     assert(!wg_publishes && wg_forgets == 1 && !wg_standing);
+    /* Forgetting the answer lets go of nothing: no direction can be in the
+     * hardware with nothing bound, and the next binding is admitted against
+     * a fresh one. */
+    assert(!loosened);
 
     /* Unload: disabled, so a binding made after queues nothing, and cdx
      * forgets the answer however recent it was. */

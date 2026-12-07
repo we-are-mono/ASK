@@ -77,11 +77,21 @@ def test_decoder_and_lifecycle(tmp_path):
              "ft_stats_detach", "ft_stats_binding",
              "ft_l2_overhead", "ft_delta_read", "ft_reported", "ft_delta_report",
              "ft_unlink", "ft_settle", "ft_remove",
+             # The records of refusals for tc nothing offers again, ahead of
+             # the deferred deletion that forgets one.
+             "ft_tc_held_find", "ft_tc_held_note", "ft_tc_held_spend", "ft_tc_held_forget",
              "ft_destroy_defer", "ft_retire_deferred", "ft_deferred_destroys_drop", "ft_retire_batch",
              "ft_owner_retired", "ft_retire_workfn", "ft_settle_workfn", "ft_endpoint", "ft_exact6", "ft_qos_class_valid", "ft_qos_class", "ft_qos_remarks", "ft_qos_params_check", "ft_tuple_matches", "ft_nat_edit", "ft_translation",
              "ft_vlan_lower", "ft_bridge_vlan", "ft_bridge_port_one", "ft_bridge_port", "ft_tunnel_dev", "ft_tunnel_hop", "ft_session_current", "ft_path_stack", "ft_same_tags", "ft_vlan_match", "ft_vlan_actions", "ft_port_arriving", "ft_mtu_less", "ft_port_mtu", "ft_rule_stripped", "ft_arriving", "ft_handed_on", "ft_rule_handed_on", "ft_mtu_carried", "ft_detours", "ft_ipv6_dev_mtu", "ft_egress_mtu_current", "ft_mtu_refused", "ft_fast_path", "ft_software_reoffers", "ft_tc_rx_bit", "ft_tc_side", "ft_rule_tc_soft", "ft_tc_offer_refused", "ft_bridge_egress_filtered", "ft_tunnel_inbound_allowed", "ft_parse", "ft_same_key", "ft_key_hash",
              "ft_key_holder", "ft_entry_alloc", "ft_install", "ft_install_current",
-             "ft_replace", "ft_entry_bounded", "ft_stats", "ft_request_owned", "ft_offer_installed", "ft_admission_fault", "ft_rule_callback",
+             # What a tc answer letting go of something retires, and what a
+             # direction's admission retires after a scan that missed it: a
+             # direction whose sibling nothing but a retirement offers again.
+             "ft_tc_sibling_sides", "ft_tc_sibling_rx", "ft_tc_sibling_kept",
+             "ft_sibling_installed", "ft_tc_held_admitted", "ft_tc_sibling_let_in",
+             "ft_tc_loosened",
+             "ft_replace", "ft_entry_bounded",
+             "ft_stats", "ft_request_owned", "ft_offer_installed", "ft_admission_fault", "ft_rule_callback",
              "ft_invalid_complete", "ft_drained", "ft_can_rearm", "ft_rearm", "ft_rearm_workfn",
              "ft_retire_list", "ft_retire_bound", "ft_release",
              # What an SA's deletion retires, which runs at once, under the
@@ -125,6 +135,10 @@ def test_decoder_and_lifecycle(tmp_path):
         # a deletion that found the transaction held leaves it instead, with
         # the list they wait on, as declared.
         + re.search(r"^static atomic_t ft_retire_scan\b.*$", source, re.M).group() + "\n"
+        # The records of refusals for tc nothing offers again, their bound
+        # and the scans they are judged by, as declared.
+        + source[source.index("#define FT_TC_HELD"):
+                 source.index("\n", source.index("static u32 ft_tc_scans;")) + 1]
         # And what the work has taken off that list and not yet looked at.
         + source[source.index("struct ft_deferred_destroy {"):
                  source.index("\n", source.index("static LLIST_HEAD(ft_deferred_destroys);")) + 1]

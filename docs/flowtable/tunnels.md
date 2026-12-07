@@ -130,6 +130,14 @@ Linux has not torn down yet still holds -- retires the whole generation, and
 native GC and the next packet readmit both halves, where a direction the fast path
 forwards would simply wait for its next offer
 ([architecture](architecture.md#references-and-directional-resources)).
+A refusal for tc -- SQM's ifb on the port below the tunnel, shaping the
+download -- holds nothing else: holding the egress half with it, as the
+router's own hooks hold it (above), would keep every upload in software for
+as long as the shaping stands. Once the tc goes, the tc sample's worker
+retires each installed egress half whose ingress half it no longer keeps out
+(`tc_invalidations`) -- or the egress half's own admission does, where the tc
+went between the two halves' offers -- and the next upload packet brings both
+in ([architecture](architecture.md#software-traffic-control-on-the-path)).
 
 ## What stands in for the neighbour
 
@@ -419,6 +427,7 @@ which the counters alone cannot show:
 | Delete under load | yes | deleting the tunnel device retires both directions and leaves the bindings up, so the next flow is judged against whatever tunnel exists then |
 | Outer neighbour moves | yes | `test_outer_neighbour_moves`: the WAN host's outer endpoint announces a second MAC (a gratuitous ARP for 6o4, an overriding Neighbor Advertisement for 4o6) and later its own again. For 6o4 the endpoint is an address of the WAN host's own, because its ARP for every other host on the segment would move the DUT's entry for its segment address straight back; each move retires the generation through the neighbour watch, one established TCP connection returns to hardware by itself, and its inserted outer frames leave for the MAC announced |
 | Outer route moves | yes | `test_outer_route_moves`: the DUT's route to the outer endpoint moves to a gateway at the second MAC and back on-link; the route watch matches the outer destination in the outer header's family, retires the generation, and the same connection's readmitted outer frames follow the route's next hop |
+| Shaped download | yes | `test_shaped_strip_comes_back_with_its_insert`: a police in software on the WAN port's ingress keeps a TCP connection's strip in Linux (`tc_refused`, the police metering the download) while its insert runs in hardware; removed under the live connection, it has the insert retired (`tc_invalidations`) and both halves back in hardware within seconds, each row moving and the tunnel's record counting what they did (A501) |
 | Over a PPPoE session | yes | `flowtable_pppoe.py::test_tunnel`: the insert carries the outer header, the session header and the WAN tag, the strip removes all three; the outer frames reach the concentrator's ppp device, which only a frame addressed to it and to this session does; one session and one tunnel record, each held by both directions |
 
 Both directions of both modes offload at the path's line rate: measured LAN VM

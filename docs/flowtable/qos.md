@@ -2968,9 +2968,10 @@ whose path runs tc in software -- a qdisc that shapes or schedules on the way
 out, a filter, tcx or XDP either way -- is refused, and one already installed
 is retired within about a second of the shaper appearing. When it goes,
 software offers the direction again where it forwards the direction's packets
-itself: not while an xfrm policy is configured, nor for one arriving through a
-tunnel while its sibling stays in hardware, which then stay in software until
-their flow ends ([architecture](architecture.md#software-traffic-control-on-the-path)).
+itself. Nothing does while an xfrm policy is configured, nor for one arriving
+through a tunnel, once its sibling is in hardware: within about a second of the
+shaper going, that sibling is retired instead, and both directions come in on
+the flow's next packet ([architecture](architecture.md#software-traffic-control-on-the-path)).
 Each direction is judged on its own path, so SQM on the WAN port keeps the
 upload in software and the download in hardware, or the reverse for its
 ingress half. The hardware follows Linux's own path, no more and no less:
@@ -3001,7 +3002,8 @@ a decrypted packet itself only while nothing runs ahead of the flowtable on
 the WireGuard device -- SQM on a DHCP WAN shapes its tunnels both ways. A
 police filter is sampled at admission, like the mark. `tc_refused` and
 `tc_invalidations` in `/proc/ask_flowtable/stats` count what software shaping
-kept out.
+kept out, and what was retired to let a direction it no longer keeps out back
+in.
 
 **Capacity is read from the adapter, not derived.** A consumer deciding per
 device whether a limit goes to hardware or stays in software -- and saying

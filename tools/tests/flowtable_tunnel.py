@@ -45,16 +45,21 @@ from _flowtable_tunnel import (MOVED_DEV, MOVED_GATEWAY, MOVED_MAC, Capture, _ad
 import asyncio
 import json
 import os
+import re
 import subprocess
+import time
 
 import pytest
 
+from ask_orch.artifacts import artifact_dir
+from ask_orch.commands import remove_qdisc
 from ask_orch.counters import kernel_tx_packets
+from ask_orch.uart import Console
 from _flowtable_qos import (AF11_TOS, COUNT, EF_TOS, FLOW_LABEL, REMARK_CLASS, assert_remarked, remark_fields, remarking)
-from _gated_tcp import GatedTcp
+from _gated_tcp import BLOCK, GatedTcp
 from _throughput import tcp_floor
 from _topology import TARGET_LAN_IF, TARGET_WAN_IF, lan_run_python
-from _flowtable_rig import assert_undisturbed, command
+from _flowtable_rig import assert_undisturbed, command, console_command, read
 from _flowtable_connections import counted
 
 # Both modes ran at the path's ceiling on four streams: 6o4 9.15 Gb/s
@@ -880,6 +885,228 @@ async def test_held_strip_keeps_its_insert_off(tunnel_rig):
     assert matched > 0, ("the rule never saw the remote's outer packets", record)
     assert back, ("the connection did not come back to hardware once the rule went", record)
     _assert_tunnel(r, *_directions(r, list(tcp(back).values())))
+
+
+# A police on what the WAN port receives, run in software: far above the
+# connection's rate, and passing what exceeds it, so it drops nothing.
+POLICE = ["matchall", "skip_hw", "action", "police", "rate", "1gbit", "burst", "1m",
+          "conform-exceed", "pass"]
+# How long the police's going has to retire the connection's insert -- one tc
+# sample, its RTNL wait and the retirement worker -- and to have both halves
+# back in hardware: that, then Netfilter's garbage collection tearing the
+# retired flow down and the next upload segment offering it again.
+SHAPED_RETIRED_WITHIN, SHAPED_BACK_WITHIN = 5, 10
+# One tc sample interval and the pass's own RTNL wait, with margin.
+SAMPLE_WAIT = 2.0
+# Blocks of the phase the police goes under, which has to keep the connection
+# moving past SHAPED_BACK_WITHIN in software; and of the phase that proves
+# both halves in hardware afterwards.
+SHAPED_READMIT, SHAPED_PROOF = 4096, 256
+
+
+class _WanPolice:
+    """POLICE on the WAN port's ingress -- the port below the tunnel -- where
+    SQM's ingress half puts its filter: tc runs it on every frame the port
+    hands up the stack, the tunnel's outer packets included. Any filter there
+    keeps a tunnelled arrival out, since no police the hardware applies meters
+    an outer packet. tc is not in the agent's argv allowlist, so it runs on
+    the DUT's console, printk quietened so the adapter's line about the
+    changed answer cannot break a command's framing. The clsact goes in
+    remove(), and on the way out whatever happened."""
+
+    def __init__(self, r, label):
+        self.r, self.label = r, label
+        self.console = self.printk = None
+        self.logged_in = False
+
+    async def tc(self, *argv, check=True):
+        return await console_command(self.console, "tc", *argv, check=check, timeout=30)
+
+    async def remove(self):
+        await remove_qdisc(self.console, TARGET_WAN_IF, "clsact", "clsact")
+
+    async def metered(self):
+        """The bytes the police has metered: everything Linux took up the
+        stack from the WAN port since it was added."""
+        shown = (await self.tc("-s", "filter", "show", "dev", TARGET_WAN_IF, "ingress"))["stdout"]
+        found = re.search(r"Sent (\d+) bytes \d+ pkt", shown)
+        assert found, shown
+        return int(found.group(1))
+
+    async def __aenter__(self):
+        self.console = Console.target(log_path=str(artifact_dir() / f"{self.label}-uart.log"))
+        try:
+            await asyncio.to_thread(self.console.login, "root", None)
+            self.logged_in = True
+            self.printk = " ".join((await read(self.r.target, self.r.session,
+                                               "/proc/sys/kernel/printk")).split()[:4])
+            await command(self.r.target, self.r.session, "sysctl", "-w", "kernel.printk=1 4 1 7")
+            # One a killed run left goes first.
+            await self.remove()
+            await self.tc("qdisc", "add", "dev", TARGET_WAN_IF, "clsact")
+            await self.tc("filter", "add", "dev", TARGET_WAN_IF, "ingress", "protocol", "all",
+                          "pref", "1", *POLICE)
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
+        return self
+
+    async def __aexit__(self, *exc):
+        try:
+            if self.logged_in:
+                await self.remove()
+        finally:
+            try:
+                if self.printk:
+                    await command(self.r.target, self.r.session, "sysctl", "-w",
+                                  f"kernel.printk={self.printk}")
+            finally:
+                self.console.close()
+
+
+def _halves(r, state):
+    """The connection's installed directions, (upload, download): the insert
+    from the LAN VM and the strip from this host, each None while Linux
+    carries it."""
+    lan, orch = _bracketed(r.lan_address), _bracketed(r.shape.inner_orch)
+    rows = [f for f in state["flows"] if f["proto"] == "6"]
+    upload = [f for f in rows if f["src"].startswith(lan + ":")]
+    download = [f for f in rows if f["src"].startswith(orch + ":")]
+    assert len(upload) <= 1 and len(download) <= 1, rows
+    return (upload or [None])[0], (download or [None])[0]
+
+
+async def _until(r, predicate, seconds, since):
+    """Read the adapter until `predicate` holds or `seconds` have passed since
+    `since` (time.monotonic()): the state that answered and the seconds it
+    took, or the last state read and None."""
+    while True:
+        state = await r.state()
+        elapsed = time.monotonic() - since
+        if predicate(state):
+            return state, elapsed
+        if elapsed >= seconds:
+            return state, None
+        await asyncio.sleep(0.2)
+
+
+@pytest.mark.parametrize("tunnel_rig", ["6o4/shaped", "4o6/shaped"], indirect=True)
+async def test_shaped_strip_comes_back_with_its_insert(tunnel_rig):
+    """A police on the WAN port's ingress -- the port below the tunnel, where
+    SQM's ifb shapes the download -- keeps a TCP connection's strip in Linux
+    and lets its insert into hardware, and once it goes mid-connection both
+    halves are in hardware again within seconds (A501).
+
+    tc on what the port receives runs on the strip's outer packets, which no
+    police the hardware applies meters, so the strip is refused (`tc_refused`)
+    and the download crosses the police in software; the upload arrives on the
+    LAN port and leaves through the tunnel, and nothing in software shapes
+    that, so the insert is admitted. Nothing offers a strip again but its
+    insert's software traffic, which stops once the insert is in hardware,
+    whose counters then keep the flow alive: before the fix the download
+    stayed in Linux until the connection ended. Now the tc sample's worker,
+    seeing the answer let go of, retires the insert (`tc_invalidations`) and
+    the connection's next upload segment offers the flow again, whole. A last
+    phase proves both halves forward in hardware: each row moves, the WAN port
+    sends next to none of the upload in software, and the tunnel's record
+    counts what the two rows did. The police goes whatever the outcome.
+    """
+    r = tunnel_rig
+    shape = r.shape
+    record = {"police": POLICE}
+
+    async def run(script, **kwargs):
+        return await lan_run_python(r.lan, script, **kwargs)
+
+    try:
+        await _offload_table(r, "tcp")
+        async with _WanPolice(r, f"tunnel-shaped-{shape.mode}") as police:
+            # The sample says so before the connection's first offer.
+            await asyncio.sleep(SAMPLE_WAIT)
+            record["before"] = before = await r.state()
+            async with GatedTcp(run, source=r.lan_address, sport=shape.sport,
+                                peer=shape.inner_orch, dport=shape.dport,
+                                label="flowtable_tunnel_shaped",
+                                more=(SHAPED_READMIT, SHAPED_PROOF)) as transfer:
+                await transfer.warmed()
+                # The insert in hardware, the strip refused.
+                record["shaped"] = shaped = await r.wait(
+                    lambda s: _halves(r, s)[0] and not _halves(r, s)[1]
+                    and s["tc_refused"] > before["tc_refused"], timeout=15)
+                insert = _halves(r, shaped)[0]
+                sent = await kernel_tx_packets(r.target, r.session, TARGET_WAN_IF)
+                metered = await police.metered()
+                await transfer.measure()
+                sent = await kernel_tx_packets(r.target, r.session, TARGET_WAN_IF) - sent
+                metered = await police.metered() - metered
+                record["shaped_phase"] = during = await r.state()
+                upload, download = _halves(r, during)
+                record["shaped_moved"] = {"software_wan_tx": sent, "metered": metered}
+                assert download is None, ("the strip came into hardware past the police",
+                                          record)
+                assert upload and upload["cookie"] == insert["cookie"], (
+                    "the insert left hardware while the police stood", record)
+                moved = int(upload["packets"]) - int(insert["packets"])
+                assert moved > 100, ("the upload did not cross the insert", moved, record)
+                assert 0 <= sent < moved // 4, ("the upload left the WAN port in software",
+                                                record)
+                assert metered >= 128 * len(BLOCK), (
+                    "the download did not cross the police in software", record)
+
+                # The police goes under a live phase, the download still in
+                # Linux.
+                readmitting = asyncio.create_task(transfer.measure())
+                try:
+                    await asyncio.sleep(1.0)
+                    await police.remove()
+                    gone = time.monotonic()
+                    retired, retired_after = await _until(
+                        r, lambda s: s["tc_invalidations"] > shaped["tc_invalidations"],
+                        SHAPED_RETIRED_WITHIN, gone)
+                    record.update(retired=retired, retired_after=retired_after)
+                    assert retired_after is not None, (
+                        f"the insert was not retired within {SHAPED_RETIRED_WITHIN} s of the "
+                        "police going", record)
+                    back, back_after = await _until(r, lambda s: all(_halves(r, s)),
+                                                    SHAPED_BACK_WITHIN, gone)
+                    record.update(back=back, back_after=back_after)
+                    assert back_after is not None, (
+                        f"the connection was not back in hardware, whole, within "
+                        f"{SHAPED_BACK_WITHIN} s of the police going", record)
+                except BaseException:
+                    readmitting.cancel()
+                    await asyncio.gather(readmitting, return_exceptions=True)
+                    raise
+                await readmitting
+
+                # Both halves in hardware, through a phase of their own.
+                proof = await r.state()
+                forward, reverse = _halves(r, proof)
+                _assert_tunnel(r, forward, reverse)
+                counted_before = _tunnel_record(r, proof)
+                sent = await kernel_tx_packets(r.target, r.session, TARGET_WAN_IF)
+                await transfer.measure()
+                sent = await kernel_tx_packets(r.target, r.session, TARGET_WAN_IF) - sent
+                record["proof"] = after = await r.state()
+                counted_after = _tunnel_record(r, after)
+            record["report"] = transfer.report
+            new = {f["cookie"]: f for f in after["flows"]}
+            kept = {forward["cookie"], reverse["cookie"]} <= new.keys()
+            upload = int(new[forward["cookie"]]["packets"]) - int(forward["packets"]) if kept else 0
+            download = int(new[reverse["cookie"]]["packets"]) - int(reverse["packets"]) if kept else 0
+            counted = {k: counted_after[k] - counted_before[k] for k in counted_before}
+            record["proof_moved"] = {"upload": upload, "download": download,
+                                     "software_wan_tx": sent, "record": counted}
+    finally:
+        r.record(f"tunnel-shaped-{shape.mode}", record)
+    assert kept, ("the connection was readmitted mid-phase", record)
+    assert upload > 100 and download > 100, (upload, download, record)
+    assert 0 <= sent < upload // 4, ("the upload left the WAN port in software", record)
+    # The tunnel device's record counts what the two rows did: the insert's
+    # the upload's, the strip's the download's.
+    assert (counted["tx_packets"], counted["rx_packets"]) == (upload, download), (counted, record)
+    assert after["tc_invalidations"] == retired["tc_invalidations"], (
+        "tc retired the connection again once it was back", record)
 
 
 @pytest.mark.parametrize("tunnel_rig", ["6o4/delete"], indirect=True)
