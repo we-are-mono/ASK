@@ -1,17 +1,20 @@
-# The 6.12 kernel line: Linux 6.12.120, the line OpenWrt ships. What every line
+# The 6.12 kernel line: Linux 6.12.121, the line OpenWrt ships. What every line
 # shares, the SDK copy among it, is in linux-ask.inc.
 ASK_KERNEL_LINE = "6.12"
 
-LINUX_VERSION = "6.12.120"
+LINUX_VERSION = "6.12.121"
 KERNEL_BRANCH = "linux-6.12.y"
-# v6.12.120, peeled (the annotated tag object is 365082d7...).
-KERNEL_SRCREV = "fa3ff5a9ce6f5ada4510bda0d8b891018a0be4b7"
+# v6.12.121, peeled (the annotated tag object is da50981d...).
+KERNEL_SRCREV = "9d1a0a88d90ae4f45ec1a123b0a20ffd35ae54e4"
 
 require linux-ask.inc
 
 # The series, in order: one entry per patch in patches/kernel/6.12 (a glob
 # once dropped every patch numbered 100 or above).
 SRC_URI += "\
+           file://001-ipv6-gro-limit-extension-headers.patch \
+           file://002-tcp-cookie_v6_check-ir-addresses.patch \
+           file://003-inet-frags-reject-mixed-secpath-fragments.patch \
            file://010-ask-fast-path-core.patch \
            file://040-ask-xfrm-ipsec-offload.patch \
            file://070-ask-ppp-hooks.patch \

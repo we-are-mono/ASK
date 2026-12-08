@@ -75,7 +75,7 @@ they conflict with modern kernel APIs or clean design, prefer the modern approac
   Never raw `bitbake`, never standalone `make modules` / GCC-15 recipes — those use
   different toolchains/defines and don't prove the shipped build is clean. A GCC 15
   cross toolchain is fine for compile-only warning checks; it isn't a build.
-- **One checkout builds both kernel lines**, 6.12 (v6.12.120, what OpenWrt ships;
+- **One checkout builds both kernel lines**, 6.12 (v6.12.121, what OpenWrt ships;
   its kernel follows the pin, as the series is cut against it) and 6.18
   (v6.18.67): stock mainline stable from kernel.org, both with the one SDK
   copy (`sdk/linux/`, NXP lf-6.18.37-2.1.0's drivers). No NXP kernel tree is

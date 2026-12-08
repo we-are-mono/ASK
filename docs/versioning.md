@@ -108,10 +108,13 @@ never a different fix on one line.
 
   The two copies of a patch may differ only where the kernels do.
 - **An upstream fix** a line lacks comes, by preference, with a stable bump
-  that carries it (below). If none does, it is cherry-picked with `-x` onto
-  the line's series as a patch of its own -- its upstream subject, a
-  `[ Upstream commit <sha> ]` line, a note of anything adapted, a new number
-  and `SRC_URI` entry -- and it goes again with the bump that brings it.
+  that carries it (below). If none does, it is carried on the line's series
+  as a patch of its own, in the stable tree's form -- upstream author and
+  subject, a `commit <sha> upstream.` line, the upstream message, a
+  `[ Backport to <line>: ... ]` note of anything adapted and of when it goes,
+  a low number ahead of ASK's own patches and its `SRC_URI` entry -- and it
+  goes again with the bump that brings it. `make kernel-cve-triage` counts a
+  fix as carried by that line (or a `[ Upstream commit <sha> ]` one).
 
 The regression test travels with the fix: the host suite runs against each
 line's tree (`make test-host LINE=<line>`), so one test proves every copy.

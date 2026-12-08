@@ -48,7 +48,7 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  create mode 100644 include/linux/fsl_oh_port.h
 
 diff --git a/Makefile b/Makefile
-index c0d66e826498b..f6bc0cd00e988 100644
+index 181f0a6cbce65..ba2fdd196da51 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -130,6 +130,11 @@ export KBUILD_CLIPPY
@@ -64,7 +64,7 @@ index c0d66e826498b..f6bc0cd00e988 100644
    KBUILD_EXTMOD := $(M)
  endif
 diff --git a/drivers/net/usb/usbnet.c b/drivers/net/usb/usbnet.c
-index 30585ef53ae35..b3109ef2d5b21 100644
+index e50b5cd426980..c6e582967c9f4 100644
 --- a/drivers/net/usb/usbnet.c
 +++ b/drivers/net/usb/usbnet.c
 @@ -31,6 +31,15 @@
@@ -83,7 +83,7 @@ index 30585ef53ae35..b3109ef2d5b21 100644
  /*-------------------------------------------------------------------------*/
  
  /*
-@@ -504,11 +513,19 @@ static int rx_submit (struct usbnet *dev, struct urb *urb, gfp_t flags)
+@@ -511,11 +520,19 @@ static int rx_submit (struct usbnet *dev, struct urb *urb, gfp_t flags)
  		usb_free_urb(urb);
  		return -ENOLINK;
  	}
@@ -104,7 +104,7 @@ index 30585ef53ae35..b3109ef2d5b21 100644
  	if (!skb) {
  		netif_dbg(dev, rx_err, dev->net, "no rx skb\n");
  		usbnet_defer_kevent (dev, EVENT_RX_MEMORY);
-@@ -516,6 +533,10 @@ static int rx_submit (struct usbnet *dev, struct urb *urb, gfp_t flags)
+@@ -523,6 +540,10 @@ static int rx_submit (struct usbnet *dev, struct urb *urb, gfp_t flags)
  		return -ENOMEM;
  	}
  
@@ -150,7 +150,7 @@ index 0000000000000..1126851f08f32
 +
 +#endif
 diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
-index 4d1e0b91402d1..fc4efe5881857 100644
+index 8dc5666795841..6f787eda3760d 100644
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
 @@ -2080,6 +2080,10 @@ struct net_device {
@@ -164,7 +164,7 @@ index 4d1e0b91402d1..fc4efe5881857 100644
  	int			ifindex;
  	unsigned int		real_num_rx_queues;
  	struct netdev_rx_queue	*_rx;
-@@ -5352,6 +5356,14 @@ extern struct list_head ptype_base[PTYPE_HASH_SIZE] __read_mostly;
+@@ -5357,6 +5361,14 @@ extern struct list_head ptype_base[PTYPE_HASH_SIZE] __read_mostly;
  
  extern struct net_device *blackhole_netdev;
  
@@ -180,10 +180,10 @@ index 4d1e0b91402d1..fc4efe5881857 100644
  #define DEV_STATS_INC(DEV, FIELD) atomic_long_inc(&(DEV)->stats.__##FIELD)
  #define DEV_STATS_ADD(DEV, FIELD, VAL) 	\
 diff --git a/include/linux/skbuff.h b/include/linux/skbuff.h
-index df548a3d60657..ed0b0e0278e32 100644
+index d1831da744815..60868713f0e5b 100644
 --- a/include/linux/skbuff.h
 +++ b/include/linux/skbuff.h
-@@ -1028,6 +1028,9 @@ struct sk_buff {
+@@ -1024,6 +1024,9 @@ struct sk_buff {
  	};
  	__u32			priority;
  	int			skb_iif;
@@ -193,7 +193,7 @@ index df548a3d60657..ed0b0e0278e32 100644
  	__u32			hash;
  	union {
  		u32		vlan_all;
-@@ -1051,6 +1054,10 @@ struct sk_buff {
+@@ -1047,6 +1050,10 @@ struct sk_buff {
  		__u32		reserved_tailroom;
  	};
  
@@ -250,7 +250,7 @@ index a629f92dc86bf..020d6dd73bca9 100644
  source "net/ipv6/Kconfig"
  source "net/netlabel/Kconfig"
 diff --git a/net/core/dev.c b/net/core/dev.c
-index f42ec2837143e..2b5317f48b6d9 100644
+index 1a9bd6a9eb454..acae86781fc1f 100644
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
 @@ -172,6 +172,10 @@ static int call_netdevice_notifiers_extack(unsigned long val,
@@ -264,7 +264,7 @@ index f42ec2837143e..2b5317f48b6d9 100644
  static DEFINE_MUTEX(ifalias_mutex);
  
  /* protects napi_hash addition/deletion and napi_gen_id */
-@@ -3803,10 +3807,17 @@ static struct sk_buff *validate_xmit_skb(struct sk_buff *skb, struct net_device
+@@ -3823,10 +3827,17 @@ static struct sk_buff *validate_xmit_skb(struct sk_buff *skb, struct net_device
  			skb = segs;
  		}
  	} else {
@@ -286,7 +286,7 @@ index f42ec2837143e..2b5317f48b6d9 100644
  		/* If packet is not checksummed and device does not
  		 * support checksumming for this protocol, complete
  		 * checksumming here.
-@@ -5653,6 +5664,12 @@ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
+@@ -5674,6 +5685,12 @@ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
  
  	trace_netif_receive_skb(skb);
  
@@ -297,9 +297,9 @@ index f42ec2837143e..2b5317f48b6d9 100644
 +		skb->iif_index = skb->dev->ifindex;
 +#endif
  	orig_dev = skb->dev;
- 
- 	skb_reset_network_header(skb);
-@@ -7000,8 +7017,6 @@ static int __napi_poll(struct napi_struct *n, bool *repoll)
+ 	if (unlikely(skb_headroom(skb) > SKB_MAX_RX_HEADROOM)) {
+ 		drop_reason = SKB_DROP_REASON_SKB_RX_HEADROOM;
+@@ -7025,8 +7042,6 @@ static int __napi_poll(struct napi_struct *n, bool *repoll)
  		napi_gro_flush(n, HZ >= 1000);
  	}
  
@@ -308,7 +308,7 @@ index f42ec2837143e..2b5317f48b6d9 100644
  	/* Some drivers may have called napi_schedule
  	 * prior to exhausting their budget.
  	 */
-@@ -11206,10 +11221,44 @@ struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev,
+@@ -11245,10 +11260,44 @@ struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev,
  			storage->rx_otherhost_dropped += READ_ONCE(core_stats->rx_otherhost_dropped);
  		}
  	}
@@ -354,10 +354,10 @@ index f42ec2837143e..2b5317f48b6d9 100644
   *	dev_fetch_sw_netstats - get per-cpu network device statistics
   *	@s: place to store stats
 diff --git a/net/core/gro.c b/net/core/gro.c
-index 74b1ed66693f4..0a5aea4b8158f 100644
+index f85b9c4c3fbd7..465a3e3984b02 100644
 --- a/net/core/gro.c
 +++ b/net/core/gro.c
-@@ -671,6 +671,9 @@ static void napi_reuse_skb(struct napi_struct *napi, struct sk_buff *skb)
+@@ -693,6 +693,9 @@ static void napi_reuse_skb(struct napi_struct *napi, struct sk_buff *skb)
  	__vlan_hwaccel_clear_tag(skb);
  	skb->dev = napi->dev;
  	skb->skb_iif = 0;
@@ -408,10 +408,10 @@ index 159a6270d5fb8..b4d7ceb0265af 100644
  
  	if (!valid) {
 diff --git a/net/core/skbuff.c b/net/core/skbuff.c
-index 04862f052adcf..570b5aa1c3f0f 100644
+index a218157a06a03..1b784c73ba8c5 100644
 --- a/net/core/skbuff.c
 +++ b/net/core/skbuff.c
-@@ -1538,12 +1538,18 @@ static void __copy_skb_header(struct sk_buff *new, const struct sk_buff *old)
+@@ -1543,12 +1543,18 @@ static void __copy_skb_header(struct sk_buff *new, const struct sk_buff *old)
  	 */
  	new->queue_mapping = old->queue_mapping;
  
@@ -430,7 +430,7 @@ index 04862f052adcf..570b5aa1c3f0f 100644
  	CHECK_SKB_FIELD(vlan_proto);
  	CHECK_SKB_FIELD(vlan_tci);
  	CHECK_SKB_FIELD(transport_header);
-@@ -6179,7 +6185,29 @@ void skb_scrub_packet(struct sk_buff *skb, bool xnet)
+@@ -6194,7 +6200,29 @@ void skb_scrub_packet(struct sk_buff *skb, bool xnet)
  	skb->skb_iif = 0;
  	skb->ignore_df = 0;
  	skb_dst_drop(skb);
