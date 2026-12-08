@@ -532,5 +532,6 @@ static void __exit cdx_module_exit(void)
 }
 
 MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("ASK DPAA1/FMan classifier and hardware offload backend");
 module_init(cdx_module_init);
 module_exit(cdx_module_exit);
