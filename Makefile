@@ -50,7 +50,7 @@ define check-line
 endef
 
 .PHONY: setup ask-image stage-image deploy-agent-wan deploy-agents ask-test test test-host test-dut test-startup test-release release-status test-env help
-.PHONY: kernel-series-prepare kernel-series-regen kernel-series-check kernel-stable-review
+.PHONY: kernel-series-prepare kernel-series-regen kernel-series-check kernel-stable-review kernel-cve-triage
 
 # Install the host tools the kas build needs: kas itself, BitBake's host
 # dependencies, and the en_US.UTF-8 locale BitBake requires. Debian 13
@@ -168,6 +168,16 @@ kernel-stable-review:
 	@test -n "$(TO)" || { echo "TO=<stable tag or commit> is required" >&2; exit 1; }
 	python3 "$(CURDIR)/tools/kernel_series.py" stable-review --line $(LINE) --to $(TO)
 
+# LINE's stable range FROM (default: its pin)..TO against the kernel CNA's CVE records
+# and CISA's KEV catalogue, filtered by what BUILD compiled (tools/kernel_cve_triage.py;
+# data and results under meta-ask/build/kernel-cve). The script exits 10 for RELEASE NOW,
+# which make reports as "Error 10"; a scheduled job runs the script for that exit code.
+kernel-cve-triage:
+	$(check-line)
+	@test -n "$(TO)" || { echo "TO=<stable tag> is required" >&2; exit 1; }
+	python3 "$(CURDIR)/tools/kernel_cve_triage.py" --line $(LINE) --to $(TO) \
+	    $(if $(FROM),--from $(FROM)) $(if $(BUILD),--build $(BUILD))
+
 # ============================================================================
 #  Help
 # ============================================================================
@@ -187,4 +197,6 @@ help:
 	@echo "make test-env      - install pinned runner dependencies without deploying agents"
 	@echo "make kernel-series-prepare|regen|check - LINE's patch series as a git branch and back"
 	@echo "make kernel-stable-review TO=<tag> - upstream commits a stable bump brings to files LINE patches"
+	@echo "make kernel-cve-triage TO=<tag> [FROM=<tag>] [BUILD=<kernel build dir>] - CVE triage of LINE's"
+	@echo "                     stable range: release now, batch or skip (BUILD defaults: --help of the script)"
 	@echo "make ask-test      - alias for make test; ASK_* settings remain supported"
