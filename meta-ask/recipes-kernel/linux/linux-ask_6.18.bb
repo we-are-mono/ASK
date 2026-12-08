@@ -1,11 +1,11 @@
-# The 6.18 kernel line: Linux 6.18.66. What every line shares, the SDK copy
+# The 6.18 kernel line: Linux 6.18.67. What every line shares, the SDK copy
 # among it, is in linux-ask.inc.
 ASK_KERNEL_LINE = "6.18"
 
-LINUX_VERSION = "6.18.66"
+LINUX_VERSION = "6.18.67"
 KERNEL_BRANCH = "linux-6.18.y"
-# v6.18.66, peeled.
-KERNEL_SRCREV = "2c7bb1d0212c23234a9f85123eb7a36eecc76776"
+# v6.18.67, peeled.
+KERNEL_SRCREV = "18432203ad73e7a43af5a25973d8c8f0746a8121"
 
 require linux-ask.inc
 
