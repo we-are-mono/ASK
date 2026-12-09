@@ -141,14 +141,7 @@ static struct net {
 	unsigned int xt_seq;
 } init_net;
 static unsigned int nf_xt_seq(const struct net *net) { return net->xt_seq; }
-/* Whether an xfrm policy or a blocking default stands in the namespace,
- * which the kernel's xfrm_flowtable_enabled() answers false for. */
-static bool xfrm_policy_standing;
-static inline bool xfrm_flowtable_enabled(struct net *net)
-{
-	assert(net == &init_net);
-	return !xfrm_policy_standing;
-}
+#include "wireguard_xfrm_policy.h"
 
 /* Work: the steers' worker, their tick -- armed a second on, or kicked at
  * once -- and the inline tick. */
@@ -490,7 +483,7 @@ int main(void)
 	struct cdx_wg_rxq *q;
 	unsigned long used;
 	unsigned int i;
-	int slot;
+	int slot, policy;
 
 	for (i = 0; i < CDX_WG_OUTERS; i++)
 		cdx_wg_outers[i].seq = (seqcount_t){ 0 };
@@ -910,12 +903,12 @@ int main(void)
 	cdx_wg_steers_drop(NULL);
 	cdx_ft_end();
 
-	/* An xfrm policy or a blocking default added while a steer is up: the
-	 * next frame takes the port's own receive, whose socket checks it
-	 * against the inbound policy, and the tick holds the steer, saying why
-	 * once, its entry out so frames stop going by its queue; nothing asks
-	 * the adapter meanwhile. Once none stands, the next tick installs it
-	 * again on the answer standing, and the frames go past. */
+	/* xfrm policy, as the socket's receive checks each datagram against
+	 * it: asked of the peer's own outer flow -- the pair, UDP, delivered
+	 * locally -- once a policy generation, the slot keeping the answer, by
+	 * the steer queue's frames and the tick alike. An unrelated policy --
+	 * another site's IPsec tunnel -- or one for the router's own sending
+	 * leaves the steer up and its frames going past. */
 	cdx_wg_outer_forget();
 	judge_rc = 0;
 	sealed();
@@ -924,10 +917,41 @@ int main(void)
 	q = s->rxq;
 	assert(frame(q));
 	{
+		const struct flowi4 *f = &xfrm_model.last[XFRM_POLICY_IN];
+		unsigned int looked = xfrm_model.lookups[XFRM_POLICY_IN];
+		int other_site, sending;
+
+		assert(looked && f->saddr == peer_addr && f->daddr == ROUTER &&
+		       f->fl4_sport == peer_port && f->fl4_dport == listen_port &&
+		       f->flowi4_proto == IPPROTO_UDP && !f->flowi4_mark &&
+		       f->flowi4_oif == LOOPBACK_IFINDEX && f->flowi4_iif == wan.ifindex);
+		assert(frame(q) && xfrm_model.lookups[XFRM_POLICY_IN] == looked);
+		other_site = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_IN, .saddr = 0x0a0a0a0a, .transform = true });
+		sending = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_OUT, .daddr = peer_addr, .transform = true });
+		assert(frame(q) && frame(q));
+		assert(xfrm_model.lookups[XFRM_POLICY_IN] == looked + 1);
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1);
+		xfrm_model_del(sending);
+		xfrm_model_del(other_site);
+	}
+
+	/* A policy covering the tunnel's outer addresses, or a blocking
+	 * default, added while a steer is up: the next frame takes the port's
+	 * own receive, whose socket checks it against the inbound policy, and
+	 * the tick holds the steer, saying why once, its entry out so frames
+	 * stop going by its queue; nothing asks the adapter meanwhile. Once it
+	 * goes, the next tick installs it again on the answer standing, and the
+	 * frames go past. */
+	{
 		const unsigned int said = held_said, was_asks = asks, was_judged = judged,
 				   was_frame_judged = frame_judged, was_kicks = kicks;
+		int covering;
 
-		xfrm_policy_standing = true;
+		covering = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_IN, .saddr = peer_addr, .transform = true });
 		assert(!frame(q));
 		assert(!frame(q));
 		tick();
@@ -938,20 +962,59 @@ int main(void)
 		assert(!frame(q));
 		assert(asks == was_asks && judged == was_judged &&
 		       frame_judged == was_frame_judged && kicks == was_kicks);
-		xfrm_policy_standing = false;
+		xfrm_model_del(covering);
 		tick();
 		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
 		assert(frame(q));
+		xfrm_model_block(XFRM_POLICY_IN, true);
+		assert(!frame(q));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 2);
+		xfrm_model_block(XFRM_POLICY_IN, false);
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && frame(q));
+	}
+
+	/* A held steer whose reason changes -- the hooks, then a covering
+	 * policy as well, then the hooks alone again -- says so each time,
+	 * and not again while it stays. */
+	{
+		const unsigned int said = held_said;
+		int covering;
+
+		slot = rx_slot();
+		answer(slot, false);
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1);
+		assert(strstr(held_why, "hooks"));
+		tick();
+		assert(held_said == said + 1);
+		covering = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_IN, .saddr = peer_addr, .transform = true });
+		tick();
+		assert(held_said == said + 2 && strstr(held_why, "xfrm"));
+		tick();
+		assert(held_said == said + 2);
+		xfrm_model_del(covering);
+		tick();
+		assert(held_said == said + 3 && strstr(held_why, "hooks"));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 3);
+		answer(slot, true);
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && held_said == said + 3);
 	}
 	cdx_ft_begin();
 	cdx_wg_steers_drop(NULL);
 	cdx_ft_end();
 
-	/* A tuple first noted while one stands -- an IPsec policy set at boot
-	 * -- is held without being judged, the worker saying why once and the
-	 * tick no more, and installed by the first tick once none does. */
+	/* A tuple first noted while a covering policy stands -- an IPsec
+	 * policy for the peer set at boot -- is held without being judged, the
+	 * worker saying why once and the tick no more, and installed by the
+	 * first tick once it goes. */
 	cdx_wg_outer_forget();
-	xfrm_policy_standing = true;
+	policy = xfrm_model_add((struct xfrm_model_policy){
+		.dir = XFRM_POLICY_IN, .saddr = peer_addr, .transform = true });
 	used = judged;
 	i = asks;
 	held_said = 0;
@@ -963,7 +1026,7 @@ int main(void)
 	tick();
 	assert(s->state == CDX_WG_STEER_HELD && judged == used && asks == i);
 	assert(held_said == 1);
-	xfrm_policy_standing = false;
+	xfrm_model_del(policy);
 	tick();
 	assert(s->state == CDX_WG_STEER_INSTALLED && judged == used + 1 && entries_live == 1);
 	cdx_ft_begin();

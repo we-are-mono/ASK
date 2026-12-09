@@ -598,6 +598,11 @@ static struct cdx_wg_outer_slot {
 	/* When a frame last set out to judge the header itself, in jiffies
 	 * (cdx_wg_outer_rejudge()): claimed by cmpxchg, so one frame walks. */
 	unsigned long tried;
+	/* Whether xfrm policy lets the header's packets by untransformed
+	 * (cdx_wg_outer_plain()), and the namespace's policy generation that
+	 * answer was looked up under, plus one: 0 for none yet. */
+	u64 xfrm_gen;
+	bool xfrm_plain;
 } cdx_wg_outers[CDX_WG_OUTERS];
 /* Taken with bottom halves off, from process context and from a frame's
  * store in softirq alike. */
@@ -727,6 +732,7 @@ static int cdx_wg_outer_find(const struct cdx_wg_outer *o,
 	s->judged = 0;
 	s->answered = false;
 	s->clear = false;
+	s->xfrm_gen = 0;
 	WRITE_ONCE(s->used, jiffies);
 	/* The claiming frame may judge the header at once. */
 	WRITE_ONCE(s->tried, jiffies - CDX_WG_OUTER_ASK_GAP);
@@ -814,12 +820,16 @@ static int cdx_wg_outer_rejudge(unsigned int i, const struct cdx_wg_outer *o,
 	return rc ? CDX_WG_OUTER_HELD : CDX_WG_OUTER_CLEAR;
 }
 
+static bool cdx_wg_outer_plain(unsigned int i, const struct cdx_wg_outer *o);
+
 /* Whether a frame with outer header `o` may go past the router's hooks now:
- * only while an answer for it clears it under the ruleset in force. Asked of
- * every frame, in softirq under RCU; *cookie keeps the slot found for the
- * header. A frame, sealed or steered, judges its header itself when the
- * answer it found stands no more or is past CDX_WG_OUTER_REFRESH, so that an
- * answer in use never runs out while frames go by it. */
+ * only while an answer for it clears it under the ruleset in force, and xfrm
+ * policy lets its packets by untransformed (cdx_wg_outer_plain()); a frame
+ * that policy holds off asks the adapter nothing. Asked of every frame, in
+ * softirq under RCU; *cookie keeps the slot found for the header. A frame,
+ * sealed or steered, judges its header itself when the answer it found
+ * stands no more or is past CDX_WG_OUTER_REFRESH, so that an answer in use
+ * never runs out while frames go by it. */
 static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie)
 {
 	unsigned long c = READ_ONCE(*cookie), judged = 0;
@@ -839,6 +849,8 @@ static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie
 			return false;
 		WRITE_ONCE(*cookie, i + 1);
 	}
+	if (!cdx_wg_outer_plain(i, o))
+		return false;
 	if (r == CDX_WG_OUTER_UNJUDGED ||
 	    !time_before(jiffies, judged + CDX_WG_OUTER_REFRESH))
 		r = cdx_wg_outer_rejudge(i, o, r);
@@ -849,13 +861,12 @@ static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie
 
 /* Whether the seal may send a frame with outer header `o` now (struct
  * wg_fastpath_outer), past output and postrouting. Asked of every packet; the
- * template's cookie keeps the slot found for its header. Never while an xfrm
- * policy or a blocking default stands in the port's namespace
- * (xfrm_flowtable_enabled(), as the flowtable's raw forward asks): WireGuard's
- * own send routes each outer packet through the output policy lookup
- * (ip_route_output_flow() with its socket), which a sealed frame would skip.
- * Read for every packet, so a policy added under a standing template turns
- * the next one to the device's transmit. */
+ * template's cookie keeps the slot found for its header. Never while a policy
+ * covering the tunnel's outer addresses, or a blocking default, would act on
+ * the packet in WireGuard's own send (cdx_wg_outer_xfrm_plain()), which
+ * routes each outer packet through the output policy lookup, and a sealed
+ * frame would skip it. A policy change is seen by the next packet, so one
+ * added under a standing template turns it to the device's transmit. */
 static bool cdx_wg_may_send(const struct wg_fastpath_outer *o,
 			    unsigned long *cookie)
 {
@@ -865,8 +876,6 @@ static bool cdx_wg_may_send(const struct wg_fastpath_outer *o,
 		.sport = o->sport, .dport = o->dport, .mark = o->mark,
 	};
 
-	if (!xfrm_flowtable_enabled(dev_net(o->dev)))
-		return false;
 	return cdx_wg_outer_may(&outer, cookie);
 }
 
@@ -927,8 +936,76 @@ static void cdx_wg_outer_release(struct cdx_wg_outer_slot *s)
 	s->judged = 0;
 	s->answered = false;
 	s->clear = false;
+	s->xfrm_gen = 0;
 	smp_store_release(&s->state, CDX_WG_OUTER_EMPTY);
 	write_seqcount_end(&s->seq);
+}
+
+/* Whether xfrm policy lets the packets of header `o` by with no transform,
+ * looked up on their own outer flow as Linux would look them up: a sent one
+ * as WireGuard's send routes it (ip_route_output_flow() with its socket: the
+ * pair, UDP, its mark, leaving by the port), a peer's as the socket's receive
+ * checks it (xfrm4_policy_check() in udp_queue_rcv_one_skb(), ahead of
+ * WireGuard's encap_rcv: the pair, UDP, delivered locally). A policy that
+ * selects some other flow -- another site's IPsec tunnel -- has no say; one
+ * that covers the tunnel's outer addresses with a transform or a block, or a
+ * blocking default with none covering them, keeps the frames off the fast
+ * path, which would skip that check (xfrm_flowtable_out_plain(),
+ * xfrm_flowtable_in_plain(), as the flowtable's own admission asks). A port
+ * set to disable_xfrm or disable_policy, which Linux exempts, is asked all
+ * the same: held off, never let through. Never sleeps. */
+static bool cdx_wg_outer_xfrm_plain(const struct cdx_wg_outer *o)
+{
+	struct flowi fl = {};
+
+	fl.u.ip4.saddr = o->saddr;
+	fl.u.ip4.daddr = o->daddr;
+	fl.u.ip4.fl4_sport = o->sport;
+	fl.u.ip4.fl4_dport = o->dport;
+	fl.u.ip4.flowi4_proto = IPPROTO_UDP;
+	fl.u.ip4.flowi4_mark = o->mark;
+	if (o->rx) {
+		fl.u.ip4.flowi4_iif = o->port->ifindex;
+		fl.u.ip4.flowi4_oif = LOOPBACK_IFINDEX;
+		return xfrm_flowtable_in_plain(dev_net(o->port), &fl, AF_INET);
+	}
+	fl.u.ip4.flowi4_oif = o->port->ifindex;
+	return xfrm_flowtable_out_plain(dev_net(o->port), &fl, AF_INET);
+}
+
+/* cdx_wg_outer_xfrm_plain() for header `o` in slot `i`: what the slot keeps,
+ * while the namespace's policy generation it was looked up under stands
+ * (xfrm_flowtable_genid(), which every policy linked or unlinked and every
+ * default set moves); else looked up now and kept. The generation is read
+ * before the lookup, so an answer kept under one a change has moved past
+ * since is looked up again by the next frame. A frame, sealed or steered, in
+ * softirq under RCU. */
+static bool cdx_wg_outer_plain(unsigned int i, const struct cdx_wg_outer *o)
+{
+	struct cdx_wg_outer_slot *s = &cdx_wg_outers[i];
+	u64 gen = xfrm_flowtable_genid(dev_net(o->port)) + 1, kept;
+	unsigned int seq;
+	bool same, plain;
+
+	do {
+		seq = read_seqcount_begin(&s->seq);
+		same = READ_ONCE(s->state) == CDX_WG_OUTER_NOTED &&
+		       cdx_wg_outer_same(&s->outer, o);
+		kept = s->xfrm_gen;
+		plain = s->xfrm_plain;
+	} while (read_seqcount_retry(&s->seq, seq));
+	if (same && kept == gen)
+		return plain;
+	plain = cdx_wg_outer_xfrm_plain(o);
+	spin_lock_bh(&cdx_wg_outer_lock);
+	if (cdx_wg_outer_holds(s, o)) {
+		write_seqcount_begin(&s->seq);
+		s->xfrm_gen = gen;
+		s->xfrm_plain = plain;
+		write_seqcount_end(&s->seq);
+	}
+	spin_unlock_bh(&cdx_wg_outer_lock);
+	return plain;
 }
 
 /* Slot `i`'s answer, if it still holds `outer` and `rs` is still the ruleset
@@ -1224,6 +1301,10 @@ static struct cdx_wg_steer {
 	 * noted: the router's own hooks kept its packets off the steer, so its
 	 * late install is nothing to warn of. Under the control mutex. */
 	bool kept;
+	/* What a HELD slot was last said to be held for (cdx_wg_steer_hooks()),
+	 * NULL when held for want of an answer, which is not logged. Under the
+	 * control mutex. */
+	const char *held_why;
 } cdx_wg_steers[CDX_WG_STEERS];
 /* The next CPU, round robin over the affine ones; under the control mutex. */
 static unsigned int cdx_wg_steer_cpu;
@@ -1416,16 +1497,13 @@ static struct net_device *cdx_wg_rxq_dev(const struct cdx_wg_rxq *q)
  * adapter's answer for the peer's packets clears them under the ruleset in
  * force, as the seal asks of its own (the outer hooks section). Every frame,
  * in softirq under RCU; a frame declined for want of an answer asks the
- * adapter for one. Never while an xfrm policy or a blocking default stands in
- * the port's namespace (xfrm_flowtable_enabled(), as the flowtable's raw
- * forward asks): the socket's receive checks each datagram against the
- * inbound policy (xfrm4_policy_check() in udp_queue_rcv_one_skb(), ahead of
- * WireGuard's encap_rcv), which a steered frame would skip. Read for every
- * frame, so a policy added while a steer is up turns the next one back. */
+ * adapter for one. Never while a policy covering the tunnel's outer
+ * addresses, or a blocking default, would act on the datagram in the
+ * socket's receive (cdx_wg_outer_xfrm_plain()), which checks each one against
+ * the inbound policy, and a steered frame would skip it. A policy change is
+ * seen by the next frame, so one added while a steer is up turns it back. */
 static bool cdx_wg_may_receive(struct cdx_wg_rxq *q)
 {
-	if (!xfrm_flowtable_enabled(dev_net(q->port)))
-		return false;
 	return cdx_wg_outer_may(&q->rx, &q->cookie);
 }
 
@@ -2259,10 +2337,11 @@ static bool cdx_wg_steer_owned(const struct cdx_wg_steer *s, struct cdx_wg_dev *
  * the steer goes in in the worker's pass, as it did before the hooks were
  * asked. A steer's own ask is no use of the header (the outer hooks section).
  *
- * While an xfrm policy or a blocking default stands in the port's namespace,
- * every steered frame would go to the port's own receive (cdx_wg_may_receive()):
- * the steer is held as for a hook that could act, without asking the adapter,
- * and *why says which held it.
+ * While a policy covering the tunnel's outer addresses, or a blocking default,
+ * would act on the peer's packets, every steered frame would go to the port's
+ * own receive (cdx_wg_may_receive()): the steer is held as for a hook that
+ * could act, without asking the adapter, and *why says which held it. Looked
+ * up afresh on every call, so a policy change is seen by the next pass.
  *
  * Control mutex held, as for the slot's tuple; the judgement walks the
  * rulesets under RCU and does not sleep. */
@@ -2273,14 +2352,10 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 	const struct cdx_wg_outer o = cdx_wg_steer_outer(s);
 	struct cdx_wg_ruleset now, rs;
 	unsigned long judged, walked;
-	bool no_policy;
 	int i, r, rc = 0;
 
-	rcu_read_lock();
-	no_policy = xfrm_flowtable_enabled(dev_net(o.port));
-	rcu_read_unlock();
-	if (!no_policy) {
-		*why = "an xfrm policy or blocking default is set";
+	if (!cdx_wg_outer_xfrm_plain(&o)) {
+		*why = "an xfrm policy covering the tunnel's outer addresses, or a blocking default, is set";
 		return CDX_WG_OUTER_HELD;
 	}
 	*why = "the router's prerouting or input hooks could act on the peer's packets";
@@ -2333,10 +2408,13 @@ static void cdx_wg_steer_failed(struct cdx_wg_steer *s, int rc)
 	smp_store_release(&s->state, CDX_WG_STEER_FAILED);
 }
 
-/* Slot `s` held for `why` (cdx_wg_steer_hooks()): said once, as it enters
- * CDX_WG_STEER_HELD, by the worker or the tick, whichever holds it. */
-static void cdx_wg_steer_say_held(const struct cdx_wg_steer *s, const char *why)
+/* Slot `s` held for `why` (cdx_wg_steer_hooks()): said as it enters
+ * CDX_WG_STEER_HELD, by the worker or the tick, whichever holds it, and again
+ * only when the tick finds it held for another reason -- the hooks, an xfrm
+ * policy -- never once a tick for the same one. Control mutex held. */
+static void cdx_wg_steer_say_held(struct cdx_wg_steer *s, const char *why)
 {
+	s->held_why = why;
 	pr_info("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u held: %s\n",
 		&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport), why);
 }
@@ -2418,10 +2496,10 @@ static void cdx_wg_steer_tick_fn(struct work_struct *work)
 			 * one's frames have gone to the port's own receive
 			 * since it appeared. */
 			s->kept = true;
-			if (st != CDX_WG_STEER_HELD) {
+			if (st != CDX_WG_STEER_HELD || s->held_why != why)
 				cdx_wg_steer_say_held(s, why);
+			if (st != CDX_WG_STEER_HELD)
 				cdx_wg_steer_hold(s);
-			}
 			continue;
 		}
 		/* Installed, on an answer that clears it, or none to be had
@@ -2509,8 +2587,10 @@ static void cdx_wg_steer_work_fn(struct work_struct *work)
 		case CDX_WG_OUTER_HELD:
 			s->kept = true;
 			cdx_wg_steer_say_held(s, why);
-			fallthrough;
+			cdx_wg_steer_hold(s);
+			continue;
 		default:
+			s->held_why = NULL;
 			cdx_wg_steer_hold(s);
 			continue;
 		}
