@@ -53,23 +53,6 @@ static inline void display_mac_addr(uint8_t *addr)
 	printk("%pM\n", (void *)addr);
 }
 
-static inline void display_buff_data(uint8_t *ptr, uint32_t len)
-{
-        uint32_t ii,jj=0;
-	char buff[200];
-        for (ii = 0; ii < len; ii++) {
-                if ((ii % 16) == 0)
-		{
-			buff[jj]=0;
-                        printk("%s\n",buff);
-			jj = 0;
-		}
-                jj += sprintf(buff+jj,"%02x ", *(ptr + ii));
-        }
-	buff[jj]=0;
-	printk("%s\n",buff);
-}
-
 //required by dpa_offload ip address
 
 #define DPA_UNUSED __attribute__((unused))
