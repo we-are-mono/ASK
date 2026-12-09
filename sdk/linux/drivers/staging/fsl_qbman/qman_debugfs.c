@@ -1453,7 +1453,7 @@ static const struct file_operations query_ceetm_xsfdr_fops = {
 
 /* fqd state */
 #define QMAN_DBGFS_ENTRY_FQDSTATE(name, index) \
-	QMAN_DBGFS_ENTRY_FQDROOT(name, S_IRUGO, \
+	QMAN_DBGFS_ENTRY_FQDROOT(name, 0400, \
 	(void *)&mask_filter[index], &qman_fqd_ctrl_fops)
 
 static int __init qman_debugfs_module_init(void)
@@ -1483,62 +1483,62 @@ static int __init qman_debugfs_module_init(void)
 		goto _return;
 	}
 	if (fqid_max) {
-		QMAN_DBGFS_ENTRY_ROOT("ccsrmempeek", S_IRUGO | S_IWUGO,
+		QMAN_DBGFS_ENTRY_ROOT("ccsrmempeek", 0600,
 				NULL, &qman_ccsrmempeek_fops);
 	}
-	QMAN_DBGFS_ENTRY_ROOT("query_fq_np_fields", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("query_fq_np_fields", 0600,
 		&query_fq_np_fields_data, &query_fq_np_fields_fops);
 
-	QMAN_DBGFS_ENTRY_ROOT("query_fq_fields", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("query_fq_fields", 0600,
 		&query_fq_fields_data, &query_fq_fields_fops);
 
-	QMAN_DBGFS_ENTRY_ROOT("query_wq_lengths", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("query_wq_lengths", 0600,
 		&query_wq_lengths_data, &query_wq_lengths_fops);
 
-	QMAN_DBGFS_ENTRY_ROOT("query_cgr", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("query_cgr", 0600,
 		&query_cgr_data, &query_cgr_fops);
 
-	QMAN_DBGFS_ENTRY_ROOT("query_congestion", S_IRUGO,
+	QMAN_DBGFS_ENTRY_ROOT("query_congestion", 0400,
 		NULL, &query_congestion_fops);
 
-	QMAN_DBGFS_ENTRY_ROOT("testwrite_cgr", S_IRUGO,
+	QMAN_DBGFS_ENTRY_ROOT("testwrite_cgr", 0400,
 		NULL, &testwrite_cgr_fops);
 
-	QMAN_DBGFS_ENTRY_ROOT("testwrite_cgr_cgrid", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("testwrite_cgr_cgrid", 0600,
 		NULL, &teswrite_cgr_cgrid_fops);
 
-	QMAN_DBGFS_ENTRY_ROOT("testwrite_cgr_ibcnt", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("testwrite_cgr_ibcnt", 0600,
 		NULL, &teswrite_cgr_ibcnt_fops);
 
-	QMAN_DBGFS_ENTRY_ROOT("query_ceetm_ccgr", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("query_ceetm_ccgr", 0600,
 		&query_ccgr_data, &query_ccgr_fops);
 	/* Create files with fqd_root as parent */
 
-	QMAN_DBGFS_ENTRY_FQDROOT("stateoos", S_IRUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("stateoos", 0400,
 		(void *)&fqd_states[QM_MCR_NP_STATE_OOS], &qman_fqd_state_fops);
 
-	QMAN_DBGFS_ENTRY_FQDROOT("state_retired", S_IRUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("state_retired", 0400,
 		(void *)&fqd_states[QM_MCR_NP_STATE_RETIRED],
 		&qman_fqd_state_fops);
 
-	QMAN_DBGFS_ENTRY_FQDROOT("state_tentatively_sched", S_IRUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("state_tentatively_sched", 0400,
 		(void *)&fqd_states[QM_MCR_NP_STATE_TEN_SCHED],
 		&qman_fqd_state_fops);
 
-	QMAN_DBGFS_ENTRY_FQDROOT("state_truly_sched", S_IRUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("state_truly_sched", 0400,
 		(void *)&fqd_states[QM_MCR_NP_STATE_TRU_SCHED],
 		&qman_fqd_state_fops);
 
-	QMAN_DBGFS_ENTRY_FQDROOT("state_parked", S_IRUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("state_parked", 0400,
 		(void *)&fqd_states[QM_MCR_NP_STATE_PARKED],
 		&qman_fqd_state_fops);
 
-	QMAN_DBGFS_ENTRY_FQDROOT("state_active", S_IRUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("state_active", 0400,
 		(void *)&fqd_states[QM_MCR_NP_STATE_ACTIVE],
 		&qman_fqd_state_fops);
-	QMAN_DBGFS_ENTRY_ROOT("query_cq_fields", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("query_cq_fields", 0600,
 		&query_cq_fields_data, &query_cq_fields_fops);
-	QMAN_DBGFS_ENTRY_ROOT("query_ceetm_xsfdr_in_use", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_ROOT("query_ceetm_xsfdr_in_use", 0600,
 		&query_ceetm_xsfdr_data, &query_ceetm_xsfdr_fops);
 
 
@@ -1578,13 +1578,13 @@ static int __init qman_debugfs_module_init(void)
 
 	QMAN_DBGFS_ENTRY_FQDSTATE("prefer_in_cache_disable", 0);
 
-	QMAN_DBGFS_ENTRY_FQDROOT("summary", S_IRUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("summary", 0400,
 		NULL, &qman_fqd_summary_fops);
 
-	QMAN_DBGFS_ENTRY_FQDROOT("wq", S_IRUGO | S_IWUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("wq", 0600,
 		NULL, &qman_fqd_dest_wq_fops);
 
-	QMAN_DBGFS_ENTRY_FQDROOT("cred", S_IRUGO,
+	QMAN_DBGFS_ENTRY_FQDROOT("cred", 0400,
 		NULL, &qman_fqd_cred_fops);
 
 	return 0;
