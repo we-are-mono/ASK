@@ -482,27 +482,27 @@ int fm_port_dump_regs(void *h_dev, char *buf, int nn)
 	FM_DMP_TITLE(buf, n, &p_Fm->p_FmBmiRegs->fmbm_pp[hardwarePortId - 1],
 			"fmbm_pp for port %u", hardwarePortId);
 	FM_DMP_MEM_32(buf, n,
-			&p_Fm->p_FmBmiRegs->fmbm_pp[hardwarePortId - 1]);
+			p_Fm->p_FmBmiRegs, fmbm_pp[hardwarePortId - 1]);
 
 	FM_DMP_TITLE(buf, n, &p_Fm->p_FmBmiRegs->fmbm_pfs[hardwarePortId - 1],
 			"fmbm_pfs for port %u", hardwarePortId);
 	FM_DMP_MEM_32(buf, n,
-		&p_Fm->p_FmBmiRegs->fmbm_pfs[hardwarePortId - 1]);
+		p_Fm->p_FmBmiRegs, fmbm_pfs[hardwarePortId - 1]);
 
 	FM_DMP_TITLE(buf, n,
 			&p_Fm->p_FmBmiRegs->fmbm_spliodn[hardwarePortId - 1],
 			"fmbm_spliodn for port %u", hardwarePortId);
 	FM_DMP_MEM_32(buf, n,
-			&p_Fm->p_FmBmiRegs->fmbm_spliodn[hardwarePortId - 1]);
+			p_Fm->p_FmBmiRegs, fmbm_spliodn[hardwarePortId - 1]);
 
 	FM_DMP_TITLE(buf, n, &p_Fm->p_FmFpmRegs->fmfp_ps[hardwarePortId],
 			"fmfp_psfor port %u", hardwarePortId);
-	FM_DMP_MEM_32(buf, n, &p_Fm->p_FmFpmRegs->fmfp_ps[hardwarePortId]);
+	FM_DMP_MEM_32(buf, n, p_Fm->p_FmFpmRegs, fmfp_ps[hardwarePortId]);
 
 	FM_DMP_TITLE(buf, n, &p_Fm->p_FmDmaRegs->fmdmplr[hardwarePortId / 2],
 			"fmdmplrfor port %u", hardwarePortId);
 	FM_DMP_MEM_32(buf, n,
-			&p_Fm->p_FmDmaRegs->fmdmplr[hardwarePortId / 2]);
+			p_Fm->p_FmDmaRegs, fmdmplr[hardwarePortId / 2]);
 	return n;
 }
 
@@ -591,7 +591,7 @@ int fm_port_dump_regs_bmi(void *h_dev, char *buf, int nn)
 			&(p_bmi->ohPortBmiRegs.fmbm_oprai), "fmbm_oprai");
 		for (i = 0; i < FM_PORT_PRS_RESULT_NUM_OF_WORDS; ++i) {
 			FM_DMP_MEM_32(buf, n,
-				&(p_bmi->ohPortBmiRegs.fmbm_oprai[i]));
+				&p_bmi->ohPortBmiRegs, fmbm_oprai[i]);
 		}
 		FM_DMP_SUBTITLE(buf, n, "\n");
 		FM_DMP_V32(buf, n, &p_bmi->ohPortBmiRegs, fmbm_ofqid);
@@ -625,7 +625,7 @@ int fm_port_dump_regs_bmi(void *h_dev, char *buf, int nn)
 				"fmbm_odcfg");
 		for (i = 0; i < 3; ++i) {
 			FM_DMP_MEM_32(buf, n,
-				&(p_bmi->ohPortBmiRegs.fmbm_odcfg[i]));
+				&p_bmi->ohPortBmiRegs, fmbm_odcfg[i]);
 		}
 		FM_DMP_SUBTITLE(buf, n, "\n");
 
@@ -651,7 +651,7 @@ int fm_port_dump_regs_bmi(void *h_dev, char *buf, int nn)
 			"fmbm_rprai");
 		for (i = 0; i < FM_PORT_PRS_RESULT_NUM_OF_WORDS; ++i) {
 			FM_DMP_MEM_32(buf, n,
-				&(p_bmi->rxPortBmiRegs.fmbm_rprai[i]));
+				&p_bmi->rxPortBmiRegs, fmbm_rprai[i]);
 		}
 		FM_DMP_SUBTITLE(buf, n, "\n");
 		FM_DMP_V32(buf, n, &p_bmi->rxPortBmiRegs, fmbm_rfqid);
@@ -664,19 +664,19 @@ int fm_port_dump_regs_bmi(void *h_dev, char *buf, int nn)
 				"fmbm_ebmpi");
 		for (i = 0; i < FM_PORT_MAX_NUM_OF_EXT_POOLS; ++i) {
 			FM_DMP_MEM_32(buf, n,
-				&(p_bmi->rxPortBmiRegs.fmbm_ebmpi[i]));
+				&p_bmi->rxPortBmiRegs, fmbm_ebmpi[i]);
 		}
 		FM_DMP_TITLE(buf, n, &p_bmi->rxPortBmiRegs.fmbm_acnt,
 				"fmbm_acnt");
 		for (i = 0; i < FM_PORT_MAX_NUM_OF_EXT_POOLS; ++i) {
 			FM_DMP_MEM_32(buf, n,
-				&(p_bmi->rxPortBmiRegs.fmbm_acnt[i]));
+				&p_bmi->rxPortBmiRegs, fmbm_acnt[i]);
 		}
 		FM_DMP_TITLE(buf, n, &p_bmi->rxPortBmiRegs.fmbm_rcgm,
 				"fmbm_rcgm");
 		for (i = 0; i < FM_PORT_NUM_OF_CONGESTION_GRPS / 32; ++i) {
 			FM_DMP_MEM_32(buf, n,
-				&(p_bmi->rxPortBmiRegs.fmbm_rcgm[i]));
+				&p_bmi->rxPortBmiRegs, fmbm_rcgm[i]);
 		}
 
 		FM_DMP_SUBTITLE(buf, n, "\n");
@@ -701,7 +701,7 @@ int fm_port_dump_regs_bmi(void *h_dev, char *buf, int nn)
 				"fmbm_rdcfg");
 		for (i = 0; i < 3; ++i) {
 			FM_DMP_MEM_32(buf, n,
-				&(p_bmi->rxPortBmiRegs.fmbm_rdcfg[i]));
+				&p_bmi->rxPortBmiRegs, fmbm_rdcfg[i]);
 		}
 		FM_DMP_SUBTITLE(buf, n, "\n");
 		FM_DMP_V32(buf, n, &p_bmi->rxPortBmiRegs, fmbm_rgpr);
@@ -739,7 +739,7 @@ int fm_port_dump_regs_bmi(void *h_dev, char *buf, int nn)
 				"fmbm_tdcfg");
 		for (i = 0; i < 3 ; ++i) {
 			FM_DMP_MEM_32(buf, n,
-				&(p_bmi->txPortBmiRegs.fmbm_tdcfg[i]));
+				&p_bmi->txPortBmiRegs, fmbm_tdcfg[i]);
 		}
 		FM_DMP_SUBTITLE(buf, n, "\n");
 		FM_DMP_V32(buf, n, &p_bmi->txPortBmiRegs, fmbm_tgpr);

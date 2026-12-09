@@ -35,6 +35,15 @@ def test_sdk_fm_dump_modes():
     assert not open_to_all, open_to_all
 
 
+def test_mac_dump_modes():
+    """A DPAA port's MAC register dump is root's as well; its statistics are
+    counters."""
+    sysfs = (kernel_source() / "drivers/net/ethernet/freescale/sdk_dpaa/dpaa_eth_sysfs.c").read_text()
+    modes = {name: mode.strip() for name, mode in re.findall(r"__ATTR\((mac_\w+),\s*([^,]+?),", sysfs)}
+    assert modes.keys() == {"mac_regs", "mac_rx_stats", "mac_tx_stats"}, modes
+    assert modes["mac_regs"] == "0400", modes
+
+
 def test_sdk_fm_dump(tmp_path):
     kernel = kernel_source()
     sdk = kernel / "drivers/net/ethernet/freescale/sdk_fman"

@@ -87,10 +87,11 @@ static void usleep_range(unsigned long min, unsigned long max)
 #define PAGE_SIZE 4096
 #define READ_ONCE(x) (x)
 typedef uint64_t phys_addr_t;
-/* Every line a dump prints names a register's address: made once the locks
- * are given back, so other CPUs' commands never wait on the text. */
-#define virt_to_phys(p) \
-    (assert(!irqs_off && "a dump formatted with interrupts off"), (phys_addr_t)(uintptr_t)(p))
+/* Every line a dump prints is made once the locks are given back, so other
+ * CPUs' commands never wait on the text. The dumps print no address, so a
+ * production use of the kernel's translation fails to build here. */
+#define snprintf(...) \
+    (assert(!irqs_off && "a dump formatted with interrupts off"), snprintf(__VA_ARGS__))
 
 static spinlock_t kg_lock, plcr_lock, hc_lock;
 /* KeyGen's init makes its lock first; what follows is modelled by its
