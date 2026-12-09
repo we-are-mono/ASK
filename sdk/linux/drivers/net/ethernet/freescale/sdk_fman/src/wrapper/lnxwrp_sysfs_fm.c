@@ -1462,7 +1462,7 @@ int fm_dump_regs(void *h_fm, char *buf, int nn)
 	FM_DMP_TITLE(buf, n, &p_Fm->p_FmDmaRegs->fmdmplr, "fmdmplr");
 
 	for (i = 0; i < FM_MAX_NUM_OF_HW_PORT_IDS / 2 ; ++i)
-		FM_DMP_MEM_32(buf, n, &p_Fm->p_FmDmaRegs->fmdmplr[i]);
+		FM_DMP_MEM_32(buf, n, p_Fm->p_FmDmaRegs, fmdmplr[i]);
 
 	FM_DMP_TITLE(buf, n, p_Fm->p_FmBmiRegs, "FM-BMI COMMON Regs");
 	FM_DMP_V32(buf, n, p_Fm->p_FmBmiRegs, fmbm_init);
@@ -1473,7 +1473,7 @@ int fm_dump_regs(void *h_fm, char *buf, int nn)
 
 	FM_DMP_TITLE(buf, n, &p_Fm->p_FmBmiRegs->fmbm_arb, "fmbm_arb");
 	for (i = 0; i < 8 ; ++i)
-		FM_DMP_MEM_32(buf, n, &p_Fm->p_FmBmiRegs->fmbm_arb[i]);
+		FM_DMP_MEM_32(buf, n, p_Fm->p_FmBmiRegs, fmbm_arb[i]);
 
 	FM_DMP_TITLE(buf, n, p_Fm->p_FmQmiRegs, "FM-QMI COMMON Regs");
 	FM_DMP_V32(buf, n, p_Fm->p_FmQmiRegs, fmqm_gc);
@@ -1504,12 +1504,12 @@ int fm_dump_tnum_dbg(void *h_fm, int tn_s, int tn_e, char *buf, int nn)
 
 	for (j = tn_s; j <= tn_e; j++) {
 		FM_DMP_LN(buf, n, "> fmfp_ts[%d]\n", j);
-		FM_DMP_MEM_32(buf, n, &p_Fm->p_FmFpmRegs->fmfp_ts[j]);
+		FM_DMP_MEM_32(buf, n, p_Fm->p_FmFpmRegs, fmfp_ts[j]);
 		FM_DMP_V32(buf, n, p_Fm->p_FmFpmRegs, fmfp_dra);
 		FM_DMP_LN(buf, n, "> fmfp_drd[0-3]\n");
 
 		for (i = 0; i < 4 ; ++i)
-			FM_DMP_MEM_32(buf, n, &p_Fm->p_FmFpmRegs->fmfp_drd[i]);
+			FM_DMP_MEM_32(buf, n, p_Fm->p_FmFpmRegs, fmfp_drd[i]);
 
 		FM_DMP_LN(buf, n, "\n");
 
@@ -1598,7 +1598,7 @@ int fm_dump_cls_plan(void *h_fm_pcd, int cpn, char *buf, int nn)
 			"ClsPlan %d Indirect Access Regs", cpn);
 
 	for (i = 0; i < FM_KG_NUM_CLS_PLAN_ENTR; i++)
-		FM_DMP_MEM_32_VAL(buf, n, &idac->clsPlanRegs.kgcpe[i], cp[i]);
+		FM_DMP_MEM_32_VAL(buf, n, &idac->clsPlanRegs, kgcpe[i], cp[i]);
 
 	return n;
 }
@@ -1744,7 +1744,7 @@ int fm_dump_scheme(void *h_fm_pcd, int scnum, char *buf, int nn)
 	FM_DMP_TITLE(buf, n, &idac->schemeRegs.kgse_gec, "kgse_gec");
 
 	for (i = 0; i < FM_KG_NUM_OF_GENERIC_REGS; i++)
-		FM_DMP_MEM_32_VAL(buf, n, &idac->schemeRegs.kgse_gec[i],
+		FM_DMP_MEM_32_VAL(buf, n, &idac->schemeRegs, kgse_gec[i],
 				  sr.kgse_gec[i]);
 
 	FM_DMP_V32_VAL(buf, n, &idac->schemeRegs, kgse_spc, sr.kgse_spc);
@@ -1862,11 +1862,11 @@ int fm_fpm_dump_regs(void *h_fm, char *buf, int nn)
 
 	FM_DMP_TITLE(buf, n, &p_fm->p_FmFpmRegs->fmfp_fcev, "fmfp_fcev");
 	for (i = 0; i < 4; ++i)
-		FM_DMP_MEM_32(buf, n, &p_fm->p_FmFpmRegs->fmfp_fcev[i]);
+		FM_DMP_MEM_32(buf, n, p_fm->p_FmFpmRegs, fmfp_fcev[i]);
 
 	FM_DMP_TITLE(buf, n, &p_fm->p_FmFpmRegs->fmfp_cee, "fmfp_cee");
 	for (i = 0; i < 4; ++i)
-		FM_DMP_MEM_32(buf, n, &p_fm->p_FmFpmRegs->fmfp_cee[i]);
+		FM_DMP_MEM_32(buf, n, p_fm->p_FmFpmRegs, fmfp_cee[i]);
 
 	FM_DMP_SUBTITLE(buf, n, "\n");
 	FM_DMP_V32(buf, n, p_fm->p_FmFpmRegs, fmfp_tsc1);
@@ -1888,11 +1888,11 @@ int fm_fpm_dump_regs(void *h_fm, char *buf, int nn)
 
 	FM_DMP_TITLE(buf, n, &p_fm->p_FmFpmRegs->fmfp_cev, "fmfp_cev");
 	for (i = 0; i < 4; ++i)
-		FM_DMP_MEM_32(buf, n, &p_fm->p_FmFpmRegs->fmfp_cev[i]);
+		FM_DMP_MEM_32(buf, n, p_fm->p_FmFpmRegs, fmfp_cev[i]);
 
 	FM_DMP_TITLE(buf, n, &p_fm->p_FmFpmRegs->fmfp_ps, "fmfp_ps");
 	for (i = 0; i < 64; ++i)
-		FM_DMP_MEM_32(buf, n, &p_fm->p_FmFpmRegs->fmfp_ps[i]);
+		FM_DMP_MEM_32(buf, n, p_fm->p_FmFpmRegs, fmfp_ps[i]);
 
 	return n;
 }
@@ -1973,7 +1973,7 @@ int fm_plcr_dump_regs(void *h_fm_pcd, char *buf, int nn)
 
 	for (i = 0; i < 63; ++i)
 		FM_DMP_MEM_32(buf, n,
-			&p_pcd->p_FmPcdPlcr->p_FmPcdPlcrRegs->fmpl_pmr[i]);
+			p_pcd->p_FmPcdPlcr->p_FmPcdPlcrRegs, fmpl_pmr[i]);
 
 	return n;
 }

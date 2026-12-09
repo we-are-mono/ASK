@@ -64,6 +64,16 @@ int fm_profile_dump_regs(void *h_pcd, int ppnum, char *buf, int nn);
 		n = m; \
 	} while (0)
 
+/* The dumps never print an address. The registers are ioremapped MMIO and
+ * MURAM, outside the linear map, so no physical address can be had from
+ * their kernel address (only a value made from the kernel's own layout),
+ * and no kernel address is for userspace.
+ * A title names its block in its text, and addr is not printed; a register
+ * line gives the register's offset within the block st points to, as the
+ * reference manual lists it. */
+#define FM_DMP_REG_OFF(st, phrase) \
+	((unsigned long)((const char *)&((st)->phrase) - (const char *)(st)))
+
 #define FM_DMP_TITLE(buf, n, addr, ...) \
 	do { \
 		int k, m = n; \
@@ -73,15 +83,6 @@ int fm_profile_dump_regs(void *h_pcd, int ppnum, char *buf, int nn);
 		m += k = snprintf(&buf[m], PAGE_SIZE - m, __VA_ARGS__); \
 		if (k < 0 || m > PAGE_SIZE - 90) \
 			FM_DMP_PGSZ_ERR \
-		if (addr) {                           \
-			phys_addr_t pa; \
-			pa = virt_to_phys(addr); \
-			m += k = \
-			snprintf(&buf[m], PAGE_SIZE - m, " (0x%lX)", \
-				(long unsigned int)(pa)); \
-			if (k < 0 || m > PAGE_SIZE - 90) \
-				FM_DMP_PGSZ_ERR \
-		} \
 		m += k = snprintf(&buf[m], PAGE_SIZE - m, \
 			"\n----------------------------------------\n\n"); \
 			if (k < 0 || m > PAGE_SIZE - 90) \
@@ -104,34 +105,31 @@ int fm_profile_dump_regs(void *h_pcd, int ppnum, char *buf, int nn);
 		n = m; \
 	} while (0)
 
-/* The _VAL forms print a register by its address with a value read before,
- * for a dump that reads under a lock and formats after it. */
-#define FM_DMP_MEM_32_VAL(buf, n, addr, value) \
+/* The _VAL forms print a register with a value read before, for a dump that
+ * reads under a lock and formats after it. */
+#define FM_DMP_MEM_32_VAL(buf, n, st, phrase, value) \
 	{ \
 		uint32_t val; \
-		phys_addr_t pa; \
 		int k, m = n; \
-		pa = virt_to_phys(addr); \
 		val = (value); \
 		do { \
 			m += k = snprintf(&buf[m], \
-				PAGE_SIZE - m, "0x%010llX: 0x%08x\n", \
-				(unsigned long long)pa, val); \
+				PAGE_SIZE - m, "0x%04lX: 0x%08x\n", \
+				FM_DMP_REG_OFF(st, phrase), val); \
 			if (k < 0 || m > PAGE_SIZE - 90) \
 				FM_DMP_PGSZ_ERR \
 			n += k; \
 		} while (0) ;\
 	}
 
-#define FM_DMP_MEM_32(buf, n, addr) \
-	FM_DMP_MEM_32_VAL(buf, n, addr, ioread32be((addr)))
+#define FM_DMP_MEM_32(buf, n, st, phrase) \
+	FM_DMP_MEM_32_VAL(buf, n, st, phrase, ioread32be(&((st)->phrase)))
 
 #define FM_DMP_V32_VAL(buf, n, st, phrase, value) \
 	do { \
 		int k, m = n; \
-		phys_addr_t pa = virt_to_phys(&((st)->phrase)); \
 		k = snprintf(&buf[m], PAGE_SIZE - m, \
-		"0x%010llX: 0x%08x%8s\t%s\n", (unsigned long long) pa, \
+		"0x%04lX: 0x%08x%8s\t%s\n", FM_DMP_REG_OFF(st, phrase), \
 		(uint32_t)(value), "", #phrase); \
 		if (k < 0 || m > PAGE_SIZE - 90) \
 			FM_DMP_PGSZ_ERR \
