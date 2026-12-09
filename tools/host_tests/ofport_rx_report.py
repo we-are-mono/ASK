@@ -1,10 +1,13 @@
 """The report of a frame left on an offline port's own queue, compiled from cdx.
 
-ofport_rx_report() (production code, cdx/devoh.c) logs a frame no owner took
-on the IPsec or Wi-Fi offline port: its descriptor and the parser's summary of
-it, and none of the frame's bytes, which on the IPsec port are decrypted
-traffic. The harness gives it frames whose payload, and whatever lies between
-the parse result and the payload, carry a marker, and reads the log back.
+The IPsec and Wi-Fi offline ports' default and error queue callbacks
+(production code, cdx/devoh.c) log a frame no owner took by its descriptor
+alone: none of the frame's bytes, which on the IPsec port are decrypted
+traffic, and no parse result, which the buffer need not hold for this frame.
+Its buffer goes back to its pool only when the descriptor names a pool and an
+address. The harness gives them frames whose buffers carry a marker
+throughout, as an earlier frame's bytes would, and reads the log and the
+release back.
 """
 
 import os
@@ -28,9 +31,8 @@ def function(source, name):
 
 def test_report_logs_no_frame_bytes(tmp_path):
     devoh = (ROOT / "cdx/devoh.c").read_text()
-    eth = (ROOT / "sdk/linux/drivers/net/ethernet/freescale/sdk_dpaa/dpaa_eth.h").read_text()
-    production = re.search(r"^#define DPA_TX_PRIV_DATA_SIZE\b.*$", eth, re.M).group(0) + "\n"
-    production += function(devoh, "ofport_rx_report")
+    production = "".join(function(devoh, name) for name in (
+        "ofport_rx_report", "ofport_rx_drop", "ofport_rx_defa", "ofport_rx_err"))
     (tmp_path / "ofport_rx_report_production.inc").write_text(production)
     binary = tmp_path / "ofport_rx_report"
     run_process([
