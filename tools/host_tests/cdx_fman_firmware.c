@@ -16,7 +16,6 @@
 
 #define ENODEV 19
 #define EIO 5
-#define EPROBE_DEFER 517
 #define pr_err(...) ((void)snprintf(NULL, 0, __VA_ARGS__))
 #define pr_info(...) ((void)snprintf(NULL, 0, __VA_ARGS__))
 
@@ -98,9 +97,11 @@ static int check(bool node, bool pdev, bool bound, bool active, u16 pkg)
 int main(void)
 {
 	assert(check(false, false, false, false, 0) == -ENODEV);
-	assert(check(true, false, false, false, 0) == -EPROBE_DEFER);
+	/* Module init is never retried, so neither refusal may defer: an
+	 * EPROBE_DEFER would reach modprobe as errno 517. */
+	assert(check(true, false, false, false, 0) == -ENODEV);
 	/* The device exists but FMan's driver has not bound it. */
-	assert(check(true, true, false, false, 0) == -EPROBE_DEFER);
+	assert(check(true, true, false, false, 0) == -ENODEV);
 	/* Bound, but its initialisation did not complete. */
 	assert(check(true, true, true, false, 0) == -ENODEV);
 	assert(check(true, true, true, true, CDX_MIN_FW_PACKAGE - 1) == -ENODEV);
