@@ -128,6 +128,8 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	}
 
 	mac_dev->fm_dev = fm_bind(&of_dev->dev);
+	/* fm_bind() holds its own reference when it binds. */
+	put_device(&of_dev->dev);
 	if (unlikely(mac_dev->fm_dev == NULL)) {
 		dev_err(dev, "fm_bind(%s) failed\n", dev_node->full_name);
 		_errno = -ENODEV;
@@ -246,6 +248,8 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 		}
 
 		mac_dev->port_dev[i] = fm_port_bind(&of_dev->dev);
+		/* As fm_bind(): the bind holds its own reference. */
+		put_device(&of_dev->dev);
 		if (unlikely(mac_dev->port_dev[i] == NULL)) {
 			dev_err(dev, "dev_get_drvdata(%s) failed\n",
 					dev_node->full_name);

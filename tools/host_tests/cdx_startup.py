@@ -66,6 +66,35 @@ def test_cdx_tc_after_init(tmp_path):
     assert "CDX init order" in result.stdout
 
 
+def test_cdx_fman_firmware_check(tmp_path):
+    """The firmware check refuses a load whose FMan device the driver has not
+    bound instead of dereferencing its missing driver data, and gives back
+    every device reference it took on each path."""
+    main = (ROOT / "cdx/cdx_main.c").read_text()
+    fm = (ROOT / "sdk/linux/drivers/net/ethernet/freescale/sdk_fman/src/wrapper/"
+          "lnxwrp_fm.c").read_text()
+    minimum = re.search(r"^#define CDX_MIN_FW_PACKAGE .*$", main, re.M)
+    assert minimum
+    (tmp_path / "cdx_fman_firmware.inc").write_text(
+        minimum.group(0) + "\n"
+        + "".join(lift(fm, name) for name in ("fm_bind", "fm_unbind", "fm_get_fw_rev"))
+        # Declared with a space before its parenthesis, as NXP wrote it.
+        + lift(fm.replace("fm_port_bind (", "fm_port_bind("), "fm_port_bind")
+        + lift(main, "cdx_check_fman_firmware"))
+    binary = tmp_path / "cdx_fman_firmware"
+    run_process([
+        os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
+        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
+        str(Path(__file__).with_name("cdx_fman_firmware.c")), "-o", str(binary),
+    ], check=True)
+    result = run_process([str(binary)], text=True, capture_output=True, timeout=30,
+                         env={**os.environ, "ASAN_OPTIONS": "abort_on_error=1",
+                              "UBSAN_OPTIONS": "halt_on_error=1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CDX FMan firmware check" in result.stdout
+
+
 def test_cdx_timer_tick_is_a_timed_transaction(tmp_path):
     """The control timer's tick holds the control mutex only through the
     transaction's entry points, around its handlers and wheel moves alike,

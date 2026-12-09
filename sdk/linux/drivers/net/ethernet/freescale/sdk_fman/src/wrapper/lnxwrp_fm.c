@@ -1158,7 +1158,12 @@ t_Error LNXWRP_FM_Free(t_Handle h_LnxWrpFm)
 
 struct fm * fm_bind(struct device *fm_dev)
 {
-    return (struct fm *)(dev_get_drvdata(get_device(fm_dev)));
+    struct fm *fm = (struct fm *)(dev_get_drvdata(get_device(fm_dev)));
+
+    /* Unbound: the caller has nothing to fm_unbind(), so keep no reference. */
+    if (!fm)
+        put_device(fm_dev);
+    return fm;
 }
 EXPORT_SYMBOL(fm_bind);
 
@@ -1209,7 +1214,12 @@ EXPORT_SYMBOL(fm_get_fw_rev);
 
 struct fm_port * fm_port_bind (struct device *fm_port_dev)
 {
-    return (struct fm_port *)(dev_get_drvdata(get_device(fm_port_dev)));
+    struct fm_port *port = (struct fm_port *)(dev_get_drvdata(get_device(fm_port_dev)));
+
+    /* As fm_bind(): unbound, nothing to fm_port_unbind(). */
+    if (!port)
+        put_device(fm_port_dev);
+    return port;
 }
 EXPORT_SYMBOL(fm_port_bind);
 
