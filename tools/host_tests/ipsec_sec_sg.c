@@ -145,6 +145,8 @@ static int skb_linearize(struct sk_buff *s)
     s->sh.nr_frags = 0;
     return 0;
 }
+/* The IPsec offload build, the only one that maps a frame for SEC. */
+#define CONFIG_INET_IPSEC_OFFLOAD 1
 #include "ipsec_sec_sg.inc"
 
 static struct sk_buff *packet(unsigned frags)

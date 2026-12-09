@@ -44,7 +44,7 @@
 #ifdef CONFIG_FSL_DPAA_1588
 #include "dpaa_1588.h"
 #endif
-#if defined(CONFIG_INET_IPSEC_OFFLOAD) || defined(CONFIG_INET6_IPSEC_OFFLOAD)
+#ifdef CONFIG_CPE_FAST_PATH
 #include <uapi/linux/if_ether.h>
 #include <uapi/linux/ppp_defs.h>
 #include <uapi/linux/if_pppox.h>
@@ -1466,6 +1466,8 @@ unsigned int dpaa_sec_sg_reap(unsigned int budget)
 }
 EXPORT_SYMBOL(dpaa_sec_sg_reap);
 
+/* Only the IPsec submits, both ways, map a frame for SEC. */
+#if defined(CONFIG_INET_IPSEC_OFFLOAD) || defined(CONFIG_INET6_IPSEC_OFFLOAD)
 static int __hot skb_fraglist_to_sg_fd(struct device *dev, struct net_device *net_dev,
 				       struct sk_buff *skb, struct qm_fd *fd, u32 fd_cmd)
 {
@@ -1540,6 +1542,7 @@ mapping_failed:
 	dpa_sec_sg_recycle(clean, sg_addr);
 	return -ENOMEM;
 }
+#endif
 
 int __hot skb_to_sg_fd(struct dpa_priv_s *priv,
 		       struct sk_buff *skb, struct qm_fd *fd)
@@ -1699,41 +1702,12 @@ static int pfe_eth_get_queuenum( struct sk_buff *skb )
 	/* These are packets through control path, assign highest priority */
 	return (QOS_DEFAULT_QUEUE);
 }
-#endif /*endif for CONFIG_CPE_FAST_PATH */
 
-#ifdef CONFIG_XFRM
-#if defined(CONFIG_INET_IPSEC_OFFLOAD) || defined(CONFIG_INET6_IPSEC_OFFLOAD)
-
+/* The fast path's CEETM DSCP lookup and the outbound IPsec submit, which
+ * depends on the fast path, both find a frame's IP header here. */
 #define ETH_HDR_SIZE            14
 #define VLAN_HDR_SIZE           4
 #define PPPOE_HDR_SIZE          8
-#define ETHHDR_MACEND_OFFSET    12
-
-#define DPOVRD_ENABLE		0x80000000
-/* A tunnel SA's decapsulation word (SEC RM table 9-27) carries the length of
- * the outer IP header material SEC strips in its low twelve bits. The offset
- * of the IP header within that material, the bits above, stays zero. */
-#define DPOVRD_TUNNEL_DECAP_LEN	0xfff
-
-/* The longest IP header SEC may keep ahead of a transport SA's ESP, either
- * way. Whatever SEC outputs is parsed next by the IPsec offline port, behind
- * the Ethernet header and the SA's 4-byte VLAN tag the descriptor inserts:
- * outbound it finds the SA by ESP's SPI, inbound the decrypted flow by its
- * transport header. FMan's parser reads only a frame's first 256-byte
- * internal buffer, of which the board DTS's buffer-layout keeps the first 96
- * bytes (FMBM_RIM[FOF]) as headroom for the headers the microcode inserts:
- * it reaches byte 160 of the frame. A header it cannot finish there leaves
- * the frame marked block-limit-exceeded, and the microcode discards many
- * such frames (A367). Measured with IPv6 extension headers: ESP's SPI
- * and sequence number ending at byte 154 of SEC's output were always
- * classified, ending at 162 almost never. The eight bytes left here are
- * ESP's or a UDP header's. A decrypted TCP header is longer and meets the
- * limit with a shorter IP header: SEC decrypts such a packet and the offline
- * port discards it, which nothing here can tell before decryption. The bound
- * is well inside DPOVRD's eight-bit length field. */
-#define DPA_IPSEC_PARSE_REACH	(256 - 96)
-#define DPA_IPSEC_TRANSPORT_HDR_MAX \
-	(DPA_IPSEC_PARSE_REACH - ETH_HDR_SIZE - VLAN_HDR_SIZE - 8)
 
 /* How many VLAN tags and PPPoE session headers dpa_get_skb_nh() steps over. */
 #define DPA_SKB_NH_MAX_TAGS	4
@@ -1795,6 +1769,38 @@ static unsigned char *dpa_get_skb_nh(struct sk_buff *skb, unsigned short *l3_pro
 		type_id = next;
 	}
 }
+#endif /*endif for CONFIG_CPE_FAST_PATH */
+
+#ifdef CONFIG_XFRM
+#if defined(CONFIG_INET_IPSEC_OFFLOAD) || defined(CONFIG_INET6_IPSEC_OFFLOAD)
+
+#define ETHHDR_MACEND_OFFSET    12
+
+#define DPOVRD_ENABLE		0x80000000
+/* A tunnel SA's decapsulation word (SEC RM table 9-27) carries the length of
+ * the outer IP header material SEC strips in its low twelve bits. The offset
+ * of the IP header within that material, the bits above, stays zero. */
+#define DPOVRD_TUNNEL_DECAP_LEN	0xfff
+
+/* The longest IP header SEC may keep ahead of a transport SA's ESP, either
+ * way. Whatever SEC outputs is parsed next by the IPsec offline port, behind
+ * the Ethernet header and the SA's 4-byte VLAN tag the descriptor inserts:
+ * outbound it finds the SA by ESP's SPI, inbound the decrypted flow by its
+ * transport header. FMan's parser reads only a frame's first 256-byte
+ * internal buffer, of which the board DTS's buffer-layout keeps the first 96
+ * bytes (FMBM_RIM[FOF]) as headroom for the headers the microcode inserts:
+ * it reaches byte 160 of the frame. A header it cannot finish there leaves
+ * the frame marked block-limit-exceeded, and the microcode discards many
+ * such frames (A367). Measured with IPv6 extension headers: ESP's SPI
+ * and sequence number ending at byte 154 of SEC's output were always
+ * classified, ending at 162 almost never. The eight bytes left here are
+ * ESP's or a UDP header's. A decrypted TCP header is longer and meets the
+ * limit with a shorter IP header: SEC decrypts such a packet and the offline
+ * port discards it, which nothing here can tell before decryption. The bound
+ * is well inside DPOVRD's eight-bit length field. */
+#define DPA_IPSEC_PARSE_REACH	(256 - 96)
+#define DPA_IPSEC_TRANSPORT_HDR_MAX \
+	(DPA_IPSEC_PARSE_REACH - ETH_HDR_SIZE - VLAN_HDR_SIZE - 8)
 
 /* The transport-mode DPOVRD for an IP header `hdr_len` bytes long whose byte
  * `at` is the next header ESP follows, with `next` in the next-header field;
@@ -2323,7 +2329,6 @@ int dpaa_submit_inb_pkt_to_SEC(struct sk_buff *skb, const struct xfrm_state *x)
 static int __cpe_fp_tx(struct sk_buff *skb, struct net_device *net_dev)
 {
 	struct dpa_priv_s	*priv;
-	struct dpa_percpu_priv_s *percpu_priv;
 	int channel_id;
 	int queuenum;
 	int markval,ff=0;
@@ -2339,10 +2344,8 @@ static int __cpe_fp_tx(struct sk_buff *skb, struct net_device *net_dev)
 	if(skb->ipsec_offload) {
 		/* tx toenc counts frames SEC was given; one freed instead is
 		 * already counted as dropped. */
-		if (!dpaa_submit_outb_pkt_to_SEC(skb, net_dev, priv->dpa_bp)) {
-			percpu_priv = raw_cpu_ptr(priv->percpu_priv);
-			percpu_priv->tx_caam_enc++;
-		}
+		if (!dpaa_submit_outb_pkt_to_SEC(skb, net_dev, priv->dpa_bp))
+			raw_cpu_ptr(priv->percpu_priv)->tx_caam_enc++;
 		return NETDEV_TX_OK;
 	}
 #endif
