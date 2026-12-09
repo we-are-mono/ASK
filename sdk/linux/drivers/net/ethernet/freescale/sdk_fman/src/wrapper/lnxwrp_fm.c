@@ -624,7 +624,9 @@ static t_LnxWrpFmDev * ReadFmDevTreeNode (struct platform_device *of_dev)
         goto destroy;
     }
 
+    /* Only the rate is needed; drop the clock right away. */
     clk_rate = clk_get_rate(clk);
+    clk_put(clk);
     if (!clk_rate) {
         dev_err(&of_dev->dev, "%s: Failed to determine FM clock rate\n",
                 __func__);

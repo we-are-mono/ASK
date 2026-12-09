@@ -500,15 +500,18 @@ dpa_mac_probe(struct platform_device *_of_dev)
 		of_node_put(mac_node);
 		return ERR_PTR(-EINVAL);
 	}
-	of_node_put(mac_node);
 
 	dev = &of_dev->dev;
 
+	/* The device and node references are put before returning: they pin
+	 * the device, not its driver data, and mac_dev lives as long as the
+	 * MAC stays bound either way. */
 	mac_dev = dev_get_drvdata(dev);
 	if (unlikely(mac_dev == NULL)) {
 		dev_err(dpa_dev, "dev_get_drvdata(%s) failed\n",
 				dev_name(dev));
-		return ERR_PTR(-EINVAL);
+		mac_dev = ERR_PTR(-EINVAL);
+		goto put;
 	}
 
 #ifdef CONFIG_FSL_DPAA_1588
@@ -525,9 +528,13 @@ dpa_mac_probe(struct platform_device *_of_dev)
 				dev_info(dev, "%s: ptp 1588 is initialized.\n",
 						mac_node->full_name);
 		}
+		of_node_put(timer_node);
 	}
 #endif
 
+put:
+	put_device(dev);
+	of_node_put(mac_node);
 	return mac_dev;
 }
 EXPORT_SYMBOL(dpa_mac_probe);
