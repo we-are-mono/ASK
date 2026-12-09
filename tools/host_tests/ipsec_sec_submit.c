@@ -20,6 +20,9 @@ typedef uint32_t u32;
 #endif
 #define ntohs(x) htons(x)
 
+typedef u16 __be16;
+#define __force
+#define get_unaligned(p) ({ __typeof__(*(p)) v_; memcpy(&v_, (p), sizeof(v_)); v_; })
 #define __hot
 #define unlikely(x) (x)
 #define READ_ONCE(x) (x)
