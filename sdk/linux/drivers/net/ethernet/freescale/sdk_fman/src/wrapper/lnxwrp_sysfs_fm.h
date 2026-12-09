@@ -49,10 +49,15 @@ int fm_plcr_dump_regs(void *h_pcd, char *buf, int nn);
 int fm_prs_dump_regs(void *h_pcd, char *buf, int nn);
 int fm_profile_dump_regs(void *h_pcd, int ppnum, char *buf, int nn);
 
+/* A line that took the dump past the bound: say so near the page's end and
+ * leave the line macro's running length, m, at PAGE_SIZE - 2, which each
+ * macro then stores in n. snprintf() returns the length it would have
+ * written, so m is never trusted past the bound: from it the next line's
+ * size, PAGE_SIZE - m, would be negative. */
 #define FM_DMP_PGSZ_ERR { \
 			snprintf(&buf[PAGE_SIZE - 80], 70, \
 			"\n Err: current sysfs buffer reached PAGE_SIZE\n");\
-			n = PAGE_SIZE - 2; \
+			m = PAGE_SIZE - 2; \
 			}
 
 #define FM_DMP_LN(buf, n, ...) \
@@ -118,7 +123,7 @@ int fm_profile_dump_regs(void *h_pcd, int ppnum, char *buf, int nn);
 				FM_DMP_REG_OFF(st, phrase), val); \
 			if (k < 0 || m > PAGE_SIZE - 90) \
 				FM_DMP_PGSZ_ERR \
-			n += k; \
+			n = m; \
 		} while (0) ;\
 	}
 
@@ -128,12 +133,12 @@ int fm_profile_dump_regs(void *h_pcd, int ppnum, char *buf, int nn);
 #define FM_DMP_V32_VAL(buf, n, st, phrase, value) \
 	do { \
 		int k, m = n; \
-		k = snprintf(&buf[m], PAGE_SIZE - m, \
+		m += k = snprintf(&buf[m], PAGE_SIZE - m, \
 		"0x%04lX: 0x%08x%8s\t%s\n", FM_DMP_REG_OFF(st, phrase), \
 		(uint32_t)(value), "", #phrase); \
 		if (k < 0 || m > PAGE_SIZE - 90) \
 			FM_DMP_PGSZ_ERR \
-		n += k; \
+		n = m; \
 	} while (0)
 
 #define FM_DMP_V32(buf, n, st, phrase) \

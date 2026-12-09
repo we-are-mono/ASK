@@ -460,8 +460,60 @@ static void a_window_without_its_lock_is_refused(void)
     every_dump_reads();
 }
 
+/* A dump that reaches the end of the page: every line macro, from wherever
+ * the dump stands, leaves the length within the page -- at PAGE_SIZE - 2 once
+ * it is full -- so the next line's snprintf() is never handed a size past
+ * what is left (a negative one, wrapped). The page carries a guard byte the
+ * lines must not reach. */
+struct dump_regs { uint32_t a_register_with_a_long_enough_name; };
+static char page[PAGE_SIZE + 1];
+static int page_from(int n)
+{
+    memset(page, 'x', sizeof(page));
+    return n;
+}
+static void page_kept(int n, const char *macro)
+{
+    if (n < 0 || n > PAGE_SIZE - 2 || page[PAGE_SIZE] != 'x')
+        fprintf(stderr, "%s left the length at %d of %d\n", macro, n, PAGE_SIZE);
+    assert(n >= 0 && n <= PAGE_SIZE - 2 && page[PAGE_SIZE] == 'x');
+}
+static void dump_lines_stay_in_the_page(void)
+{
+    static const char long_line[] =
+        "a line longer than the room the bound leaves at the end of the page, "
+        "as a title or a free-form line can be";
+    struct dump_regs regs = { 0x12345678 }, *p = &regs;
+    /* The name the macros' page-full message writes through. */
+    char *buf = page;
+    int n, i;
+
+    for (n = page_from(0), i = 0; i < 2 * PAGE_SIZE / 32; i++) {
+        FM_DMP_V32(buf, n, p, a_register_with_a_long_enough_name);
+        page_kept(n, "FM_DMP_V32");
+    }
+    assert(n == PAGE_SIZE - 2 && strstr(&page[PAGE_SIZE - 80], "reached PAGE_SIZE"));
+    for (n = page_from(0), i = 0; i < 2 * PAGE_SIZE / 16; i++) {
+        FM_DMP_MEM_32(buf, n, p, a_register_with_a_long_enough_name);
+        page_kept(n, "FM_DMP_MEM_32");
+    }
+    assert(n == PAGE_SIZE - 2);
+    for (i = 0; i <= 148; i++) {
+        n = page_from(PAGE_SIZE - 150 + i);
+        FM_DMP_LN(buf, n, "%s\n", long_line);
+        page_kept(n, "FM_DMP_LN");
+        n = page_from(PAGE_SIZE - 150 + i);
+        FM_DMP_TITLE(buf, n, p, "%s", long_line);
+        page_kept(n, "FM_DMP_TITLE");
+        n = page_from(PAGE_SIZE - 150 + i);
+        FM_DMP_SUBTITLE(buf, n, "%s", long_line);
+        page_kept(n, "FM_DMP_SUBTITLE");
+    }
+}
+
 int main(void)
 {
+    dump_lines_stay_in_the_page();
     setup();
     hc.f_QmEnqueue = enqueue;
     hc.h_QmArg = &hc;
