@@ -108,14 +108,7 @@ static unsigned int nf_xt_seq(const struct net *net)
 struct net_device { int ifindex; };
 static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
 
-/* Whether an xfrm policy or a blocking default stands in the namespace,
- * which the kernel's xfrm_flowtable_enabled() answers false for. */
-static bool xfrm_policy_standing;
-static inline bool xfrm_flowtable_enabled(struct net *net)
-{
-	assert(net == &init_net);
-	return !xfrm_policy_standing;
-}
+#include "wireguard_xfrm_policy.h"
 
 /* The registrations' table, as far as the slots read it. */
 enum { CDX_WG_FREE, CDX_WG_OPEN, CDX_WG_GONE };
@@ -309,22 +302,67 @@ int main(void)
 	/* A template rebuilt starts with no cookie: the header is found. */
 	assert(seal(&peer, &cookie2) && cookie2 == cookie);
 
-	/* An xfrm policy or a blocking default added under the template: the
-	 * next packet goes to the device's transmit, whose route lookup applies
-	 * the output policy, the answer standing as it was; once none stands,
-	 * sealed again. */
+	/* xfrm policy, as WireGuard's send meets it in its route lookup: asked
+	 * of the header's own outer flow -- the pair, UDP, the mark, leaving by
+	 * the port -- once a policy generation, the slot keeping the answer. */
 	{
 		const unsigned int was_asks = asks, was_judged = seal_judged,
 				   was_kicks = steer_kicks;
+		const struct flowi4 *f = &xfrm_model.last[XFRM_POLICY_OUT];
+		unsigned int looked = xfrm_model.lookups[XFRM_POLICY_OUT];
+		int other_site, covering;
 
-		xfrm_policy_standing = true;
+		assert(looked && f->saddr == peer.saddr && f->daddr == peer.daddr &&
+		       f->fl4_sport == peer.sport && f->fl4_dport == peer.dport &&
+		       f->flowi4_proto == IPPROTO_UDP && f->flowi4_mark == peer.mark &&
+		       f->flowi4_oif == wan.ifindex);
+		assert(seal(&peer, &cookie) && seal(&peer, &cookie2));
+		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked);
+
+		/* An unrelated policy -- another site's IPsec tunnel: still
+		 * sealed, the change looked up once by the next packet. */
+		other_site = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_OUT, .daddr = 0x0a0a0a0a, .transform = true });
+		assert(seal(&peer, &cookie) && seal(&peer, &cookie2));
+		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked + 1);
+		/* So is one covering the peer's packets on the way in only. */
+		covering = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_IN, .saddr = peer.daddr, .transform = true });
+		assert(seal(&peer, &cookie));
+		xfrm_model_del(covering);
+
+		/* One covering the tunnel's outer addresses, added under the
+		 * template: the next packet goes to the device's transmit, whose
+		 * route lookup applies it, the answer standing as it was; once
+		 * it goes, sealed again. Nothing asks the adapter for these. */
+		covering = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_OUT, .daddr = peer.daddr, .transform = true });
 		assert(!seal(&peer, &cookie));
 		assert(!seal(&peer, &cookie2));
-		/* Nothing asks the adapter for these. */
 		assert(asks == was_asks && seal_judged == was_judged &&
 		       steer_kicks == was_kicks);
-		xfrm_policy_standing = false;
+		xfrm_model_del(covering);
 		assert(seal(&peer, &cookie));
+		/* One that selects them and lets them by untransformed is no
+		 * reason to decline; one for another port is none either. */
+		covering = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_OUT, .daddr = peer.daddr });
+		assert(seal(&peer, &cookie));
+		xfrm_model_del(covering);
+		covering = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_OUT, .daddr = peer.daddr, .ifindex = lan.ifindex,
+			.transform = true });
+		assert(seal(&peer, &cookie));
+		xfrm_model_del(covering);
+		/* A blocking output default, with no policy selecting them. */
+		xfrm_model_block(XFRM_POLICY_OUT, true);
+		assert(!seal(&peer, &cookie));
+		xfrm_model_block(XFRM_POLICY_OUT, false);
+		assert(seal(&peer, &cookie));
+		xfrm_model_del(other_site);
+		assert(seal(&peer, &cookie));
+		assert(asks == was_asks && seal_judged == was_judged &&
+		       steer_kicks == was_kicks);
 	}
 
 	/* An nftables commit -- a drop rule added at output, say -- declines
