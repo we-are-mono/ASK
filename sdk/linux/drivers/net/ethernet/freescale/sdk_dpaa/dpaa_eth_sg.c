@@ -1944,6 +1944,8 @@ static __hot int __dpaa_submit_outb_pkt_to_SEC(struct sk_buff *skb, struct net_d
 		 * neither be described to SEC nor have its L2 header rewritten. */
 		skb_nh = dpa_get_skb_nh(skb, &l3_proto, &l3_offset);
 		if (!skb_nh) {
+			net_err_ratelimited("%s: no IP header in the linear data for SA handle %u\n",
+					    __func__, x->handle);
 			err = -EINVAL;
 			goto sec_submit_failed;
 		}
@@ -1963,6 +1965,8 @@ static __hot int __dpaa_submit_outb_pkt_to_SEC(struct sk_buff *skb, struct net_d
 			 * new buffer before the in-place rewrite reads it back. */
 			skb_nh = dpa_get_skb_nh(skb, &l3_proto, &l3_offset);
 			if (!skb_nh) {
+				net_err_ratelimited("%s: no IP header in the unshared data for SA handle %u\n",
+						    __func__, x->handle);
 				err = -EINVAL;
 				goto sec_submit_failed;
 			}

@@ -51,13 +51,14 @@ def test_walk_stays_in_the_frame(tmp_path):
 
 def test_ipsec_submit_fails_without_a_header():
     """The outbound IPsec submit takes its failure path -- the frame dropped
-    and counted, not handed to SEC -- whenever the walk finds no header, the
-    second walk after skb_cow_head() included; the CEETM path reads the
-    header only when there is one."""
+    and counted, not handed to SEC, and said in a rate-limited line --
+    whenever the walk finds no header, the second walk after skb_cow_head()
+    included; the CEETM path reads the header only when there is one."""
     source = re.sub(r"/\*.*?\*/", "", SG.read_text(), flags=re.S)
     submit = function(source, "__dpaa_submit_outb_pkt_to_SEC")
     walks = re.findall(r"skb_nh = dpa_get_skb_nh\(skb, &l3_proto, &l3_offset\);\s*"
-                       r"if \(!skb_nh\) \{\s*err = -EINVAL;\s*goto sec_submit_failed;\s*\}",
+                       r"if \(!skb_nh\) \{\s*net_err_ratelimited\([^;]*\);\s*"
+                       r"err = -EINVAL;\s*goto sec_submit_failed;\s*\}",
                        submit)
     assert len(walks) == submit.count("dpa_get_skb_nh(") == 2, submit
     failed = submit[submit.index("sec_submit_failed:"):]
