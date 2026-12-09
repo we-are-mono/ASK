@@ -106,6 +106,16 @@ static unsigned int nf_xt_seq(const struct net *net)
 }
 
 struct net_device { int ifindex; };
+static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
+
+/* Whether an xfrm policy or a blocking default stands in the namespace,
+ * which the kernel's xfrm_flowtable_enabled() answers false for. */
+static bool xfrm_policy_standing;
+static inline bool xfrm_flowtable_enabled(struct net *net)
+{
+	assert(net == &init_net);
+	return !xfrm_policy_standing;
+}
 
 /* The registrations' table, as far as the slots read it. */
 enum { CDX_WG_FREE, CDX_WG_OPEN, CDX_WG_GONE };
@@ -298,6 +308,24 @@ int main(void)
 	assert(seal(&peer, &cookie));
 	/* A template rebuilt starts with no cookie: the header is found. */
 	assert(seal(&peer, &cookie2) && cookie2 == cookie);
+
+	/* An xfrm policy or a blocking default added under the template: the
+	 * next packet goes to the device's transmit, whose route lookup applies
+	 * the output policy, the answer standing as it was; once none stands,
+	 * sealed again. */
+	{
+		const unsigned int was_asks = asks, was_judged = seal_judged,
+				   was_kicks = steer_kicks;
+
+		xfrm_policy_standing = true;
+		assert(!seal(&peer, &cookie));
+		assert(!seal(&peer, &cookie2));
+		/* Nothing asks the adapter for these. */
+		assert(asks == was_asks && seal_judged == was_judged &&
+		       steer_kicks == was_kicks);
+		xfrm_policy_standing = false;
+		assert(seal(&peer, &cookie));
+	}
 
 	/* An nftables commit -- a drop rule added at output, say -- declines
 	 * the very next packet; the adapter judges again under the new ruleset.

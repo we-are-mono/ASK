@@ -629,7 +629,11 @@ A frame that gets no answer is declined and asks the worker for a pass at once
 on the outer packets holds them from the first frame after its commit. An
 answer's age runs from when its walk read the facts, not from when it was
 kept, so one a starved worker keeps late lives no longer for it; and an answer
-walked before the one a slot holds, or three seconds ago, is refused.
+walked before the one a slot holds, or three seconds ago, is refused. While an
+xfrm policy or blocking default stands in the port's namespace
+(`xfrm_flowtable_enabled()`), the seal declines every packet without asking
+the adapter: WireGuard's send applies those policies (its route lookup), and
+the fast path does not.
 
 For a tunnel, admission asks (`outer_refused`) and the recheck of an installed
 direction asks on every offer and counter pass (`outer_invalidations`), the
@@ -701,6 +705,11 @@ later answer clears it, and its queue, whose frames go to the stack meanwhile
 and which the next install feeds again: only a steer's end tears its queue
 down, never the hooks coming and going, and that teardown waits until no
 CPU's portal holds anything of the queue (`qman_portals_quiesce()`, A442).
+While an xfrm policy or blocking default stands in the port's namespace
+(`xfrm_flowtable_enabled()`), every steer is held without asking the adapter,
+the log saying so once, and each steered frame takes the port's own receive:
+the socket's receive applies those policies (`xfrm4_policy_check()`), and the
+fast path does not.
 
 No WireGuard queue is held active (`cdx_wg_fq_opts()`). A held queue is in no
 work queue while its portal holds an entry of it, and the portals' prioritized
