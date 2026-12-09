@@ -330,18 +330,20 @@ static int cdx_check_fman_firmware(void)
 		pr_err("cdx: fsl,fman device-tree node not found\n");
 		return -ENODEV;
 	}
+	/* Module init is not a probe: nothing retries a load refused with
+	 * EPROBE_DEFER, and modprobe would report its raw errno 517. */
 	pdev = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!pdev) {
-		pr_err("cdx: fsl,fman platform device not ready\n");
-		return -EPROBE_DEFER;
+		pr_err("cdx: fsl,fman node has no platform device\n");
+		return -ENODEV;
 	}
 
 	fm = fm_bind(&pdev->dev);
 	if (!fm) {
 		put_device(&pdev->dev);
 		pr_err("cdx: fsl,fman device not bound to its driver\n");
-		return -EPROBE_DEFER;
+		return -ENODEV;
 	}
 	rc = fm_get_fw_rev(fm, &pkg, &maj, &min);
 	fm_unbind(fm);
