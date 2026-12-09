@@ -349,50 +349,43 @@ int get_oh_port_pcd_fqinfo(uint32_t fm_idx, uint32_t handle, uint32_t index,
 
 /* A frame on an offline port's own default or error queue is one no owner
  * took; on a port nothing feeds, the Wi-Fi one, it should not happen at all.
- * Each is reported by its descriptor and what the parser made of it, never by
- * its bytes: they are users' traffic, decrypted on the IPsec port. No more
- * often than the network rate limit allows, either: a port that does start
- * receiving must not turn every frame into a console line. The buffer goes
- * back to its pool either way, a scatter-gather frame's table and segments
- * included. */
+ * Each is reported by its descriptor alone, never by its bytes: they are
+ * users' traffic, decrypted on the IPsec port. Nor by the parse result the
+ * port's buffer layout asks for ahead of the frame (oh_set_buffer_layout()):
+ * nothing shows FMan copies it into the buffer for a frame it fails before or
+ * without parsing it -- a DMA, size or format error -- and the descriptor's
+ * status says no more than which errors it met, so those bytes may be an
+ * earlier frame's. The status names the parser's own errors. No more often
+ * than the network rate limit allows, either: a port that does start
+ * receiving must not turn every frame into a console line. */
 static void ofport_rx_report(const char *handler, const struct qm_fd *fd,
 			     uint32_t fqid)
 {
-	const fm_prs_result_t *pr;
-	uint32_t len = fd->length20;
-
 	if (!net_ratelimit())
 		return;
 	pr_err("%s::fqid %x(%d), bpid %d, status %08x, len %d, offset %d, format %s\n",
-	       handler, fqid, fqid, fd->bpid, fd->status, len, fd->offset,
+	       handler, fqid, fqid, fd->bpid, fd->status, fd->length20, fd->offset,
 	       (fd->format == qm_fd_sg) ? "SGlist" : "simple");
-	if (!len)
+}
+
+/* The frame reported, and its buffer back to its pool, a scatter-gather
+ * frame's table and segments included -- only when the descriptor names a
+ * pool and an address: the release reads the table there and puts the
+ * address in the pool, which a null one would poison. */
+static void ofport_rx_drop(const char *handler, const struct qm_fd *fd,
+			   uint32_t fqid)
+{
+	ofport_rx_report(handler, fd, fqid);
+	if (!fd->bpid || !qm_fd_addr(fd))
 		return;
-	/* The parse result follows the port's private data at the start of
-	 * the first buffer (oh_set_buffer_layout()); only its summary fields,
-	 * not the checksum or fragment field it copies from the frame. A frame
-	 * that starts before its end has no parse result: what lies there is
-	 * the frame. */
-	if (fd->offset < DPA_TX_PRIV_DATA_SIZE + sizeof(fm_prs_result_t)) {
-		pr_err("%s::no parse result before offset %d\n", handler, fd->offset);
-		return;
-	}
-	pr = (const fm_prs_result_t *)((uint8_t *)phys_to_virt(qm_fd_addr(fd)) +
-				       DPA_TX_PRIV_DATA_SIZE);
-	pr_err("%s::parse result: lpid %u, shim %02x, l2 %04x, l3 %04x, l4 %02x, cplan %u, next %04x, eth %u, ip %u, l4 at %u, end %u\n",
-	       handler, pr->lpid, pr->shimr, be16_to_cpu((__force __be16)pr->l2r),
-	       be16_to_cpu((__force __be16)pr->l3r), pr->l4r, pr->cplan,
-	       be16_to_cpu((__force __be16)pr->nxthdr), pr->eth_off, pr->ip_off[0],
-	       pr->l4_off, pr->nxthdr_off);
+	dpa_fd_release(NULL, fd);
 }
 
 static enum qman_cb_dqrr_result ofport_rx_defa(struct qman_portal *portal, struct qman_fq *fq,
 		const struct qm_dqrr_entry *dq, bool sched_napi,
 		struct qman_poll_ctx *ctx)
 {
-	ofport_rx_report(__func__, &dq->fd, dq->fqid);
-	if (dq->fd.bpid)
-		dpa_fd_release(NULL, &dq->fd);
+	ofport_rx_drop(__func__, &dq->fd, dq->fqid);
 	return qman_cb_dqrr_consume;
 }
 
@@ -400,9 +393,7 @@ static enum qman_cb_dqrr_result ofport_rx_err(struct qman_portal *portal, struct
 		const struct qm_dqrr_entry *dq, bool sched_napi,
 		struct qman_poll_ctx *ctx)
 {
-	ofport_rx_report(__func__, &dq->fd, fq->fqid);
-	if (dq->fd.bpid)
-		dpa_fd_release(NULL, &dq->fd);
+	ofport_rx_drop(__func__, &dq->fd, fq->fqid);
 	return qman_cb_dqrr_consume;
 }
 
