@@ -12,10 +12,38 @@ given, a transmit drop for one freed instead.
 from ask_orch.process import run_process
 
 import os
+import re
 from pathlib import Path
 
 from _host_qos_lifecycle import (function)
 from _kernel_source import (kernel_source)
+
+# The header sizes, the DPOVRD values and the parser's reach the submits use,
+# wherever the driver keeps them: by name, not by the span of text they share.
+DEFINES = ("ETH_HDR_SIZE", "VLAN_HDR_SIZE", "PPPOE_HDR_SIZE", "ETHHDR_MACEND_OFFSET",
+           "DPOVRD_ENABLE", "DPOVRD_TUNNEL_DECAP_LEN", "DPA_IPSEC_PARSE_REACH",
+           "DPA_IPSEC_TRANSPORT_HDR_MAX", "DPA_SKB_NH_MAX_TAGS")
+
+
+def defines(source):
+    found = []
+    for name in DEFINES:
+        match = re.search(rf"^#define {name}\b(?:[^\n]*\\\n)*[^\n]*\n", source, re.M)
+        assert match, name
+        found.append(match.group(0))
+    return "".join(found)
+
+
+def definition(source, name):
+    """A function by name, whatever its return type: the first line opening
+    with an identifier that names it and opens a body."""
+    match = re.search(r"^\w[^\n;]*\b" + name + r"\s*\([^;]*?\)\s*\{", source, re.M)
+    assert match, name
+    end, depth = match.end(), 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[match.start():end] + "\n"
 
 
 def test_ipsec_sec_submit(tmp_path):
@@ -23,8 +51,9 @@ def test_ipsec_sec_submit(tmp_path):
     source = (kernel / "drivers/net/ethernet/freescale/sdk_dpaa/dpaa_eth_sg.c").read_text()
     # The header sizes, the L3 finder, the DPOVRD choice and the submit.
     (tmp_path / "ipsec_sec_submit.inc").write_text(
-        source[source.index("#define ETH_HDR_SIZE"):
-               source.index("/* Whether @dev is a port of this driver")])
+        defines(source) + "".join(definition(source, name) for name in (
+            "dpa_get_skb_nh", "dpa_ipsec_transport_dpovrd", "dpa_ipsec_dpovrd",
+            "__dpaa_submit_outb_pkt_to_SEC", "dpaa_submit_outb_pkt_to_SEC")))
     binary = tmp_path / "ipsec_sec_submit"
     run_process([
         os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
@@ -64,8 +93,7 @@ def test_ipsec_inbound_submit_device(tmp_path):
     source = (kernel / "drivers/net/ethernet/freescale/sdk_dpaa/dpaa_eth_sg.c").read_text()
     (tmp_path / "ipsec_inbound_submit.inc").write_text(
         # The header sizes and the parser's reach the DPOVRD value is bound by.
-        source[source.index("#define ETH_HDR_SIZE"):
-               source.index("static unsigned char* dpa_get_skb_nh")]
+        defines(source)
         + function(source, "dpa_ipsec_transport_dpovrd")
         + function(source, "dpa_netdev_is_dpaa_port")
         + function(source, "dpa_inb_port_ok")
