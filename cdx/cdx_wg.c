@@ -49,7 +49,6 @@
 #include <linux/seq_file.h>
 #include <linux/fsl_bman.h>
 #include <net/ip.h>
-#include <net/l3mdev.h>
 #include <net/wg_fastpath.h>
 #include <net/xfrm.h>
 #include <net/netfilter/nf_flow_table.h>
@@ -1011,21 +1010,18 @@ static bool cdx_wg_outer_xfrm_plain(const struct cdx_wg_outer *o, int oif)
 
 /* The device, by index, a policy's `dev` selector is matched against for the
  * packets of header `o`: for a sent packet the port it leaves by; for a
- * peer's, the device of the local route that delivers it, which the inbound
- * check takes from the packet's route (__xfrm_decode_session()) and Linux
- * makes the l3mdev (VRF) master of the device holding the router's address,
- * or loopback with none (ip_rt_get_dev()). That is the port's VRF master,
- * assuming the router's address sits in that VRF; one held outside it is
- * delivered on loopback, which a `dev <vrf>` policy then holds for nothing.
- * A port enslaved to a VRF is held off the fast path before this is asked
- * (cdx_wg_port_vrf()), so the master shows up here only if the port is
- * enslaved between that check and this lookup; the slot keeps that answer
- * under the master's index and the next frame is held. Never sleeps. */
+ * peer's, the device of the local route that delivers it
+ * (cdx_local_in_oif()), which is the port's VRF master, assuming the router's
+ * address sits in that VRF. A port enslaved to a VRF is held off the fast
+ * path before this is asked (cdx_wg_port_vrf()), so the master shows up here
+ * only if the port is enslaved between that check and this lookup; the slot
+ * keeps that answer under the master's index and the next frame is held.
+ * Under RCU; never sleeps. */
 static int cdx_wg_outer_xfrm_oif(const struct cdx_wg_outer *o)
 {
 	if (!o->rx)
 		return o->port->ifindex;
-	return l3mdev_master_ifindex(o->port) ?: LOOPBACK_IFINDEX;
+	return cdx_local_in_oif(o->port, AF_INET, &o->daddr);
 }
 
 /* cdx_wg_outer_xfrm_plain() for header `o` in slot `i`: what the slot keeps,
@@ -2412,12 +2408,16 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 	struct cdx_wg_ruleset now, rs;
 	unsigned long judged, walked;
 	int i, r, rc = 0;
+	bool plain;
 
 	if (cdx_wg_port_vrf(o.port)) {
 		*why = "the port is enslaved to a VRF, whose hooks and socket lookup the fast path does not follow";
 		return CDX_WG_OUTER_HELD;
 	}
-	if (!cdx_wg_outer_xfrm_plain(&o, cdx_wg_outer_xfrm_oif(&o))) {
+	rcu_read_lock();
+	plain = cdx_wg_outer_xfrm_plain(&o, cdx_wg_outer_xfrm_oif(&o));
+	rcu_read_unlock();
+	if (!plain) {
 		*why = "an xfrm policy covering the tunnel's outer addresses, or a blocking default, is set";
 		return CDX_WG_OUTER_HELD;
 	}

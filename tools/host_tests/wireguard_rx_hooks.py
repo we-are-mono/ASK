@@ -37,6 +37,7 @@ from ask_orch.process import run_process
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "cdx/cdx_wg.c"
 HEADER = ROOT / "cdx/cdx_wg.h"
+BACKEND = ROOT / "cdx/cdx_flowtable_backend.h"
 OUTER_FUNCTIONS = ("cdx_wg_outer_same", "cdx_wg_outer_answer", "cdx_wg_outer_find",
                    "cdx_wg_outer_ask", "cdx_wg_outer_judge_on", "cdx_wg_outer_holds",
                    "cdx_wg_outer_release", "cdx_wg_outer_xfrm_plain", "cdx_wg_outer_xfrm_oif",
@@ -99,6 +100,7 @@ def test_steers_stand_only_past_hooks_that_let_the_peer_through(tmp_path):
     (tmp_path / "wireguard_rx_hooks_types.inc").write_text(_tx() + declared.group())
     (tmp_path / "wireguard_rx_hooks_production.inc").write_text(
         slots.group() + answers.group()
+        + function(BACKEND.read_text(), "cdx_local_in_oif")
         + "".join(function(source, name) for name in OUTER_FUNCTIONS)
         + steers.group() + defines
         + "".join(function(source, name) for name in STEER_FUNCTIONS))

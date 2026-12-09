@@ -2535,6 +2535,8 @@ static bool ft_tc_offer_refused(const struct flow_cls_offload *cls, const struct
 static bool ft_tunnel_inbound_allowed(const struct cdx_ft_tunnel *tunnel)
 {
 	struct flowi flow = {};
+	struct net_device *lower;
+	int oif;
 
 	if (!tunnel->present)
 		return true;
@@ -2550,19 +2552,34 @@ static bool ft_tunnel_inbound_allowed(const struct cdx_ft_tunnel *tunnel)
 	/* Decapsulation receives a plaintext outer packet. A policy requiring
 	 * transport ESP, a block or a blocking default cannot be bypassed by
 	 * a hardware inner-tuple hit. The normal policy generation check also
-	 * retires this direction when that answer changes. */
+	 * retires this direction when that answer changes. The outer packet is
+	 * delivered locally, so Linux checks it with the local route's device
+	 * as the flow's (cdx_local_in_oif()): a `dev <vrf>` policy covers it
+	 * on a port enslaved to that VRF. Enslaving or releasing the lower
+	 * device retires the direction (NETDEV_CHANGEUPPER, ft_netdev_event()),
+	 * so this is asked again on readmission. The lower device is found
+	 * under the admission's RTNL, which resolved the index; one gone
+	 * since leaves loopback, and the direction goes with it. */
+	lower = __dev_get_by_index(&init_net, tunnel->lower_ifindex);
+	rcu_read_lock();
+	oif = lower ? cdx_local_in_oif(lower, tunnel->family,
+				       tunnel->family == AF_INET6 ?
+				       (const void *)&tunnel->local.in6 :
+				       (const void *)&tunnel->local.ip) :
+		      LOOPBACK_IFINDEX;
+	rcu_read_unlock();
 	if (tunnel->family == AF_INET6) {
 		flow.u.ip6.saddr = tunnel->remote.in6;
 		flow.u.ip6.daddr = tunnel->local.in6;
 		flow.u.ip6.flowi6_proto = tunnel->proto;
 		flow.u.ip6.flowi6_iif = tunnel->lower_ifindex;
-		flow.u.ip6.flowi6_oif = LOOPBACK_IFINDEX;
+		flow.u.ip6.flowi6_oif = oif;
 	} else {
 		flow.u.ip4.saddr = tunnel->remote.ip;
 		flow.u.ip4.daddr = tunnel->local.ip;
 		flow.u.ip4.flowi4_proto = tunnel->proto;
 		flow.u.ip4.flowi4_iif = tunnel->lower_ifindex;
-		flow.u.ip4.flowi4_oif = LOOPBACK_IFINDEX;
+		flow.u.ip4.flowi4_oif = oif;
 	}
 	return xfrm_flowtable_in_plain(&init_net, &flow, tunnel->family);
 }

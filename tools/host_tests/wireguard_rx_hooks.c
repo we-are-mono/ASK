@@ -141,6 +141,7 @@ static struct net {
 	unsigned int xt_seq;
 } init_net;
 static unsigned int nf_xt_seq(const struct net *net) { return net->xt_seq; }
+struct net_device { int ifindex; bool running; };
 #include "wireguard_xfrm_policy.h"
 
 /* Work: the steers' worker, their tick -- armed a second on, or kicked at
@@ -179,18 +180,7 @@ static bool mod_delayed_work(int *wq, struct delayed_work *w, unsigned long dela
 }
 
 /* Devices and registrations. */
-struct net_device { int ifindex; bool running; int l3mdev_master; };
 static bool netif_running(const struct net_device *dev) { return dev->running; }
-/* The index of the l3mdev (VRF) master `dev` is enslaved to, 0 with none,
- * and whether it is enslaved to one. */
-static int l3mdev_master_ifindex(struct net_device *dev)
-{
-	return dev->l3mdev_master;
-}
-static bool netif_is_l3_slave(const struct net_device *dev)
-{
-	return dev->l3mdev_master != 0;
-}
 static const char *netdev_name(const struct net_device *dev) { return "dev"; }
 static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
 
@@ -1039,7 +1029,7 @@ int main(void)
 		tick();
 		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1);
 		xfrm_model_del(vrf_block);
-		wan.l3mdev_master = VRF_WAN;
+		l3mdev_master_of[wan.ifindex] = VRF_WAN;
 		looked = xfrm_model.lookups[XFRM_POLICY_IN];
 		assert(!frame(q) && !frame(q));
 		tick();
@@ -1049,7 +1039,7 @@ int main(void)
 		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1 && !frame(q));
 		assert(xfrm_model.lookups[XFRM_POLICY_IN] == looked && asks == was_asks &&
 		       judged == was_judged && frame_judged == was_frame_judged);
-		wan.l3mdev_master = 0;
+		l3mdev_master_of[wan.ifindex] = 0;
 		tick();
 		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
 		assert(frame(q));

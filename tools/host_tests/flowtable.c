@@ -1575,6 +1575,18 @@ static bool xfrm_selector_match(const struct xfrm_selector *sel, const struct fl
     return (!sel->prefixlen_s || !memcmp(&sel->saddr.in6, &fl->u.ip6.saddr, 16)) &&
            (!sel->prefixlen_d || !memcmp(&sel->daddr.in6, &fl->u.ip6.daddr, 16));
 }
+/* VRF enslavement, as cdx_local_in_oif() asks it of a device: a case that
+ * enslaves a tunnel's lower device names it and its master here. */
+static int vrf_slave_ifindex, vrf_master_ifindex;
+static int l3mdev_master_ifindex_rcu(const struct net_device *dev)
+{
+    assert(dev && dev->ifindex > 0);
+    return dev->ifindex == vrf_slave_ifindex ? vrf_master_ifindex : 0;
+}
+static bool rt6_need_strict(const struct in6_addr *daddr)
+{
+    return ipv6_addr_type(daddr) & (IPV6_ADDR_MULTICAST | IPV6_ADDR_LINKLOCAL | IPV6_ADDR_LOOPBACK);
+}
 static struct flowi last_tunnel_policy;
 static bool xfrm_flowtable_in_plain(struct net *net, const struct flowi *flow, u16 family)
 {
@@ -5031,6 +5043,15 @@ static void test_tunnel(void)
     assert(last_tunnel_policy.u.ip4.flowi4_proto == IPPROTO_IPV6);
     assert(last_tunnel_policy.u.ip4.flowi4_iif == ingress_tunnel.lower_ifindex);
     assert(last_tunnel_policy.u.ip4.flowi4_oif == LOOPBACK_IFINDEX);
+    /* Its lower device enslaved to a VRF: Linux delivers the outer packet
+     * by a local route whose device is the master (ip_rt_get_dev()), and
+     * checks inbound policy with that as the flow's, so a `dev <vrf>`
+     * policy covers it. */
+    vrf_slave_ifindex = ingress_tunnel.lower_ifindex;
+    vrf_master_ifindex = 99;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    assert(last_tunnel_policy.u.ip4.flowi4_oif == 99);
+    vrf_slave_ifindex = vrf_master_ifindex = 0;
     tunnel_policy_allowed = false;
     assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
     tunnel_policy_allowed = true;
@@ -5099,6 +5120,22 @@ static void test_tunnel(void)
     assert(last_tunnel_policy.u.ip6.flowi6_proto == IPPROTO_IPIP);
     assert(last_tunnel_policy.u.ip6.flowi6_iif == ingress_tunnel.lower_ifindex);
     assert(last_tunnel_policy.u.ip6.flowi6_oif == LOOPBACK_IFINDEX);
+    /* Enslaved to a VRF, the same: IPv6 makes the local route's device the
+     * master (ip6_rt_get_dev_rcu()), save for a link-local, multicast or
+     * loopback address, which stays on loopback. */
+    vrf_slave_ifindex = ingress_tunnel.lower_ifindex;
+    vrf_master_ifindex = 99;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    assert(last_tunnel_policy.u.ip6.flowi6_oif == 99);
+    {
+        const struct in6_addr link_local = { .s6_addr = { 0xfe, 0x80, [15] = 1 } };
+        const struct net_device *lower = __dev_get_by_index(&init_net, vrf_slave_ifindex);
+
+        assert(lower);
+        assert(cdx_local_in_oif(lower, AF_INET6, &link_local) == LOOPBACK_IFINDEX);
+        assert(cdx_local_in_oif(lower, AF_INET, &ingress_tunnel.saddr.ip) == 99);
+    }
+    vrf_slave_ifindex = vrf_master_ifindex = 0;
     tunnel_policy_allowed = false;
     assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
     tunnel_policy_allowed = true;
