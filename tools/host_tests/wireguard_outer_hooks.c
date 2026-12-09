@@ -105,8 +105,18 @@ static unsigned int nf_xt_seq(const struct net *net)
 	return net->xt_seq;
 }
 
-struct net_device { int ifindex; };
+struct net_device { int ifindex; int l3mdev_master; };
 static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
+/* The index of the l3mdev (VRF) master `dev` is enslaved to, 0 with none,
+ * and whether it is enslaved to one. */
+static int l3mdev_master_ifindex(struct net_device *dev)
+{
+	return dev->l3mdev_master;
+}
+static bool netif_is_l3_slave(const struct net_device *dev)
+{
+	return dev->l3mdev_master != 0;
+}
 
 #include "wireguard_xfrm_policy.h"
 
@@ -144,7 +154,8 @@ static struct cdx_wg_outer sent_as(const struct wg_fastpath_outer *o)
 	};
 }
 
-static struct net_device wg0 = { 7 }, wg1 = { 8 }, wan = { 2 }, lan = { 3 };
+static struct net_device wg0 = { .ifindex = 7 }, wg1 = { .ifindex = 8 },
+			 wan = { .ifindex = 2 }, lan = { .ifindex = 3 };
 static struct nf_hook_entries out_a, out_b, post_a, post_b;
 
 /* The adapter's pass, as cdx's seal asks for it. */
@@ -363,6 +374,22 @@ int main(void)
 		assert(seal(&peer, &cookie));
 		assert(asks == was_asks && seal_judged == was_judged &&
 		       steer_kicks == was_kicks);
+	}
+
+	/* A port enslaved to a VRF: its packets leave output with the master
+	 * as their device, which the adapter's judge does not probe, so the
+	 * seal declines them, looking nothing up and asking nothing; released,
+	 * it seals again. */
+	{
+		const unsigned int was_asks = asks, was_judged = seal_judged,
+				   looked = xfrm_model.lookups[XFRM_POLICY_OUT];
+
+		wan.l3mdev_master = 9;
+		assert(!seal(&peer, &cookie) && !seal(&peer, &cookie2));
+		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked &&
+		       asks == was_asks && seal_judged == was_judged);
+		wan.l3mdev_master = 0;
+		assert(seal(&peer, &cookie));
 	}
 
 	/* An nftables commit -- a drop rule added at output, say -- declines

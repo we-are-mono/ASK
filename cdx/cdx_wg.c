@@ -49,6 +49,7 @@
 #include <linux/seq_file.h>
 #include <linux/fsl_bman.h>
 #include <net/ip.h>
+#include <net/l3mdev.h>
 #include <net/wg_fastpath.h>
 #include <net/xfrm.h>
 #include <net/netfilter/nf_flow_table.h>
@@ -600,8 +601,11 @@ static struct cdx_wg_outer_slot {
 	unsigned long tried;
 	/* Whether xfrm policy lets the header's packets by untransformed
 	 * (cdx_wg_outer_plain()), and the namespace's policy generation that
-	 * answer was looked up under, plus one: 0 for none yet. */
+	 * answer was looked up under, plus one: 0 for none yet; and the device
+	 * it was looked up for (cdx_wg_outer_xfrm_oif()), which a port
+	 * enslaved to a VRF or released changes with no policy changed. */
 	u64 xfrm_gen;
+	int xfrm_oif;
 	bool xfrm_plain;
 } cdx_wg_outers[CDX_WG_OUTERS];
 /* Taken with bottom halves off, from process context and from a frame's
@@ -822,20 +826,39 @@ static int cdx_wg_outer_rejudge(unsigned int i, const struct cdx_wg_outer *o,
 
 static bool cdx_wg_outer_plain(unsigned int i, const struct cdx_wg_outer *o);
 
+/* Whether `port` is enslaved to an l3mdev (VRF) master, which keeps every
+ * frame of its tunnels off the seal and the steers. Linux runs such a port's
+ * packets past hooks the adapter's judge does not probe -- a received one
+ * crosses prerouting a second time, and input, with the master as its device,
+ * and a sent one crosses output and postrouting with the master
+ * (drivers/net/vrf.c), so a rule on `iifname <vrf>` would be missed -- and a
+ * WireGuard socket bound to no device takes a VRF's packets only with
+ * udp_l3mdev_accept set, which the steer's owner check (wg_fastpath_owns())
+ * does not read. Read on every frame
+ * and at the steers' tick, so enslaving or releasing the port takes effect on
+ * the next frame. */
+static bool cdx_wg_port_vrf(const struct net_device *port)
+{
+	return netif_is_l3_slave(port);
+}
+
 /* Whether a frame with outer header `o` may go past the router's hooks now:
- * only while an answer for it clears it under the ruleset in force, and xfrm
- * policy lets its packets by untransformed (cdx_wg_outer_plain()); a frame
- * that policy holds off asks the adapter nothing. Asked of every frame, in
- * softirq under RCU; *cookie keeps the slot found for the header. A frame,
- * sealed or steered, judges its header itself when the answer it found
- * stands no more or is past CDX_WG_OUTER_REFRESH, so that an answer in use
- * never runs out while frames go by it. */
+ * only while its port is in no VRF (cdx_wg_port_vrf()), an answer for it
+ * clears it under the ruleset in force, and xfrm policy lets its packets by
+ * untransformed (cdx_wg_outer_plain()); a frame the VRF or that policy holds
+ * off asks the adapter nothing. Asked of every frame, in softirq under RCU;
+ * *cookie keeps the slot found for the header. A frame, sealed or steered,
+ * judges its header itself when the answer it found stands no more or is
+ * past CDX_WG_OUTER_REFRESH, so that an answer in use never runs out while
+ * frames go by it. */
 static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie)
 {
 	unsigned long c = READ_ONCE(*cookie), judged = 0;
 	struct cdx_wg_ruleset now;
 	int i = -1, r = CDX_WG_OUTER_OTHER;
 
+	if (cdx_wg_port_vrf(o->port))
+		return false;
 	cdx_wg_ruleset_read(&now);
 	if (c && c <= CDX_WG_OUTERS) {
 		i = (int)c - 1;
@@ -953,8 +976,9 @@ static void cdx_wg_outer_release(struct cdx_wg_outer_slot *s)
  * path, which would skip that check (xfrm_flowtable_out_plain(),
  * xfrm_flowtable_in_plain(), as the flowtable's own admission asks). A port
  * set to disable_xfrm or disable_policy, which Linux exempts, is asked all
- * the same: held off, never let through. Never sleeps. */
-static bool cdx_wg_outer_xfrm_plain(const struct cdx_wg_outer *o)
+ * the same: held off, never let through. `oif` is the flow's device,
+ * cdx_wg_outer_xfrm_oif(). Never sleeps. */
+static bool cdx_wg_outer_xfrm_plain(const struct cdx_wg_outer *o, int oif)
 {
 	struct flowi fl = {};
 
@@ -964,26 +988,45 @@ static bool cdx_wg_outer_xfrm_plain(const struct cdx_wg_outer *o)
 	fl.u.ip4.fl4_dport = o->dport;
 	fl.u.ip4.flowi4_proto = IPPROTO_UDP;
 	fl.u.ip4.flowi4_mark = o->mark;
+	fl.u.ip4.flowi4_oif = oif;
 	if (o->rx) {
 		fl.u.ip4.flowi4_iif = o->port->ifindex;
-		fl.u.ip4.flowi4_oif = LOOPBACK_IFINDEX;
 		return xfrm_flowtable_in_plain(dev_net(o->port), &fl, AF_INET);
 	}
-	fl.u.ip4.flowi4_oif = o->port->ifindex;
 	return xfrm_flowtable_out_plain(dev_net(o->port), &fl, AF_INET);
+}
+
+/* The device, by index, a policy's `dev` selector is matched against for the
+ * packets of header `o`: for a sent packet the port it leaves by; for a
+ * peer's, the device of the local route that delivers it, which the inbound
+ * check takes from the packet's route (__xfrm_decode_session()) and Linux
+ * makes the l3mdev (VRF) master of the device holding the router's address,
+ * or loopback with none (ip_rt_get_dev()). That is the port's VRF master,
+ * assuming the router's address sits in that VRF; one held outside it is
+ * delivered on loopback, which a `dev <vrf>` policy then holds for nothing.
+ * A port enslaved to a VRF is held off the fast path before this is asked
+ * (cdx_wg_port_vrf()), so the master shows up here only if the port is
+ * enslaved between that check and this lookup; the slot keeps that answer
+ * under the master's index and the next frame is held. Never sleeps. */
+static int cdx_wg_outer_xfrm_oif(const struct cdx_wg_outer *o)
+{
+	if (!o->rx)
+		return o->port->ifindex;
+	return l3mdev_master_ifindex(o->port) ?: LOOPBACK_IFINDEX;
 }
 
 /* cdx_wg_outer_xfrm_plain() for header `o` in slot `i`: what the slot keeps,
  * while the namespace's policy generation it was looked up under stands
  * (xfrm_flowtable_genid(), which every policy linked or unlinked and every
- * default set moves); else looked up now and kept. The generation is read
- * before the lookup, so an answer kept under one a change has moved past
- * since is looked up again by the next frame. A frame, sealed or steered, in
- * softirq under RCU. */
+ * default set moves) and the flow's device is the one it was looked up for;
+ * else looked up now and kept. The generation is read before the lookup, so
+ * an answer kept under one a change has moved past since is looked up again
+ * by the next frame. A frame, sealed or steered, in softirq under RCU. */
 static bool cdx_wg_outer_plain(unsigned int i, const struct cdx_wg_outer *o)
 {
 	struct cdx_wg_outer_slot *s = &cdx_wg_outers[i];
 	u64 gen = xfrm_flowtable_genid(dev_net(o->port)) + 1, kept;
+	int oif = cdx_wg_outer_xfrm_oif(o), kept_oif;
 	unsigned int seq;
 	bool same, plain;
 
@@ -992,15 +1035,17 @@ static bool cdx_wg_outer_plain(unsigned int i, const struct cdx_wg_outer *o)
 		same = READ_ONCE(s->state) == CDX_WG_OUTER_NOTED &&
 		       cdx_wg_outer_same(&s->outer, o);
 		kept = s->xfrm_gen;
+		kept_oif = s->xfrm_oif;
 		plain = s->xfrm_plain;
 	} while (read_seqcount_retry(&s->seq, seq));
-	if (same && kept == gen)
+	if (same && kept == gen && kept_oif == oif)
 		return plain;
-	plain = cdx_wg_outer_xfrm_plain(o);
+	plain = cdx_wg_outer_xfrm_plain(o, oif);
 	spin_lock_bh(&cdx_wg_outer_lock);
 	if (cdx_wg_outer_holds(s, o)) {
 		write_seqcount_begin(&s->seq);
 		s->xfrm_gen = gen;
+		s->xfrm_oif = oif;
 		s->xfrm_plain = plain;
 		write_seqcount_end(&s->seq);
 	}
@@ -2341,7 +2386,8 @@ static bool cdx_wg_steer_owned(const struct cdx_wg_steer *s, struct cdx_wg_dev *
  * would act on the peer's packets, every steered frame would go to the port's
  * own receive (cdx_wg_may_receive()): the steer is held as for a hook that
  * could act, without asking the adapter, and *why says which held it. Looked
- * up afresh on every call, so a policy change is seen by the next pass.
+ * up afresh on every call, so a policy change is seen by the next pass. So is
+ * a port enslaved to a VRF (cdx_wg_port_vrf()), whose frames go there too.
  *
  * Control mutex held, as for the slot's tuple; the judgement walks the
  * rulesets under RCU and does not sleep. */
@@ -2354,7 +2400,11 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 	unsigned long judged, walked;
 	int i, r, rc = 0;
 
-	if (!cdx_wg_outer_xfrm_plain(&o)) {
+	if (cdx_wg_port_vrf(o.port)) {
+		*why = "the port is enslaved to a VRF, whose hooks and socket lookup the fast path does not follow";
+		return CDX_WG_OUTER_HELD;
+	}
+	if (!cdx_wg_outer_xfrm_plain(&o, cdx_wg_outer_xfrm_oif(&o))) {
 		*why = "an xfrm policy covering the tunnel's outer addresses, or a blocking default, is set";
 		return CDX_WG_OUTER_HELD;
 	}

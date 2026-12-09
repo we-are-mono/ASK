@@ -713,7 +713,18 @@ While a policy covering the tunnel's outer addresses, or a blocking default,
 stands (`xfrm_flowtable_in_plain()` on the peer's pair, UDP, delivered
 locally), its steer is held without asking the adapter and each of its steered
 frames takes the port's own receive: the socket's receive applies such a
-policy (`xfrm4_policy_check()`), and the fast path does not. The log says why
+policy (`xfrm4_policy_check()`), and the fast path does not. "Delivered
+locally" means the local route's device, which that check matches a policy's
+`dev` against: the port's VRF master when the port is enslaved to one
+(`ip_rt_get_dev()`), and loopback otherwise (`cdx_wg_outer_xfrm_oif()`).
+A port enslaved to a VRF holds every steer and seal of its tunnels
+(`cdx_wg_port_vrf()`): Linux runs a received packet past prerouting a second
+time, and past input, with the master as its device, and a sent one past
+output and postrouting with the master (`drivers/net/vrf.c`), which the
+adapter's judge does not probe, and
+an unbound WireGuard socket takes a VRF's packets only with
+`udp_l3mdev_accept` set, which the steer's owner check does not read.
+Enslaving or releasing the port is seen by the next frame and tick. The log says why
 a steer is held as it is held, and again when the reason changes -- the hooks,
 a policy -- never once a tick.
 
