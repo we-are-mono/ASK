@@ -109,6 +109,24 @@ static void report_start(int readyfd, int rc)
 	close(readyfd);
 }
 
+/* The supervisor runs as root for the system's life, and its controller runs
+ * nft by name: neither keeps the launcher's PATH, working directory or umask.
+ * A relative configuration path is made absolute first, so it still names the
+ * file it named where the launcher ran. */
+static const char *supervisor_environment(const char *conf, char *absolute, size_t size)
+{
+	if (conf[0] != '/') {
+		char cwd[PATH_MAX];
+		if (!getcwd(cwd, sizeof(cwd))) return NULL;
+		int n = snprintf(absolute, size, "%s/%s", cwd, conf);
+		if (n < 0 || (size_t)n >= size) { errno = ENAMETOOLONG; return NULL; }
+		conf = absolute;
+	}
+	umask(077);
+	if (setenv("PATH", FT_SUPERVISOR_PATH, 1) || chdir("/")) return NULL;
+	return conf;
+}
+
 int ft_supervise(const char *conf, int readyfd)
 {
 	struct ft_ctx ctx = {0};
@@ -119,6 +137,12 @@ int ft_supervise(const char *conf, int readyfd)
 	int64_t due = 0, started = 0, stop_due = 0;
 	bool owned_socket = false, killed = false;
 	sigset_t mask, previous;
+	char absolute[PATH_MAX];
+	conf = supervisor_environment(conf, absolute, sizeof(absolute));
+	if (!conf) {
+		ft_log(LOG_ERR, "cannot set the supervisor's environment: %s", strerror(errno));
+		goto done;
+	}
 	signal(SIGCHLD, SIG_DFL);
 	sigemptyset(&mask);
 	sigaddset(&mask, SIGTERM); sigaddset(&mask, SIGINT); sigaddset(&mask, SIGCHLD);

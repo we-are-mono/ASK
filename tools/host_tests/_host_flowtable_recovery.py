@@ -48,6 +48,8 @@ def controller(tmp_path):
         "/run/ask-flowtable/supervisor.pid": str(tmp_path / "supervisor.pid"),
         "/dev/log": str(tmp_path / "log.sock"),
         "/dev/console": str(tmp_path / "console"),
+        # The supervisor's fixed PATH, with the stand-in nft found first.
+        "/usr/sbin:/usr/bin:/sbin:/bin": f"{tmp_path}:/usr/sbin:/usr/bin:/sbin:/bin",
     }
     for path in ENGINE.iterdir():
         if path.suffix not in {".h", ".c"}:

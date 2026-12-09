@@ -26,6 +26,8 @@
 #define FT_SERVICE_SOCKET "/run/ask-flowtable/service.sock"
 #define FT_WORKER_PID "/run/ask-flowtable/worker.pid"
 #define FT_SUPERVISOR_PID "/run/ask-flowtable/supervisor.pid"
+/* The PATH the supervisor, its controller and their nft run with. */
+#define FT_SUPERVISOR_PATH "/usr/sbin:/usr/bin:/sbin:/bin"
 
 /* What the adapter reports: its status and stats files, and the module
  * parameters it is configured with. present=false means the adapter is not

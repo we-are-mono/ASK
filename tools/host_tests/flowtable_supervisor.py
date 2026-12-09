@@ -85,6 +85,46 @@ def test_worker_is_named_ask_flowtable(running):
     assert argv[:2] == [b"ask-flowtable", b"daemon"], argv
 
 
+def test_supervisor_keeps_none_of_the_launchers_environment(controller):
+    """The supervisor and the controller it starts run as root for the
+    system's life and run nft by name, so neither keeps what the launcher
+    happened to have: PATH is a fixed one, the working directory is /, and
+    files are created for their owner only. A relative --config still names
+    the file it named where the launcher ran."""
+    c = controller
+    (c.root / "daemon.log").touch()
+    c.env["ASAN_OPTIONS"] += ":log_path=" + str(c.root / "asan")
+    c.env["UBSAN_OPTIONS"] += ":log_path=" + str(c.root / "ubsan")
+    elsewhere = c.root / "launcher-bin"
+    elsewhere.mkdir()
+    c.env["PATH"] = f"{elsewhere}:{c.env['PATH']}"
+    previous = os.umask(0o002)
+    try:
+        result = subprocess.run([str(c.binary), "service-start", "--config", "policy"],
+                                env=c.env, cwd=c.root, capture_output=True, text=True, timeout=5)
+    finally:
+        os.umask(previous)
+    try:
+        assert result.returncode == 0, result.stderr
+        c.wait(c.ready)
+        state = service(c)
+        for pid in (state["supervisor_pid"], state["worker_pid"]):
+            assert os.readlink(f"/proc/{pid}/cwd") == "/"
+            status = Path(f"/proc/{pid}/status").read_text()
+            assert "\nUmask:\t0077\n" in status, status
+        # The worker was executed, so its environment is what it was given.
+        environ = Path(f"/proc/{state['worker_pid']}/environ").read_bytes().split(b"\0")
+        paths = [e for e in environ if e.startswith(b"PATH=")]
+        assert paths == [f"PATH={c.root}:/usr/sbin:/usr/bin:/sbin:/bin".encode()], paths
+        argv = Path(f"/proc/{state['worker_pid']}/cmdline").read_bytes().split(b"\0")
+        assert argv[2:4] == [b"--config", str(c.root / "policy").encode()], argv
+    finally:
+        c.run("service-stop", check=False)
+        assert not service(c)["running"]
+        assert not list(c.root.glob("asan.*"))
+        assert not list(c.root.glob("ubsan.*"))
+
+
 def test_manual_pause_survives_worker_crash(running):
     c = running
     c.run("stop")
