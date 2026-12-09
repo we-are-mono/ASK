@@ -97,9 +97,16 @@ static int parse_portspec(struct ft_ctx *ctx, const char *s, char *out, size_t n
 
 /* ---- tokenizer --------------------------------------------------------- */
 
-/* Return next whitespace-separated token (double-quotes group), advancing *pp.
- * Returns token length, 0 at end. A '#' outside quotes ends the line. */
-static int next_token(const char **pp, const char *end, char *tok, size_t n)
+/* The longest token anything accepts: a match's name. */
+#define FT_TOKEN_MAX FT_NAME_MAX
+
+/* Return next whitespace-separated token (double-quotes group) into tok, which
+ * holds n bytes, advancing *pp. Returns the token's length, 0 only at the end
+ * of the line, or -1 (ctx->err set) on an unterminated quote, an empty quoted
+ * token (nothing takes an empty value, and 0 would end the caller's line) or a
+ * token that does not fit, which is never cut short to fit. A '#' outside
+ * quotes ends the line. Every caller treats -1 as a parse error. */
+static int next_token(struct ft_ctx *ctx, const char **pp, const char *end, char *tok, size_t n)
 {
 	const char *p = *pp;
 	size_t o = 0;
@@ -108,18 +115,25 @@ static int next_token(const char **pp, const char *end, char *tok, size_t n)
 	if (*p == '"') {
 		p++;
 		while (p < end && *p != '"' && *p != '\n') {
-			if (o + 1 < n) tok[o++] = *p;
+			if (o + 1 >= n) FAIL("token longer than %d characters", (int)n - 1);
+			tok[o++] = *p;
 			p++;
 		}
 		/* An unterminated quote is a truncated or hand-mangled line, not a
-		 * bare word: reject it rather than accept the run up to the newline
-		 * (which would read `scope "any` as `any`). -1 ends the caller's token
-		 * loop and trips its "expected a value"/empty-scope checks. */
-		if (p >= end || *p != '"') { *pp = p; return -1; }
+		 * bare word: reject the configuration rather than read the run up to
+		 * the newline (`scope "any` as `any`), or drop the token, which would
+		 * skip a whole line or cut a match short. */
+		if (p >= end || *p != '"') {
+			*pp = p;
+			FAIL("unterminated quote");
+		}
+		if (o == 0)
+			FAIL("empty quoted token");
 		p++;
 	} else {
 		while (p < end && *p != ' ' && *p != '\t' && *p != '#' && *p != '\n') {
-			if (o + 1 < n) tok[o++] = *p;
+			if (o + 1 >= n) FAIL("token longer than %d characters", (int)n - 1);
+			tok[o++] = *p;
 			p++;
 		}
 	}
@@ -174,14 +188,16 @@ static int is_addr_tok(const char *s)
 static int parse_match(struct ft_ctx *ctx, const char **pp, const char *end,
 		       struct ft_match *m, bool exclusion)
 {
-	char key[64], val[64];
-	int selectors = 0, ai, pi;
+	char key[FT_TOKEN_MAX + 1], val[FT_TOKEN_MAX + 1];
+	int selectors = 0, ai, pi, r;
 
 	memset(m, 0, sizeof(*m));
-	while (next_token(pp, end, key, sizeof(key)) > 0) {
+	while ((r = next_token(ctx, pp, end, key, sizeof(key))) > 0) {
 		if (!strcmp(key, "any")) {
 			if (exclusion) FAIL("exclusion: at least one selector is required");
-			if (next_token(pp, end, val, sizeof(val)) > 0)
+			r = next_token(ctx, pp, end, val, sizeof(val));
+			if (r < 0) return -1;
+			if (r > 0)
 				FAIL("scope: 'any' takes no other selectors");
 			return 0;
 		}
@@ -209,8 +225,12 @@ static int parse_match(struct ft_ctx *ctx, const char **pp, const char *end,
 			selectors++;
 			/* optional "-> <cidr>" destination */
 			const char *save = *pp;
-			if (next_token(pp, end, val, sizeof(val)) > 0 && !strcmp(val, "->")) {
-				if (next_token(pp, end, val, sizeof(val)) <= 0 || !is_addr_tok(val))
+			r = next_token(ctx, pp, end, val, sizeof(val));
+			if (r < 0) return -1;
+			if (r > 0 && !strcmp(val, "->")) {
+				r = next_token(ctx, pp, end, val, sizeof(val));
+				if (r < 0) return -1;
+				if (r == 0 || !is_addr_tok(val))
 					FAIL("match: '->' expects a destination address");
 				if (parse_cidr(ctx, "daddr", val, m->addr[1], sizeof(m->addr[1])))
 					return -1;
@@ -221,14 +241,16 @@ static int parse_match(struct ft_ctx *ctx, const char **pp, const char *end,
 			continue;
 		}
 		/* --- keyed forms --- */
+		r = next_token(ctx, pp, end, val, sizeof(val));
+		if (r < 0) return -1;
 		if (!strcmp(key, "name")) {
-			if (next_token(pp, end, val, sizeof(val)) <= 0 ||
-			    strlen(val) < 1 || strlen(val) > FT_NAME_MAX)
+			/* next_token() already refused one over FT_TOKEN_MAX. */
+			if (r == 0)
 				FAIL("match name: expected 1..64 characters");
 			snprintf(m->name, sizeof(m->name), "%s", val);
 			continue;
 		}
-		if (next_token(pp, end, val, sizeof(val)) <= 0)
+		if (r == 0)
 			FAIL("match: '%s' expects a value", key);
 
 		if (!strcmp(key, "proto")) {
@@ -274,6 +296,8 @@ static int parse_match(struct ft_ctx *ctx, const char **pp, const char *end,
 			FAIL("match: unknown selector '%s'", key);
 		}
 	}
+	if (r < 0)
+		return -1;
 	/* A scope with no selectors (a bare "scope", or only a "name") would render
 	 * the match-all "flow add @fast" and silently offload everything, defeating
 	 * the very boundary a scope is for. "any" is the explicit way to say that
@@ -292,7 +316,8 @@ int ft_conf_parse(struct ft_ctx *ctx, const char *text, size_t len, struct ft_po
 {
 	const char *p = text, *end = text + len;
 	bool seen_enabled = false, seen_devices = false, seen_version = false;
-	char key[64], val[64];
+	char key[FT_TOKEN_MAX + 1], val[FT_TOKEN_MAX + 1];
+	int r;
 
 	if (len > FT_CONF_MAX)
 		FAIL("configuration exceeds 64 KiB");
@@ -307,33 +332,47 @@ int ft_conf_parse(struct ft_ctx *ctx, const char *text, size_t len, struct ft_po
 		const char *lend = line_end ? line_end : end;
 		p = line_end ? line_end + 1 : end;
 
-		if (next_token(&lp, lend, key, sizeof(key)) <= 0)
+		r = next_token(ctx, &lp, lend, key, sizeof(key));
+		if (r < 0)
+			return -1;
+		if (r == 0)
 			continue;  /* blank or comment-only */
 
 		if (!strcmp(key, "version")) {
 			if (seen_version) FAIL("duplicate key: version");
 			seen_version = true;
-			if (next_token(&lp, lend, val, sizeof(val)) <= 0 || strcmp(val, "1"))
+			r = next_token(ctx, &lp, lend, val, sizeof(val));
+			if (r < 0) return -1;
+			if (r == 0 || strcmp(val, "1"))
 				FAIL("unsupported configuration version");
 			out->version = 1;
-			if (next_token(&lp, lend, val, sizeof(val)) > 0)
+			r = next_token(ctx, &lp, lend, val, sizeof(val));
+			if (r < 0) return -1;
+			if (r > 0)
 				FAIL("version: takes a single value");
 		} else if (!strcmp(key, "enabled")) {
 			if (seen_enabled) FAIL("duplicate key: enabled");
 			seen_enabled = true;
-			if (next_token(&lp, lend, val, sizeof(val)) <= 0)
+			r = next_token(ctx, &lp, lend, val, sizeof(val));
+			if (r < 0) return -1;
+			if (r == 0)
 				FAIL("enabled: expected yes or no");
 			if (parse_bool(ctx, val, &out->enabled)) return -1;
-			if (next_token(&lp, lend, val, sizeof(val)) > 0)
+			r = next_token(ctx, &lp, lend, val, sizeof(val));
+			if (r < 0) return -1;
+			if (r > 0)
 				FAIL("enabled: takes a single value");
 		} else if (!strcmp(key, "devices")) {
 			if (seen_devices) FAIL("duplicate key: devices");
 			seen_devices = true;
-			int first = next_token(&lp, lend, val, sizeof(val));
-			if (first <= 0) FAIL("devices: expected auto or interface names");
+			r = next_token(ctx, &lp, lend, val, sizeof(val));
+			if (r < 0) return -1;
+			if (r == 0) FAIL("devices: expected auto or interface names");
 			if (!strcmp(val, "auto")) {
 				out->devices_auto = true;
-				if (next_token(&lp, lend, val, sizeof(val)) > 0)
+				r = next_token(ctx, &lp, lend, val, sizeof(val));
+				if (r < 0) return -1;
+				if (r > 0)
 					FAIL("devices: 'auto' takes no interface names");
 			} else {
 				do {
@@ -348,7 +387,9 @@ int ft_conf_parse(struct ft_ctx *ctx, const char *text, size_t len, struct ft_po
 					/* ft_ifname_valid bounds len to FT_IFNAME_MAX; copy incl. NUL. */
 					memcpy(out->devices[out->ndevices], val, strlen(val) + 1);
 					out->ndevices++;
-				} while (next_token(&lp, lend, val, sizeof(val)) > 0);
+				} while ((r = next_token(ctx, &lp, lend, val, sizeof(val))) > 0);
+				if (r < 0)
+					return -1;
 			}
 		} else if (!strcmp(key, "scope")) {
 			if (out->nscope >= FT_MAX_RULES) FAIL("scope: at most %d matches", FT_MAX_RULES);

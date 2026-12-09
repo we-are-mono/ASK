@@ -73,6 +73,7 @@ def test_accepts_the_default_and_base(engine):
     "devices eth3 eth4\nscope proto tcp dport 443 saddr 10.0.0.0/24\n",
     "devices eth3 eth4\nscope 10.0.0.0/8 -> 1.2.3.4\nexclude mark 0x10/0xf0\n",
     "devices pppoe-wan br-lan br-guest br-iot\nscope any\n",      # a port per bridge
+    "devices eth3 eth4\nscope tcp name " + "n" * 64 + "\n",       # the longest name
 ])
 def test_accepts(engine, conf):
     r = check(engine, conf)
@@ -102,7 +103,27 @@ def test_accepts(engine, conf):
     # or truncated (unterminated-quote) scope must not render match-all.
     ("devices eth3 eth4\nscope\n", "at least one selector"),
     ("devices eth3 eth4\nscope name broken\n", "at least one selector"),
-    ('devices eth3 eth4\nscope "any\n', "at least one selector"),
+    # An unterminated quote rejects the whole configuration wherever it falls:
+    # it must not drop the line, cut a match short, or end a value list.
+    ('devices eth3 eth4\nscope "any\n', "unterminated quote"),
+    ('devices eth3 eth4\n"exclude tcp 22\nscope any\n', "unterminated quote"),
+    ('devices eth3 eth4\nscope tcp "22\n', "unterminated quote"),
+    ('devices eth3 eth4\nscope 10.0.0.0/8 "->\n', "unterminated quote"),
+    ('devices eth3 eth4\nscope any\nexclude udp "5060\n', "unterminated quote"),
+    ('version 1 "2\ndevices eth3 eth4\nscope any\n', "unterminated quote"),
+    ('enabled yes "no\ndevices eth3 eth4\nscope any\n', "unterminated quote"),
+    ('devices eth3 eth4 "eth5\nscope any\n', "unterminated quote"),
+    ('devices auto "eth5\nscope any\n', "unterminated quote"),
+    ('devices eth3 eth4\nscope any "x\n', "unterminated quote"),
+    # Nor does an empty quoted token end the line early.
+    ('devices eth3 eth4\nscope tcp "" 22\n', "empty quoted token"),
+    ('devices eth3 eth4\n"" exclude tcp 22\nscope any\n', "empty quoted token"),
+    ('devices eth3 eth4 "" eth5\nscope any\n', "empty quoted token"),
+    ('version 1 "" 2\ndevices eth3 eth4\nscope any\n', "empty quoted token"),
+    # A token is never cut to fit: a name one past the limit, and an address
+    # whose prefix length would be cut off to leave /0.
+    ("devices eth3 eth4\nscope tcp name " + "n" * 65 + "\n", "token longer than 64 characters"),
+    ("devices eth3 eth4\nscope saddr 0.0.0.0/" + "0" * 55 + "32\n", "token longer than 64 characters"),
     ("devices eth3 eth4\nscope saddr 0.0.0.0/\n", "prefix length"),      # empty prefix
     ("version 1 extra\ndevices eth3 eth4\nscope any\n", "single value"),  # trailing token
     ("enabled yes no\ndevices eth3 eth4\nscope any\n", "single value"),   # trailing token
@@ -112,6 +133,15 @@ def test_rejects(engine, conf, msg):
     r = check(engine, conf)
     assert r.returncode != 0, "expected rejection: " + r.stdout
     assert msg in r.stdout, f"want {msg!r} in {r.stdout!r}"
+
+
+def test_a_name_is_kept_whole(engine):
+    """A 64-character name, the longest, is read to its last character: two
+    that differ only there are two policies."""
+    a, b = (check(engine, "devices eth3 eth4\nscope tcp name " + "n" * 63 + last + "\n")
+            for last in "ab")
+    assert a.returncode == 0 and b.returncode == 0, a.stdout + b.stdout
+    assert a.stdout != b.stdout, a.stdout
 
 
 def test_rejects_oversized_device_list(engine):

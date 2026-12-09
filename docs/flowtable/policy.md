@@ -56,7 +56,7 @@ empty exclusion is rejected. Names are metadata.
 | `reply-sport`, `reply-dport` | Reply tuple's port |
 | `port` | Any of the four tuple ports; expands to four alternatives |
 | `mark` | Conntrack mark as `value/mask`, for example `0x0/0xff` |
-| `name` | Optional label; quote text containing spaces |
+| `name` | Optional label, up to 64 characters; quote text containing spaces |
 
 Ports accept an integer from 1 to 65535 or a range such as `1000-2000`.
 Prefixes must have their host bits clear. Unknown directives, duplicate scalar
