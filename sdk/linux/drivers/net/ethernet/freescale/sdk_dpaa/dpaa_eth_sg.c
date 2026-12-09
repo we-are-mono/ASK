@@ -49,6 +49,7 @@
 #include <uapi/linux/ppp_defs.h>
 #include <uapi/linux/if_pppox.h>
 #include <linux/if_vlan.h>
+#include <linux/unaligned.h>
 #include <net/ipv6.h>
 #include <net/xfrm.h>
 #endif
@@ -1734,38 +1735,64 @@ static int pfe_eth_get_queuenum( struct sk_buff *skb )
 #define DPA_IPSEC_TRANSPORT_HDR_MAX \
 	(DPA_IPSEC_PARSE_REACH - ETH_HDR_SIZE - VLAN_HDR_SIZE - 8)
 
-static unsigned char* dpa_get_skb_nh(struct sk_buff* skb, unsigned short *l3_proto, unsigned short* l3_offset)
-{
-	unsigned short type_id;
-	unsigned short offset = ETH_HDR_SIZE;
-	type_id = *((unsigned short*) (skb->data + offset - 2));
-	while (1)
-	{
-		switch (type_id)
-		{
-			case htons(ETH_P_PPP_SES):
-				offset += PPPOE_HDR_SIZE;
-				type_id = *(unsigned short*)(skb->data + offset - 2);
+/* How many VLAN tags and PPPoE session headers dpa_get_skb_nh() steps over. */
+#define DPA_SKB_NH_MAX_TAGS	4
 
-				if (type_id == htons(PPP_IP))
-					type_id = ntohs(ETH_P_IP);
-				else if (type_id == htons(PPP_IPV6))
-					type_id = ntohs(ETH_P_IPV6);
-				break;
-			case htons(ETH_P_8021Q):
-				offset += VLAN_HDR_SIZE;
-				type_id = *(unsigned short*) (skb->data + offset - 2);
-				break;
-			case htons(ETH_P_IP):
-			case htons(ETH_P_IPV6):
-				*l3_proto = type_id;
-				*l3_offset = offset;
-				return (skb->data + offset);
-			default:
-				*l3_proto = type_id;
-				*l3_offset = offset;
+/* The IPv4 or IPv6 header behind a frame's Ethernet header and up to
+ * DPA_SKB_NH_MAX_TAGS VLAN tags and PPPoE session headers, with its EtherType
+ * in *l3_proto and its offset in *l3_offset. NULL if the frame carries
+ * anything else, nests deeper, or its linear data -- which callers read and
+ * rewrite in place -- ends before the fixed IP header does; the outputs are
+ * then unset. */
+static unsigned char *dpa_get_skb_nh(struct sk_buff *skb, unsigned short *l3_proto,
+				     unsigned short *l3_offset)
+{
+	unsigned int len = skb_headlen(skb);
+	unsigned int offset = ETH_HDR_SIZE;
+	unsigned int depth, hdr;
+	__be16 type_id, next;
+
+	if (len < ETH_HDR_SIZE)
+		return NULL;
+	type_id = get_unaligned((__be16 *)(skb->data + offset - 2));
+	for (depth = 0; ; depth++) {
+		switch (type_id) {
+		case htons(ETH_P_IP):
+			hdr = sizeof(struct iphdr);
+			break;
+		case htons(ETH_P_IPV6):
+			hdr = sizeof(struct ipv6hdr);
+			break;
+		case htons(ETH_P_PPP_SES):
+			hdr = PPPOE_HDR_SIZE;
+			break;
+		case htons(ETH_P_8021Q):
+			hdr = VLAN_HDR_SIZE;
+			break;
+		default:
+			return NULL;
+		}
+		if (offset + hdr > len)
+			return NULL;
+		if (type_id == htons(ETH_P_IP) || type_id == htons(ETH_P_IPV6)) {
+			*l3_proto = (__force unsigned short)type_id;
+			*l3_offset = offset;
+			return skb->data + offset;
+		}
+		if (depth == DPA_SKB_NH_MAX_TAGS)
+			return NULL;
+		offset += hdr;
+		next = get_unaligned((__be16 *)(skb->data + offset - 2));
+		if (type_id == htons(ETH_P_PPP_SES)) {
+			/* A session header ends with the PPP protocol. */
+			if (next == htons(PPP_IP))
+				next = htons(ETH_P_IP);
+			else if (next == htons(PPP_IPV6))
+				next = htons(ETH_P_IPV6);
+			else
 				return NULL;
 		}
+		type_id = next;
 	}
 }
 
@@ -1907,40 +1934,47 @@ static __hot int __dpaa_submit_outb_pkt_to_SEC(struct sk_buff *skb, struct net_d
 		* after SEC processing.
 		*/
 
+		/* A frame whose IP header is not found in its linear data can
+		 * neither be described to SEC nor have its L2 header rewritten. */
 		skb_nh = dpa_get_skb_nh(skb, &l3_proto, &l3_offset);
+		if (!skb_nh) {
+			err = -EINVAL;
+			goto sec_submit_failed;
+		}
 
-		if (skb_nh)
+		if(l3_offset != ETH_HDR_SIZE)
 		{
-			if(l3_offset != ETH_HDR_SIZE)
-			{
-				/* The loop below rewrites the L2 header in place. If the head
-				 * buffer is shared with a clone (e.g. a tcpdump tap on the
-				 * offload interface), COW it first so the capture is not
-				 * corrupted. skb_cow_head() is a cheap branch when the skb is
-				 * not cloned; on failure drop the packet like the paths below. */
-				err = skb_cow_head(skb, 0);
-				if (err)
-					goto sec_submit_failed;
-				/* skb_cow_head() may have reallocated skb->head, so the cached
-				 * network-header pointer is now stale; re-derive it against the
-				 * new buffer before the in-place rewrite reads it back. */
-				skb_nh = dpa_get_skb_nh(skb, &l3_proto, &l3_offset);
-
-				new_ethhdr_end = l3_offset - 2  ; /*l3 offset - protocol(2bytes) */
-				old_ethhdr_end = ETHHDR_MACEND_OFFSET ;
-				while(old_ethhdr_end >= 0)
-					skb->data[new_ethhdr_end--] = skb->data[old_ethhdr_end--];
-
-				*((unsigned short*) (skb->data + l3_offset - 2) ) = l3_proto;
-				skb->data = skb->data + l3_offset - ETH_HDR_SIZE;
-				skb->len = skb->len - l3_offset + ETH_HDR_SIZE;
-			}
-			if (!dpa_ipsec_dpovrd(x, skb_nh,
-					      skb_headlen(skb) - (skb_nh - skb->data),
-					      &dpovrd)) {
+			/* The loop below rewrites the L2 header in place. If the head
+			 * buffer is shared with a clone (e.g. a tcpdump tap on the
+			 * offload interface), COW it first so the capture is not
+			 * corrupted. skb_cow_head() is a cheap branch when the skb is
+			 * not cloned; on failure drop the packet like the paths below. */
+			err = skb_cow_head(skb, 0);
+			if (err)
+				goto sec_submit_failed;
+			/* skb_cow_head() may have reallocated skb->head, so the cached
+			 * network-header pointer is now stale; re-derive it against the
+			 * new buffer before the in-place rewrite reads it back. */
+			skb_nh = dpa_get_skb_nh(skb, &l3_proto, &l3_offset);
+			if (!skb_nh) {
 				err = -EINVAL;
 				goto sec_submit_failed;
 			}
+
+			new_ethhdr_end = l3_offset - 2  ; /*l3 offset - protocol(2bytes) */
+			old_ethhdr_end = ETHHDR_MACEND_OFFSET ;
+			while(old_ethhdr_end >= 0)
+				skb->data[new_ethhdr_end--] = skb->data[old_ethhdr_end--];
+
+			*((unsigned short*) (skb->data + l3_offset - 2) ) = l3_proto;
+			skb->data = skb->data + l3_offset - ETH_HDR_SIZE;
+			skb->len = skb->len - l3_offset + ETH_HDR_SIZE;
+		}
+		if (!dpa_ipsec_dpovrd(x, skb_nh,
+				      skb_headlen(skb) - (skb_nh - skb->data),
+				      &dpovrd)) {
+			err = -EINVAL;
+			goto sec_submit_failed;
 		}
 
 
