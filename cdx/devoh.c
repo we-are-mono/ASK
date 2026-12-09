@@ -225,21 +225,23 @@ int dpa_add_oh_if(char *name)
 	struct fman_offline_port_info info;
 	uint32_t fman_idx;
 	uint32_t port_idx;
-	uint8_t oh_iface_name[8]="";
+	char oh_iface_name[8];
 
 
-	if (sscanf(name, "dpa-fman%d-oh@%d", &fman_idx,
+	if (sscanf(name, "dpa-fman%u-oh@%u", &fman_idx,
 				&port_idx) != 2) {
 		DPA_ERROR("%s::invalid name %s\n", __func__, name);
+		return FAILURE;
+	}
+	/* Ports count from 1; the records are offline_port_info[fman][port - 1]. */
+	if (fman_idx >= MAX_FRAME_MANAGERS || port_idx < 1 || port_idx > MAX_OF_PORTS) {
+		DPA_ERROR("%s::no offline port slot for %s\n", __func__, name);
 		return FAILURE;
 	}
 	strncpy(&info.port_name[0], name, IF_NAME_SIZE);
 	info.port_name[IF_NAME_SIZE - 1] = '\0';
 
-	if (sprintf(oh_iface_name, "oh%d", port_idx-1) < 0) {
-		DPA_ERROR("%s::invalid port_idx %u\n", __func__, port_idx);
-		return FAILURE;
-	}
+	snprintf(oh_iface_name, sizeof(oh_iface_name), "oh%u", port_idx - 1);
 
 	if (oh_port_driver_get_port_info(&info)) {
 		DPA_ERROR("%s::oh_port_driver_get_port_info failed\n", __func__);
