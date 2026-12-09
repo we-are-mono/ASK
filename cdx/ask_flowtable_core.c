@@ -380,6 +380,96 @@ static void ft_tc_held_forget(const struct nf_flow_offload_handle *handle)
 		ft_tc_held_spend(held);
 }
 
+/* Directions a full hardware bucket refused (cdx_ft_add() -ENOSPC). A
+ * direction software forwards is offered again about once a second, and each
+ * offer took RTNL and built the encoder's key again for the same refusal. So
+ * each is recorded here, by the generation's handle -- compared, never
+ * followed, and holding no reference -- and its direction, with the bucket
+ * that refused it and that bucket's count of unlinked keys then
+ * (cdx_ft_full_bucket()). An offer of it that software makes again is
+ * refused as the bucket refused it, before RTNL, while no key has left the
+ * bucket since and FT_FULL_HOLD has not run out, as the bridged side holds
+ * its refusals (FT_L2_REFUSE_HOLD); the next offer after a key leaves is
+ * asked of the hardware again. One nothing offers again goes on to
+ * admission, as it does past a full table: a refusal there is never retried.
+ *
+ * A record goes when it is found released, when Linux tears the generation
+ * down, or after FT_FULL_HELD further refusals, oldest first. A stale record
+ * -- its generation gone without a deletion reaching here, its handle's
+ * memory since another's -- can hold back the generation that reuses its
+ * handle for at most FT_FULL_HOLD. In the transaction. */
+#define FT_FULL_HOLD	(10 * HZ)
+#define FT_FULL_HELD	256U
+struct ft_full {
+	const struct nf_flow_offload_handle *handle;
+	unsigned long until;
+	struct cdx_ft_full bucket;
+	u8 dir;
+};
+static struct ft_full ft_full[FT_FULL_HELD];
+static unsigned int ft_full_next;
+/* Records in use; while none is, nothing searches the table. */
+static unsigned int ft_fulls;
+
+static struct ft_full *ft_full_find(const struct nf_flow_offload_handle *handle, u8 dir)
+{
+	unsigned int i;
+
+	for (i = 0; handle && ft_fulls && i < FT_FULL_HELD; i++)
+		if (ft_full[i].handle == handle && ft_full[i].dir == dir)
+			return &ft_full[i];
+	return NULL;
+}
+
+static void ft_full_drop(struct ft_full *full)
+{
+	full->handle = NULL;
+	ft_fulls--;
+}
+
+/* Direction @dir of @handle's generation just refused for a full bucket, in
+ * the transaction cdx_ft_add() refused it in: held from now, in place of an
+ * earlier record of it, or else of the oldest. */
+static void ft_full_note(const struct nf_flow_offload_handle *handle, u8 dir)
+{
+	struct ft_full *full = ft_full_find(handle, dir);
+
+	if (!handle)
+		return;
+	if (!full) {
+		full = &ft_full[ft_full_next];
+		ft_full_next = (ft_full_next + 1) % FT_FULL_HELD;
+		if (!full->handle)
+			ft_fulls++;
+	}
+	*full = (struct ft_full){ .handle = handle, .until = jiffies + FT_FULL_HOLD, .dir = dir };
+	cdx_ft_full_bucket(&full->bucket);
+}
+
+/* Whether the direction offered was refused for a full bucket that has lost
+ * no key since, within the hold; a record found released goes. */
+static bool ft_full_held(const struct flow_cls_offload *cls)
+{
+	struct ft_full *full = ft_full_find(cls->nf_handle, cls->nf_dir);
+
+	if (!full)
+		return false;
+	if (time_before(jiffies, full->until) && cdx_ft_full_unchanged(&full->bucket))
+		return true;
+	ft_full_drop(full);
+	return false;
+}
+
+/* Linux tore the generation down: the records of both its directions go. */
+static void ft_full_forget(const struct nf_flow_offload_handle *handle)
+{
+	unsigned int i;
+
+	for (i = 0; handle && ft_fulls && i < FT_FULL_HELD; i++)
+		if (ft_full[i].handle == handle)
+			ft_full_drop(&ft_full[i]);
+}
+
 /* A Linux deletion that found the transaction held (ft_rule_callback()):
  * what the retirement worker needs to find its entry without walking the
  * table. The binding is only compared, never dereferenced -- it may be
@@ -448,6 +538,7 @@ static bool ft_retire_deferred(void)
 		}
 		/* Torn down: nothing is admitted for it again. */
 		ft_tc_held_forget(deferred->handle);
+		ft_full_forget(deferred->handle);
 		nf_flow_offload_handle_put(deferred->handle);
 		kfree(deferred);
 	}
@@ -3326,8 +3417,13 @@ static int ft_replace(struct cdx_ft_binding *binding, struct flow_cls_offload *c
 	entry->binding = binding;
 	ft_nf_owner_hold(entry, cls->nf_handle);
 	rc = ft_install(entry, &binding->entries);
-	if (rc)
+	if (rc) {
+		/* Only the key's bucket refuses this way; the table's capacity
+		 * refused above. */
+		if (rc == -ENOSPC)
+			ft_full_note(cls->nf_handle, cls->nf_dir);
 		return ask_refuse(rc);
+	}
 	/* An SA may expire before this entry joins the dependency watch. */
 	if (ipsec_genid != atomic64_read_acquire(&ft_ipsec_genid))
 		ft_handle_invalidate(cls->nf_handle, &ft_ipsec_invalidations);
@@ -3775,8 +3871,9 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 		 * it, installed half included, so the offers that cannot change
 		 * anything are answered first, without RTNL: a direction already
 		 * installed, one whose MTU bound is certain to refuse it, one tc
-		 * running in software on a device it names keeps out, and one a
-		 * full table would refuse.
+		 * running in software on a device it names keeps out, one a
+		 * full table would refuse, and one its key's full bucket refused
+		 * that has had no key leave it since.
 		 *
 		 * Never wait for RTNL here: device teardown under RTNL may be
 		 * flushing this workqueue. An offer that cannot take it retires
@@ -3813,6 +3910,11 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 			 * taken back first, freeing the slot it takes, and one a
 			 * live generation holds retires it before capacity
 			 * refuses it. */
+			rc = ask_refuse(-ENOSPC);
+		} else if (!entry && ft_software_reoffers(cls) && ft_full_held(cls)) {
+			/* Its key's bucket was full and has lost no key since:
+			 * refused again as it was then, without RTNL or the
+			 * walk (ft_full_note()). */
 			rc = ask_refuse(-ENOSPC);
 		} else if (binding->parked) {
 			/* Declined without touching the flow: its handle stays
@@ -3891,6 +3993,7 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 		rc = entry ? ft_unlink(entry) : 0;
 		/* Torn down: nothing is admitted for it again. */
 		ft_tc_held_forget(cls->nf_handle);
+		ft_full_forget(cls->nf_handle);
 		if (cdx_ft_owed() >= FT_SETTLE_BOUND || ft_stopping)
 			ft_settle();
 		else if (cdx_ft_owed())

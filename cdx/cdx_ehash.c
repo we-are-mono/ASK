@@ -1525,11 +1525,14 @@ static unsigned int fill_flow_key(PCtEntry entry, const struct cdx_l2_encap *enc
 	return size;
 }
 
+uint32_t cdx_ehash_full_slot, cdx_ehash_full_frees;
+
 int insert_entry_in_classif_table_encap(PCtEntry entry, const struct cdx_l2_encap *encap)
 {
 	struct ins_entry_info *info;
 	struct en_exthash_tbl_entry *tbl_entry;
 	struct _itf *underlying_input_itf;
+	uint32_t slot, frees;
 	uint32_t tbl_type;
 	uint16_t flags;
 	uint32_t key_size;
@@ -1720,13 +1723,21 @@ int insert_entry_in_classif_table_encap(PCtEntry entry, const struct cdx_l2_enca
 #ifdef CDX_DPA_DEBUG
 	display_ehash_tbl_entry(&tbl_entry->hashentry, key_size);
 #endif // CDX_DPA_DEBUG
+	/* The key's slot and its count of unlinked keys, read before the
+	 * add so that a delete running alongside it is not missed. */
+	slot = ExternalHashTableKeySlot(info->td, key_size, &tbl_entry->hashentry.key[0]);
+	frees = ExternalHashTableSlotFrees(slot);
 	//insert entry into hash table
 	retval = ExternalHashTableAddKey(info->td, key_size, tbl_entry);
 	if (retval < 0) {
 		/* A bucket at its bound is capacity, not a fault: the flow
 		 * stays in software, and the key that filled it was chosen
-		 * by whoever sent the traffic, so it is not logged. */
-		if (retval != EHASH_ADD_BUCKET_FULL)
+		 * by whoever sent the traffic, so it is not logged. Its slot
+		 * goes in cdx_ehash_full_slot for cdx_ft_full_bucket(). */
+		if (retval == EHASH_ADD_BUCKET_FULL) {
+			cdx_ehash_full_slot = slot;
+			cdx_ehash_full_frees = frees;
+		} else
 			DPA_ERROR("%s::unable to add entry in hash table\n", __func__);
 		goto err_ret;
 	}

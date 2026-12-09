@@ -115,6 +115,7 @@ static void set_bit(unsigned int bit, unsigned long *p) { *p |= 1UL << bit; }
 #define GFP_KERNEL 0
 #define GFP_ATOMIC 1
 #define HZ 100
+#define time_before(a, b) ((long)((a) - (b)) < 0)
 /* A warn that fires is a bug the kernel would only log; here it fails the run,
  * which is what an invariant stated with WARN_ON_ONCE deserves from a test.
  * Still yields its value: production code branches on some of them. */
@@ -1956,6 +1957,19 @@ static int ft_l2_egress_drain(const struct net_device *dev)
 static u8 observed_in_stats, observed_out_stats;
 static u8 observed_in_vlan[CDX_FT_VLAN_MAX], observed_out_vlan[CDX_FT_VLAN_MAX];
 static u8 observed_in_tunnel, observed_out_tunnel;
+/* The bucket a -ENOSPC add names, and the keys unlinked from it: a case
+ * moves bucket_frees as a deletion from that bucket would, and full_bucket
+ * as a refusal by another bucket would. */
+static u32 full_bucket = 7, bucket_frees;
+static void cdx_ft_full_bucket(struct cdx_ft_full *full)
+{
+    assert(cdx_info->ctrl.mutex);
+    *full = (struct cdx_ft_full){ .slot = full_bucket, .frees = bucket_frees };
+}
+static bool cdx_ft_full_unchanged(const struct cdx_ft_full *full)
+{
+    return full->slot != full_bucket || full->frees == bucket_frees;
+}
 static int cdx_ft_add(const struct cdx_ft_rule *r,
                       const struct cdx_ft_stats_binding *stats, struct cdx_ft_hw **hw)
 {
@@ -2433,6 +2447,10 @@ static void fixture(void)
     held_live();
     memset(ft_tc_held, 0, sizeof(ft_tc_held));
     ft_tc_helds = 0;
+    /* So too any record of a full bucket's refusal: the handle a case
+     * offers is the same object each time. */
+    memset(ft_full, 0, sizeof(ft_full));
+    ft_fulls = 0;
     assert(!gateway.refs && !alternate_gateway.refs && !neighbour.refs && !ft_neighbour_refs && ft_neigh_entries.next == &ft_neigh_entries);
     neighbour = (struct neighbour){ .tbl = &arp_tbl, .nud_state = NUD_PERMANENT,
                                   .ha = {2,0x11,0x22,0x33,0x44,0x55}, .dev = &out,
@@ -7409,6 +7427,97 @@ static void test_allocation_admission_recovery(void)
                 assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
                 cdx_ft_end();
             }
+}
+
+/* A direction its key's hardware bucket has no room for, offered again about
+ * once a second while software forwards it: the bucket's refusal is
+ * remembered for the direction and answered without RTNL or the walk, while
+ * no key has left that bucket and the hold has not run out, and until Linux
+ * tears the flow down. */
+static void test_bucket_full_reoffer(void)
+{
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    unsigned trylocks = rtnl_trylocks;
+    u64 validated = ft_validated, rejects = ft_rejects;
+    hardware_alloc_error = -ENOSPC;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC);
+    assert(rtnl_trylocks == trylocks + 1 && ft_validated == validated + 1);
+    assert(!ft_count && !live_hw && !handle.invalid && ft_rejects == rejects + 1);
+    /* Offered again with the bucket still full. */
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC);
+    assert(rtnl_trylocks == trylocks + 1 && ft_validated == validated + 1);
+    assert(!ft_count && !handle.invalid && ft_rejects == rejects + 2);
+    /* A key leaving another bucket changes nothing for this one. */
+    full_bucket = 8; bucket_frees++;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC);
+    assert(rtnl_trylocks == trylocks + 1);
+    full_bucket = 7;
+    /* The hold is the direction's own: the flow's other direction is asked
+     * of the hardware. */
+    cls.nf_dir = 1;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC);
+    assert(rtnl_trylocks == trylocks + 2 && ft_fulls == 2);
+    cls.nf_dir = 0;
+    /* Once the hold runs out the hardware is asked again, refuses again,
+     * and the refusal is held again. */
+    unsigned long start = jiffies;
+    jiffies += FT_FULL_HOLD;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC);
+    assert(rtnl_trylocks == trylocks + 3 && ft_validated == validated + 3 && ft_fulls == 2);
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC);
+    assert(rtnl_trylocks == trylocks + 3);
+    /* A key leaves the bucket: the next offer is asked of the hardware at
+     * once, and admitted into the room. */
+    hardware_alloc_error = 0;
+    bucket_frees++;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+    assert(rtnl_trylocks == trylocks + 4 && ft_count == 1 && live_hw == 1 && ft_fulls == 1);
+    /* Linux tears the flow down: the other direction's record goes too. */
+    cls.command = FLOW_CLS_DESTROY;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+    assert(!ft_fulls);
+    cls.command = FLOW_CLS_REPLACE;
+    remove_all();
+    jiffies = start;
+    /* And so does a deletion that found the transaction held, once the
+     * retirement work takes its record. */
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    hardware_alloc_error = -ENOSPC;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC && ft_fulls == 1);
+    hardware_alloc_error = 0;
+    transaction_busy = true;
+    cls.command = FLOW_CLS_DESTROY;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0);
+    transaction_busy = false;
+    assert(ft_fulls == 1);
+    ft_retire_workfn(NULL);
+    assert(!ft_fulls);
+    cls.command = FLOW_CLS_REPLACE;
+    /* A stale record -- its generation gone without a deletion reaching
+     * here -- under a handle a new generation reuses: an offer nothing in
+     * software makes again is never held by it, and goes on to admission,
+     * whose refusal is never retried. */
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    cdx_ft_begin();
+    ft_full_note(&handle, cls.nf_dir);
+    cdx_ft_end();
+    assert(ft_fulls == 1);
+    cls.nf_tunnel_reverse = NULL;
+    trylocks = rtnl_trylocks;
+    (void)ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding);
+    assert(rtnl_trylocks == trylocks + 1);
+    remove_all();
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    /* Bounded: after FT_FULL_HELD further refusals the oldest goes. */
+    static struct nf_flow_offload_handle many[FT_FULL_HELD + 1];
+    cdx_ft_begin();
+    for (unsigned i = 0; i <= FT_FULL_HELD; i++)
+        ft_full_note(&many[i], 0);
+    cdx_ft_end();
+    assert(ft_fulls == FT_FULL_HELD && !ft_full_find(&many[0], 0) &&
+           ft_full_find(&many[1], 0) && ft_full_find(&many[FT_FULL_HELD], 0));
+    ft_full_forget(&many[1]);
+    assert(ft_fulls == FT_FULL_HELD - 1 && !ft_full_find(&many[1], 0));
 }
 
 /* A direction already in hardware offered again, which Linux does about once
@@ -13733,6 +13842,7 @@ int main(void)
     test_removal_order();
     test_transient_admission();
     test_allocation_admission_recovery();
+    test_bucket_full_reoffer();
     test_installed_reoffer();
     test_tunnel_arrival_retry();
     test_crossed_devices();
