@@ -282,12 +282,15 @@ static t_LnxWrpFmPortDev *ReadFmPortDevTreeNode(struct platform_device
 	t_LnxWrpFmDev *p_LnxWrpFmDev;
 	t_LnxWrpFmPortDev *p_LnxWrpFmPortDev;
 	struct device_node *fm_node, *port_node;
+	struct platform_device *fm_of_dev;
 	struct resource res;
 	const uint32_t *uint32_prop;
 	int _errno = 0, lenp;
 	uint32_t tmp_prop;
 
-	port_node = of_node_get(of_dev->dev.of_node);
+	/* of_dev holds a reference on its node for as long as it exists; use
+	 * it without taking another. */
+	port_node = of_dev->dev.of_node;
 
 	/* Get the FM node */
 	fm_node = of_get_parent(port_node);
@@ -297,9 +300,18 @@ static t_LnxWrpFmPortDev *ReadFmPortDevTreeNode(struct platform_device
 		return NULL;
 	}
 
-	p_LnxWrpFmDev =
-		dev_get_drvdata(&of_find_device_by_node(fm_node)->dev);
+	fm_of_dev = of_find_device_by_node(fm_node);
 	of_node_put(fm_node);
+	if (unlikely(fm_of_dev == NULL)) {
+		REPORT_ERROR(MAJOR, E_NO_DEVICE,
+			     ("%s: FMan has no platform device",
+			      port_node->full_name));
+		return NULL;
+	}
+	/* The reference pins the device, not its driver data, which lasts
+	 * as long as FMan stays bound either way. */
+	p_LnxWrpFmDev = dev_get_drvdata(&fm_of_dev->dev);
+	put_device(&fm_of_dev->dev);
 
 	/* if fm_probe() failed, no point in going further with port probing */
 	if (p_LnxWrpFmDev == NULL)
@@ -475,8 +487,6 @@ static t_LnxWrpFmPortDev *ReadFmPortDevTreeNode(struct platform_device
 	p_LnxWrpFmPortDev->memSize = res.end + 1 - res.start;
 	p_LnxWrpFmPortDev->settings.param.h_Fm = p_LnxWrpFmDev->h_Dev;
 	p_LnxWrpFmPortDev->h_LnxWrpFmDev = (t_Handle) p_LnxWrpFmDev;
-
-	of_node_put(port_node);
 
 	p_LnxWrpFmPortDev->active = TRUE;
 

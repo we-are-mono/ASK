@@ -1,0 +1,76 @@
+"""The SDK drivers' device-tree lookups, compiled from the kernel.
+
+Each lookup that returns a node, a device or a clock hands the caller a
+reference. The DPAA timestamp query runs on every unprivileged `ethtool -T`,
+and the FMan readers on every probe: each has to give back what it took, on
+every path, and use nothing after giving it back.
+"""
+
+from ask_orch.process import run_process
+
+import os
+from pathlib import Path
+import re
+
+from _kernel_source import kernel_source
+
+FREESCALE = Path("drivers/net/ethernet/freescale")
+
+
+def function(source, name, returns=""):
+    """One definition; `returns' stands in for a return type written on the
+    lines above the name, as NXP's declarations sometimes are."""
+    head = r"^" if returns else r"^(?:static )?\w[^\n]*\b"
+    # The SDK's wrapper puts a space before the parameter list.
+    match = re.search(head + name + r"\s*\([^;]*?\)\s*\{", source, re.M)
+    assert match, name
+    end, depth = match.end(), 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return returns + source[match.start():end] + "\n"
+
+
+def compile_and_run(tmp_path, name, production, banner):
+    (tmp_path / f"{name}.inc").write_text(production)
+    binary = tmp_path / name
+    run_process([
+        os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra",
+        "-Werror", "-Wno-sign-compare", "-Wno-unused-parameter", "-Wno-unused-function",
+        "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
+        str(Path(__file__).with_name(f"{name}.c")), "-o", str(binary),
+    ], check=True)
+    result = run_process([str(binary)], text=True, capture_output=True, timeout=30, env={
+        **os.environ, "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
+        "UBSAN_OPTIONS": "halt_on_error=1",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert banner in result.stdout
+
+
+def test_dpaa_lookups_put_their_references(tmp_path):
+    """dpaa_get_ts_info() and dpa_mac_probe() put the nodes and the device
+    they look up, and dpa_mac_probe() reads the MAC node's timer while it
+    still holds the node."""
+    dpaa = kernel_source() / FREESCALE / "sdk_dpaa"
+    ethtool = (dpaa / "dpaa_ethtool.c").read_text()
+    common = (dpaa / "dpaa_eth_common.c").read_text()
+    compile_and_run(
+        tmp_path, "dpaa_of_refs",
+        function(ethtool, "dpaa_get_ts_info")
+        + function(common, "dpa_mac_probe", returns="struct mac_device *"),
+        "DPAA OF references")
+
+
+def test_fman_readers_put_their_references(tmp_path):
+    """ReadFmDevTreeNode() puts the clock it reads the rate from, and
+    ReadFmPortDevTreeNode() puts the FMan device it finds and refuses a port
+    whose FMan node has none."""
+    wrapper = kernel_source() / FREESCALE / "sdk_fman/src/wrapper"
+    fm = (wrapper / "lnxwrp_fm.c").read_text()
+    port = (wrapper / "lnxwrp_fm_port.c").read_text()
+    compile_and_run(
+        tmp_path, "fman_of_refs",
+        function(fm, "HasFmPcdOfNode") + function(fm, "ReadFmDevTreeNode")
+        + function(port, "ReadFmPortDevTreeNode"),
+        "FMan OF references")

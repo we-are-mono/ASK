@@ -180,6 +180,9 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 		addr = mac_dev->vaddr + TBIPA_OFFSET;
 		/* TODO: out_be32 does not exist on ARM */
 		out_be32(addr, tbiaddr);
+		/* Only its address is needed: drop the node before any exit. */
+		of_node_put(mac_dev->tbi_node);
+		mac_dev->tbi_node = NULL;
 	}
 
 	if (!of_device_is_available(mac_node)) {
@@ -329,6 +332,9 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 		mac_dev->fixed_link->duplex = phy->duplex;
 		mac_dev->fixed_link->pause = phy->pause;
 		mac_dev->fixed_link->asym_pause = phy->asym_pause;
+		/* of_phy_find_device() returned a reference; only the values
+		 * copied above are kept. */
+		put_device(&phy->mdio.dev);
 	}
 
 	_errno = mac_dev->init(mac_dev);
