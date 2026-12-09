@@ -229,30 +229,59 @@ static int __cold oh_free_pcd_fqids(struct device *dev, uint32_t base_fqid)
 }
 
 
+/* Slot for a "dpa-fman<f>-oh@<p>" name, or NULL if it doesn't parse or is out
+ * of range. Ports count from 1. */
+static struct fman_offline_port_info *oh_port_info_slot(const char *name)
+{
+	u32 fman_idx, port_idx;
+
+	if (sscanf(name, "dpa-fman%u-oh@%u", &fman_idx, &port_idx) != 2 ||
+	    fman_idx >= MAX_FMANS || port_idx < 1 || port_idx > MAX_OFFLINE_PORTS)
+		return NULL;
+	return &offline_port_info[fman_idx][port_idx - 1];
+}
+
 int oh_port_driver_get_port_info(struct fman_offline_port_info *info)
 {
-	uint32_t ii;
-	uint32_t fman_idx;
-	uint32_t port_idx;
 	struct fman_offline_port_info *port_info;
 
-	if (sscanf(info->port_name, "dpa-fman%d-oh@%d", &fman_idx, &port_idx) != 2) {
+	port_info = oh_port_info_slot(info->port_name);
+	if (!port_info) {
 		pr_err("%s: invalid name %s\n", __func__, info->port_name);
 		return (-EINVAL);
 	}
-
-	port_info = &offline_port_info[fman_idx][0];
-	for (ii = 0; ii < MAX_OFFLINE_PORTS; ii++) {
-		if (strcmp(&info->port_name[0], &port_info->port_name[0]) == 0) {
-			memcpy(info, port_info, sizeof(struct fman_offline_port_info));
-			return 0;
-		}
-		port_info++;
-	}
-	return (-ENOENT);
+	if (strcmp(info->port_name, port_info->port_name))
+		return (-ENOENT);
+	memcpy(info, port_info, sizeof(struct fman_offline_port_info));
+	return 0;
 }
 
 EXPORT_SYMBOL(oh_port_driver_get_port_info);
+
+/* Record an enabled port's queues under its device name, for
+ * oh_port_driver_get_port_info(). */
+static void oh_port_register_info(struct device *dev, u32 channel_id,
+				  const struct dpa_oh_config_s *oh_config)
+{
+	struct fman_offline_port_info *info;
+	const char *devname;
+
+	devname = strstr(dev_name(dev), "dpa-fman");
+	if (!devname) {
+		pr_debug("strstr failed on str %s\n", dev_name(dev));
+		return;
+	}
+	info = oh_port_info_slot(devname);
+	if (!info) {
+		dev_err(dev, "%s names no offline port slot, not recorded\n", devname);
+		return;
+	}
+	strscpy(info->port_name, devname, sizeof(info->port_name));
+	info->channel_id = channel_id;
+	info->default_fqid = oh_config->default_fqid;
+	info->err_fqid = oh_config->error_fqid;
+	pr_debug("%s: found OH port %s\n", __func__, info->port_name);
+}
 
 
 static void oh_set_buffer_layout(struct fm_port *port,
@@ -277,7 +306,7 @@ oh_port_probe(struct platform_device *_of_dev)
 	struct device_node *dpa_oh_node;
 	int lenp, _errno = 0, fq_idx, duple_idx;
 	int n_size, i, j, ret, duples_count;
-	struct platform_device *oh_of_dev;
+	struct platform_device *oh_of_dev = NULL;
 	struct device_node *oh_node, *bpool_node = NULL, *root_node;
 	struct device *oh_dev;
 	struct dpa_oh_config_s *oh_config = NULL;
@@ -370,6 +399,7 @@ oh_port_probe(struct platform_device *_of_dev)
 		dev_dbg(dpa_oh_dev,
 			"Not owning the shared OH port %s, will not initialize it.\n",
 			oh_node->full_name);
+		put_device(oh_dev);
 		of_node_put(oh_node);
 		return 0;
 	}
@@ -662,6 +692,9 @@ config_port:
 	 * its configuration params
 	 */
 	oh_config->oh_port = fm_port_bind(oh_dev);
+	/* The bind holds its own reference when it binds. */
+	put_device(oh_dev);
+	oh_of_dev = NULL;
 	if (oh_config->oh_port == NULL) {
 		dev_err(dpa_oh_dev, "NULL drvdata from fm port dev %s!\n",
 			oh_node->full_name);
@@ -729,6 +762,7 @@ config_port:
 		dev_dbg(dpa_oh_dev, "OH port bpool size = %u\n",
 			ext_pool_size);
 		of_node_put(bpool_node);
+		bpool_node = NULL;
 
 	}
 
@@ -741,7 +775,6 @@ config_port:
 			port_id);
 
 init_port:
-	of_node_put(oh_node);
 	/* Set Tx params */
 	dpaa_eth_init_port(tx, oh_config->oh_port, oh_port_tx_params,
 		oh_config->error_fqid, oh_config->default_fqid, (&buf_layout),
@@ -760,28 +793,8 @@ init_port:
 		goto return_kfree;
 
 	dev_info(dpa_oh_dev, "OH port %s enabled.\n", oh_node->full_name);
-	{
-		uint32_t fman_idx;
-		uint32_t port_idx;
-		struct fman_offline_port_info *info;
-		char *devname;
-
-		pr_debug("devname %s\n", dev_name(dpa_oh_dev));
-		devname = strstr(dev_name(dpa_oh_dev), "dpa-fman");
-		if (devname) {
-			if (sscanf(devname, "dpa-fman%d-oh@%d", &fman_idx, &port_idx) == 2) {
-				info = &offline_port_info[fman_idx][port_idx - 1];
-				strcpy(&info->port_name[0], devname);
-				info->channel_id = channel_id;
-				info->default_fqid = oh_config->default_fqid;
-				info->err_fqid = oh_config->error_fqid;
-				pr_debug("%s: found OH port %s, fman %d, port %d\n", __func__,
-						&info->port_name[0], fman_idx, port_idx);
-			}
-		} else {
-			pr_debug("strstr failed on str %s\n", dev_name(dpa_oh_dev));
-		}
-	}
+	of_node_put(oh_node);
+	oh_port_register_info(dpa_oh_dev, channel_id, oh_config);
 
 	/* print of all referenced & created queues */
 	dump_oh_config(dpa_oh_dev, oh_config);
@@ -791,9 +804,15 @@ init_port:
 return_kfree:
 	if (bpool_node)
 		of_node_put(bpool_node);
-	if (oh_node)
-		of_node_put(oh_node);
-	if (oh_config && oh_config->egress_fqs)
+	of_node_put(oh_node);
+	if (oh_of_dev)
+		put_device(&oh_of_dev->dev);
+	/* Failed before oh_config was allocated: nothing else to free. */
+	if (!oh_config)
+		return _errno;
+	if (oh_config->oh_port)
+		fm_port_unbind(oh_config->oh_port);
+	if (oh_config->egress_fqs)
 		devm_kfree(dpa_oh_dev, oh_config->egress_fqs);
 
 	list_for_each_safe(fq_list, fq_list_tmp, &oh_config->fqs_ingress_list) {
