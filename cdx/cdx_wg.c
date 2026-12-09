@@ -577,10 +577,11 @@ EXPORT_SYMBOL_NS_GPL(cdx_wg_tc_forget, "ASK_CDX_FLOWTABLE");
  * registration's release does. Readers take a consistent copy through the
  * sequence count; the seal's template and the steer queue hand each its slot
  * back (the cookie, slot + 1), checked against the header every time. `used`
- * is a frame's last ask, or the claim, in jiffies, written at most once a
- * tick: the steers' own asks are no use of the header -- nothing went past
- * the hooks for them -- and leave it be, so the outer conntrack entry is
- * pushed out for frames alone. */
+ * is the last ask of a frame xfrm policy let by, or the claim, in jiffies,
+ * written at most once a tick: the steers' own asks, and a frame's that
+ * policy holds off, are no use of the header -- nothing went past the hooks
+ * for them -- and leave it be, so the outer conntrack entry is pushed out for
+ * frames that could have gone past alone. */
 enum {
 	CDX_WG_OUTER_EMPTY,
 	CDX_WG_OUTER_CLAIMING,
@@ -662,12 +663,11 @@ static unsigned long cdx_wg_outer_asked;
 static void cdx_wg_steer_kick(void);
 
 /* What slot `s` says of header `o` under ruleset `now`, as above, and when
- * that answer was judged into *judged; a `frame`'s ask is a use of the
- * header. Under RCU in softirq, or with bottom halves off in process
- * context. */
+ * that answer was judged into *judged. Under RCU in softirq, or with bottom
+ * halves off in process context. */
 static int cdx_wg_outer_answer(struct cdx_wg_outer_slot *s,
 			       const struct cdx_wg_outer *o,
-			       const struct cdx_wg_ruleset *now, bool frame,
+			       const struct cdx_wg_ruleset *now,
 			       unsigned long *judged_at)
 {
 	struct cdx_wg_ruleset rs;
@@ -686,8 +686,6 @@ static int cdx_wg_outer_answer(struct cdx_wg_outer_slot *s,
 	} while (read_seqcount_retry(&s->seq, seq));
 	if (!same)
 		return CDX_WG_OUTER_OTHER;
-	if (frame && READ_ONCE(s->used) != jiffies)
-		WRITE_ONCE(s->used, jiffies);
 	*judged_at = judged;
 	if (!answered || !cdx_wg_ruleset_eq(&rs, now) ||
 	    !time_before(jiffies, judged + CDX_WG_OUTER_TTL))
@@ -700,7 +698,7 @@ static int cdx_wg_outer_answer(struct cdx_wg_outer_slot *s,
  * slot taken, or past exit. As cdx_wg_outer_answer() is called. */
 static int cdx_wg_outer_find(const struct cdx_wg_outer *o,
 			     const struct cdx_wg_ruleset *now, int *answer,
-			     unsigned long *judged, bool frame)
+			     unsigned long *judged)
 {
 	struct cdx_wg_outer_slot *s;
 	int i, slot = -1, r;
@@ -715,7 +713,7 @@ static int cdx_wg_outer_find(const struct cdx_wg_outer *o,
 				slot = i;
 			break;
 		case CDX_WG_OUTER_NOTED:
-			r = cdx_wg_outer_answer(s, o, now, frame, judged);
+			r = cdx_wg_outer_answer(s, o, now, judged);
 			if (r != CDX_WG_OUTER_OTHER) {
 				*answer = r;
 				return i;
@@ -824,6 +822,8 @@ static int cdx_wg_outer_rejudge(unsigned int i, const struct cdx_wg_outer *o,
 	return rc ? CDX_WG_OUTER_HELD : CDX_WG_OUTER_CLEAR;
 }
 
+static bool cdx_wg_outer_xfrm_plain(const struct cdx_wg_outer *o, int oif);
+static int cdx_wg_outer_xfrm_oif(const struct cdx_wg_outer *o);
 static bool cdx_wg_outer_plain(unsigned int i, const struct cdx_wg_outer *o);
 
 /* Whether `port` is enslaved to an l3mdev (VRF) master, which keeps every
@@ -843,10 +843,13 @@ static bool cdx_wg_port_vrf(const struct net_device *port)
 }
 
 /* Whether a frame with outer header `o` may go past the router's hooks now:
- * only while its port is in no VRF (cdx_wg_port_vrf()), an answer for it
- * clears it under the ruleset in force, and xfrm policy lets its packets by
- * untransformed (cdx_wg_outer_plain()); a frame the VRF or that policy holds
- * off asks the adapter nothing. Asked of every frame, in softirq under RCU;
+ * only while its port is in no VRF (cdx_wg_port_vrf()), xfrm policy lets its
+ * packets by untransformed (cdx_wg_outer_plain()), and an answer for it
+ * clears it under the ruleset in force. A frame the VRF or that policy holds
+ * off goes the slow way whatever the hooks say, so it asks the adapter
+ * nothing, claims no slot for a header that has none, and does not count as
+ * use of a slot that has one: an idle slot is freed, and no pass judges a
+ * header only such frames carry. Asked of every frame, in softirq under RCU;
  * *cookie keeps the slot found for the header. A frame, sealed or steered,
  * judges its header itself when the answer it found stands no more or is
  * past CDX_WG_OUTER_REFRESH, so that an answer in use never runs out while
@@ -854,6 +857,7 @@ static bool cdx_wg_port_vrf(const struct net_device *port)
 static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie)
 {
 	unsigned long c = READ_ONCE(*cookie), judged = 0;
+	struct cdx_wg_outer_slot *s;
 	struct cdx_wg_ruleset now;
 	int i = -1, r = CDX_WG_OUTER_OTHER;
 
@@ -862,18 +866,25 @@ static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie
 	cdx_wg_ruleset_read(&now);
 	if (c && c <= CDX_WG_OUTERS) {
 		i = (int)c - 1;
-		r = cdx_wg_outer_answer(&cdx_wg_outers[i], o, &now, true, &judged);
+		r = cdx_wg_outer_answer(&cdx_wg_outers[i], o, &now, &judged);
 	}
 	if (r == CDX_WG_OUTER_OTHER) {
+		/* Looked up on each such frame until one is let by: the slow
+		 * way it takes makes the same lookup. */
+		if (!cdx_wg_outer_xfrm_plain(o, cdx_wg_outer_xfrm_oif(o)))
+			return false;
 		/* Every slot taken waits for the adapter to free one: an idle
 		 * header, FT_WG_OUTER_IDLE on. */
-		i = cdx_wg_outer_find(o, &now, &r, &judged, true);
+		i = cdx_wg_outer_find(o, &now, &r, &judged);
 		if (i < 0)
 			return false;
 		WRITE_ONCE(*cookie, i + 1);
 	}
 	if (!cdx_wg_outer_plain(i, o))
 		return false;
+	s = &cdx_wg_outers[i];
+	if (READ_ONCE(s->used) != jiffies)
+		WRITE_ONCE(s->used, jiffies);
 	if (r == CDX_WG_OUTER_UNJUDGED ||
 	    !time_before(jiffies, judged + CDX_WG_OUTER_REFRESH))
 		r = cdx_wg_outer_rejudge(i, o, r);
@@ -948,8 +959,10 @@ static bool cdx_wg_outer_holds(struct cdx_wg_outer_slot *s,
 	       cdx_wg_outer_same(&s->outer, o);
 }
 
-/* Slot `s` free, every field cleared. cdx_wg_outer_lock held, which holds
- * bottom halves off. */
+/* Slot `s` free: its header, ruleset and answer cleared, and xfrm_gen, which
+ * gates xfrm_oif and xfrm_plain, so those two are left as they are; `used`
+ * and `tried` are set again by the next claim. cdx_wg_outer_lock held, which
+ * holds bottom halves off. */
 static void cdx_wg_outer_release(struct cdx_wg_outer_slot *s)
 {
 	lockdep_assert_held(&cdx_wg_outer_lock);
@@ -2412,7 +2425,7 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 	cdx_wg_ruleset_read(&now);
 	/* A claim writes the slot, as a frame's does in softirq. */
 	local_bh_disable();
-	i = cdx_wg_outer_find(&o, &now, &r, &judged, false);
+	i = cdx_wg_outer_find(&o, &now, &r, &judged);
 	local_bh_enable();
 	if (i < 0)
 		r = CDX_WG_OUTER_UNJUDGED;

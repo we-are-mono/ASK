@@ -354,6 +354,28 @@ int main(void)
 		       steer_kicks == was_kicks);
 		xfrm_model_del(covering);
 		assert(seal(&peer, &cookie));
+		/* A packet such a policy holds off goes nowhere past the hooks, so
+		 * it is no use of its header: the slot keeps the last sealed
+		 * packet's time, and the adapter frees it once idle. A header first
+		 * met under the policy takes no slot at all, nothing for the
+		 * adapter to judge. */
+		{
+			struct wg_fastpath_outer fresh = peer;
+			unsigned long fresh_cookie = 0, before;
+			const unsigned int was_noted = noted();
+
+			s = slot_of(&peer);
+			before = cdx_wg_outers[s].used;
+			covering = xfrm_model_add((struct xfrm_model_policy){
+				.dir = XFRM_POLICY_OUT, .daddr = peer.daddr, .transform = true });
+			jiffies += 5;
+			assert(!seal(&peer, &cookie) && cdx_wg_outers[s].used == before);
+			fresh.sport = 0x0123;
+			assert(!seal(&fresh, &fresh_cookie) && !seal(&fresh, &fresh_cookie));
+			assert(!fresh_cookie && slot_of(&fresh) < 0 && noted() == was_noted);
+			xfrm_model_del(covering);
+			assert(seal(&peer, &cookie) && cdx_wg_outers[s].used == jiffies);
+		}
 		/* One that selects them and lets them by untransformed is no
 		 * reason to decline; one for another port is none either. */
 		covering = xfrm_model_add((struct xfrm_model_policy){
@@ -578,7 +600,7 @@ int main(void)
 		jiffies += 5;
 		cdx_wg_ruleset_read(&now);
 		local_bh_disable();
-		assert(cdx_wg_outer_find(&rx, &now, &answer, &used, false) == r &&
+		assert(cdx_wg_outer_find(&rx, &now, &answer, &used) == r &&
 		       answer == CDX_WG_OUTER_HELD && used == cdx_wg_outers[r].judged);
 		local_bh_enable();
 		assert(cdx_wg_outers[r].used == before);
