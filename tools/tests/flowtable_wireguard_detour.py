@@ -23,10 +23,22 @@ The standard receive pool's loss -- the pool every frame here lands in -- is
 read at idle as the driver's own count of what it seeded less what BMan holds,
 both from `ethtool -S` (bp0 count, bp0 free): the driver never learns of a
 buffer the hardware keeps.
+
+The same unrelated policy must not keep the tunnel itself off cdx either,
+while one covering the tunnel's own outer packets must: in software,
+WireGuard's socket checks a peer's packet against inbound policy and its send
+routes each of its own through the output lookup, and cdx's steer and seal
+skip both (A517). Each half runs beside DUMMY_POLICY, then under a block
+policy for its own direction of the outer pair, then with it gone again: a
+sealed upload under an outbound one, whose retransmits keep reaching the
+seal; a steered download under an inbound one. An inbound block also drops
+the upload's ACKs, so the upload stalls and a seal that ignored the policy
+would go unnoticed.
 """
 import asyncio
 import json
 import re
+import secrets
 import socket
 import threading
 import time
@@ -34,9 +46,13 @@ import time
 import pytest
 import pytest_asyncio
 
-from _flowtable_rig import TABLE, command, read
-from _topology import LAN_NIC, TARGET_LAN_IF, lan_run, lan_run_python
-from flowtable_wireguard import host, inner, wg_counters, wg_rig  # noqa: F401  (wg_rig is a fixture)
+from _flowtable_rig import TABLE, WAN_IP, command, read
+from _topology import LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, lan_run, lan_run_python
+from ask_orch.lifecycle import CleanupStack
+from flowtable_wireguard import LISTEN, host, inner, wg_counters, wg_rig  # noqa: F401  (wg_rig is a fixture)
+from flowtable_wireguard_hooks import (ALLOWANCE, BACK_WITHIN, DOWNLOAD, GRACE, HOLD_WITHIN, MIN_FRAMES, RATE,
+                                       RESUME_WITHIN, SECONDS, UPLOAD, WINDOW, Sink, Source, delta,
+                                       down_sample, sample, until)
 
 POOLS = "/sys/devices/platform/soc/1890000.bman/pool_count"
 # The WAN host's end of tunnel 0 receives here; the LAN VM sends from SPORT.
@@ -373,3 +389,215 @@ print(json.dumps({{"sent": {FRAMES}}}))
         await lan_run(lan, f"ip xfrm state flush; ip xfrm policy flush; "
                            f"ip address del {ESP_INNER}/32 dev lo 2>/dev/null; true", 25)
         host("ip", "route", "del", f"{ESP_INNER}/32", check=False)
+
+
+# ---- xfrm policy and the tunnel's own outer packets ----
+
+# The sink's and the download source's ports on the WAN host's tunnel address.
+POLICY_UP_PORT, POLICY_DOWN_PORT = 49176, 49175
+# What the log says, once, as a steer is held for a policy (cdx_wg_steer_hooks()).
+HELD_FOR_POLICY = "held: an xfrm policy covering the tunnel's outer addresses"
+
+
+async def dut_wan_address(r):
+    out = (await command(r.target, r.session, "ip", "-j", "-4", "addr", "show", "dev", TARGET_WAN_IF))["stdout"]
+    return json.loads(out)[0]["addr_info"][0]["local"]
+
+
+def covering(src, dst, direction):
+    """A policy selecting the tunnel's outer packets from `src` to `dst` by
+    their own pair and ports, in `direction`: "out" for the router's own,
+    which WireGuard's send routes through the output lookup, "in" for the
+    peer's, which its socket checks."""
+    return ["src", f"{src}/32", "dst", f"{dst}/32", "proto", "udp", "sport", str(LISTEN),
+            "dport", str(LISTEN), "dir", direction]
+
+
+async def policy_gone(r, selector):
+    await command(r.target, r.session, "ip", "xfrm", "policy", "del", *selector, check=False)
+
+
+@pytest.mark.parametrize("policy", [True], ids=["policy"], indirect=True)
+@pytest.mark.parametrize("wg_rig", [1], ids=["1T"], indirect=True)
+async def test_xfrm_policy_holds_the_seal_it_covers(wg_rig, policy):
+    """With DUMMY_POLICY configured, which covers nothing of the tunnel's,
+    cdx seals the LAN VM's upload. A block policy for the router's own outer
+    packets holds the seal -- the upload's retransmits keep reaching the
+    seal, and every one goes to the device's own transmit, whose route lookup
+    applies it -- and once it goes the upload is sealed again, on the same
+    boot. TCP retransmits only on its RTO backoff (about 0.2, 0.6, 1.4, 3.0
+    and 6.2 s in), so whether any reached the seal is counted from the moment
+    the policy goes in; what was sealed or received, from GRACE on."""
+    r = wg_rig
+    selector = covering(await dut_wan_address(r), WAN_IP, "out")
+    record = {"dummy": DUMMY_POLICY, "covering": selector}
+    cleanup = CleanupStack()
+    try:
+        # One a killed run left goes first, and this one whatever happens.
+        await policy_gone(r, selector)
+        cleanup.push(lambda: policy_gone(r, selector))
+        sink = Sink()
+        server = await asyncio.start_server(sink.serve, inner(0, 2), POLICY_UP_PORT)
+
+        async def close_server():
+            record["sink"] = {"bytes": sink.bytes, "connections": sink.connections}
+            server.close()
+            server.close_clients()
+            await server.wait_closed()
+        cleanup.push(close_server)
+        stop = f"/tmp/ask_wg_policy_upload.{secrets.token_hex(6)}.stop"
+        upload = asyncio.create_task(lan_run_python(r.lan, UPLOAD.format(
+            source=r.sources[0], peer=inner(0, 2), port=POLICY_UP_PORT, rate=RATE,
+            seconds=SECONDS + 30, stop=stop), label="wireguard_policy_upload", timeout=SECONDS + 45))
+
+        async def stop_upload():
+            try:
+                await lan_run(r.lan, f"touch {stop}", 5)
+            finally:
+                result = await upload
+                record["upload"] = {"rc": result.rc, "stdout": result.stdout}
+            return result
+        cleanup.push(stop_upload)
+
+        # Beside the unrelated policy: sealed.
+        initial = await sample(r, sink)
+
+        async def sealing():
+            now = await sample(r, sink)
+            assert not upload.done(), ("the upload ended before cdx sealed it", upload.result().stdout)
+            return now["sealed"] - initial["sealed"] >= MIN_FRAMES, now
+        record["installed"] = await until(sealing, 20, "cdx never sealed the upload beside the policy")
+        first = await sample(r, sink)
+        await asyncio.sleep(WINDOW)
+        record["offloaded"] = offloaded = delta(first, await sample(r, sink))
+        assert offloaded["sealed"] >= MIN_FRAMES and offloaded["received"] >= MIN_FRAMES, (
+            "an unrelated policy kept the upload off the seal", record)
+
+        # The covering policy: the upload's retransmits keep reaching the
+        # seal, and none is sealed.
+        await command(r.target, r.session, "ip", "xfrm", "policy", "add", *selector, "action", "block")
+        added = await sample(r, sink)
+        await asyncio.sleep(GRACE)
+        second = await sample(r, sink)
+        await asyncio.sleep(WINDOW)
+        end = await sample(r, sink)
+        record["blocked"] = held = delta(second, end)
+        record["offered"] = offered = delta(added, end)
+
+        # It goes: sealed again.
+        await policy_gone(r, selector)
+        third = await sample(r, sink)
+
+        async def resumed():
+            now = await sample(r, sink)
+            return now["sealed"] - third["sealed"] >= MIN_FRAMES, now
+        record["resumed"] = await until(resumed, RESUME_WITHIN, "the upload was not sealed again")
+    finally:
+        try:
+            await cleanup.teardown("wireguard xfrm policy, seal")
+        finally:
+            r.record("wireguard-xfrm-policy-seal", record)
+    assert offered["slow"] > 0, ("no retransmit reached the seal, so the hold proves nothing", record)
+    assert held["sealed"] <= ALLOWANCE and held["received"] <= ALLOWANCE, (
+        "cdx sealed the upload past a covering policy", record)
+
+
+@pytest.mark.parametrize("policy", [True], ids=["policy"], indirect=True)
+@pytest.mark.parametrize("wg_rig", [1], ids=["1T"], indirect=True)
+async def test_xfrm_policy_holds_the_steer_it_covers(wg_rig, policy):
+    """With DUMMY_POLICY configured, cdx steers the peer's download. A block
+    policy for the peer's outer packets holds the steer -- out, its tuple
+    held with one line in the log, nothing delivered to WireGuard -- and once
+    it goes the steer comes back and carries the download again, on the same
+    boot."""
+    r = wg_rig
+    dut_wan = await dut_wan_address(r)
+    selector = covering(WAN_IP, dut_wan, "in")
+    record = {"dummy": DUMMY_POLICY, "covering": selector}
+    cleanup = CleanupStack()
+    held_line = re.compile(rf"WireGuard rx steer {re.escape(WAN_IP)}:{LISTEN} -> "
+                           rf"{re.escape(dut_wan)}:{LISTEN} {re.escape(HELD_FOR_POLICY)}")
+
+    async def held_lines():
+        return len(held_line.findall((await command(r.target, r.session, "dmesg"))["stdout"]))
+
+    try:
+        # One a killed run left goes first, and this one whatever happens.
+        await policy_gone(r, selector)
+        cleanup.push(lambda: policy_gone(r, selector))
+        source = Source()
+        server = await asyncio.start_server(source.serve, inner(0, 2), POLICY_DOWN_PORT)
+
+        async def close_server():
+            record["source"] = {"bytes": source.bytes, "connections": source.connections}
+            source.stopped.set()
+            server.close()
+            server.close_clients()
+            await server.wait_closed()
+        cleanup.push(close_server)
+        stop = f"/tmp/ask_wg_policy_download.{secrets.token_hex(6)}.stop"
+        download = asyncio.create_task(lan_run_python(r.lan, DOWNLOAD.format(
+            source=r.sources[0], peer=inner(0, 2), port=POLICY_DOWN_PORT, seconds=SECONDS + 30,
+            stop=stop), label="wireguard_policy_download", timeout=SECONDS + 45))
+
+        async def stop_download():
+            try:
+                await lan_run(r.lan, f"touch {stop}", 5)
+            finally:
+                result = await download
+                record["download"] = {"rc": result.rc, "stdout": result.stdout}
+            return result
+        cleanup.push(stop_download)
+
+        # Beside the unrelated policy: the steer goes in and carries the
+        # download.
+        initial = await down_sample(r)
+
+        async def steering():
+            now = await down_sample(r)
+            assert not download.done(), ("the download ended before it was steered",
+                                         download.result().stdout)
+            return now["steers"] == 1 and now["delivered"] - initial["delivered"] >= MIN_FRAMES, now
+        record["installed"] = await until(steering, 20, "cdx never steered the download beside the policy")
+        first = await down_sample(r)
+        await asyncio.sleep(WINDOW)
+        record["offloaded"] = offloaded = delta(first, await down_sample(r))
+        assert offloaded["delivered"] >= MIN_FRAMES and offloaded["dut_rx"] >= MIN_FRAMES, (
+            "an unrelated policy kept the download off the steer", record)
+        assert offloaded["steers"] == 0 and offloaded["held"] == 0, ("the steer moved", record)
+
+        # The covering policy: the steer is held, said once, and nothing
+        # reaches WireGuard past it.
+        said = await held_lines()
+        await command(r.target, r.session, "ip", "xfrm", "policy", "add", *selector, "action", "block")
+
+        async def holding():
+            now = await down_sample(r)
+            return now["steers"] == 0 and now["held"] == 1, now
+        record["held_state"] = await until(holding, HOLD_WITHIN, "the steer stood past a covering policy")
+        second = await down_sample(r)
+        await asyncio.sleep(WINDOW)
+        record["blocked"] = held = delta(second, await down_sample(r))
+        record["held_lines"] = lines = await held_lines() - said
+
+        # It goes: the steer comes back and carries the download again.
+        await policy_gone(r, selector)
+
+        async def back():
+            now = await down_sample(r)
+            return now["steers"] == 1 and now["held"] == 0, now
+        record["back"] = third = await until(back, BACK_WITHIN,
+                                             "the steer did not come back once the policy went")
+
+        async def resumed():
+            now = await down_sample(r)
+            return now["delivered"] - third["delivered"] >= MIN_FRAMES, now
+        record["resumed"] = await until(resumed, RESUME_WITHIN, "the steered download did not resume")
+    finally:
+        try:
+            await cleanup.teardown("wireguard xfrm policy, steer")
+        finally:
+            r.record("wireguard-xfrm-policy-steer", record)
+    assert held["delivered"] <= ALLOWANCE and held["dut_rx"] <= ALLOWANCE, (
+        "the peer's frames reached WireGuard past a covering policy", record)
+    assert lines == 1, (f"the log said the steer was held for the policy {lines} times", record)
