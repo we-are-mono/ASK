@@ -1050,7 +1050,35 @@ typedef struct { int counter; } atomic_t;
 #define cond_resched() ((void)0)
 #define might_sleep() ((void)0)
 #define lockdep_assert_not_held(m) assert(!*(m))
+/* The slot of the bucket the last add found full and its count as read
+ * before that add, and the slots' counts of unlinked keys (fm_ehash.c). */
+static uint32_t cdx_ehash_full_slot, cdx_ehash_full_frees;
+static uint32_t slot_frees[4];
+static uint32_t ExternalHashTableSlotFrees(uint32_t slot) { return slot_frees[slot % 4]; }
 #include "backend_production.inc"
+
+/* A refusal for a full bucket names the bucket that refused it with the count
+ * read before the add, and stays unchanged until a key leaves that bucket's
+ * slot -- including one that left between that read and the refusal. */
+static void test_full_bucket(void)
+{
+    struct cdx_ft_full full;
+
+    cdx_ehash_full_slot = 2; cdx_ehash_full_frees = 4; slot_frees[2] = 5;
+    cdx_ft_begin();
+    cdx_ft_full_bucket(&full);
+    cdx_ft_end();
+    assert(full.slot == 2 && full.frees == 4 && !cdx_ft_full_unchanged(&full));
+    cdx_ehash_full_frees = 5;
+    cdx_ft_begin();
+    cdx_ft_full_bucket(&full);
+    cdx_ft_end();
+    assert(full.slot == 2 && full.frees == 5 && cdx_ft_full_unchanged(&full));
+    slot_frees[3]++;
+    assert(cdx_ft_full_unchanged(&full));
+    slot_frees[2]++;
+    assert(!cdx_ft_full_unchanged(&full));
+}
 
 static bool ft_latched(void) { return ft_failed; }
 
@@ -2961,6 +2989,7 @@ int main(void)
         rule.qos = expected_qos = 0;
     }
     test_backend();
+    test_full_bucket();
     /* Unload's last step, once every item queued on it has been cancelled. */
     cdx_ctl_exit();
     assert(!control_queue.live && !cdx_ctl_wq);

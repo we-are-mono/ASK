@@ -473,6 +473,38 @@ int ExternalHashTableEntryGetStatsAndTS(void *tbl_entry,
 }
 EXPORT_SYMBOL(ExternalHashTableEntryGetStatsAndTS);
 
+/* Keys unlinked from each bucket, folded by table and bucket into
+ * EHASH_BUCKET_FREE_SLOTS counts: a caller an add refused for a full bucket
+ * (EHASH_ADD_BUCKET_FULL) keeps its slot's count, and a count moved since
+ * says the bucket may have room. Two buckets can fold onto one slot, so a
+ * delete in one can retry the other's refused key early. A caller that reads
+ * the count before its add misses no delete, whatever runs alongside it. */
+#define EHASH_BUCKET_FREE_SLOTS	1024
+static atomic_t ehash_bucket_frees[EHASH_BUCKET_FREE_SLOTS];
+
+static uint32_t ehash_bucket_slot(void *h_HashTbl, uint16_t index)
+{
+	return (uint32_t)(((uintptr_t)h_HashTbl >> 6) + index) &
+	       (EHASH_BUCKET_FREE_SLOTS - 1);
+}
+
+uint32_t ExternalHashTableKeySlot(void *h_HashTbl, uint8_t keySize, uint8_t *key)
+{
+	struct en_exthash_info *info = (struct en_exthash_info *)h_HashTbl;
+	uint16_t index;
+
+	get_indexed_hash_bucket(keySize, key, info->hashshift,
+				(uint16_t)info->hashmask, &index);
+	return ehash_bucket_slot(h_HashTbl, index);
+}
+EXPORT_SYMBOL(ExternalHashTableKeySlot);
+
+uint32_t ExternalHashTableSlotFrees(uint32_t slot)
+{
+	return (uint32_t)atomic_read(&ehash_bucket_frees[slot % EHASH_BUCKET_FREE_SLOTS]);
+}
+EXPORT_SYMBOL(ExternalHashTableSlotFrees);
+
 /* The FMan walks these tables coherently, but nothing orders its reads
  * against the CPU's stores: a table entry or cumulative node filled just
  * before the store that links it -- the bucket head, or the previous node's
@@ -1350,6 +1382,9 @@ static int ehash_delete(struct en_exthash_info *info, uint16_t index, void *tbl_
 	/* A node is left over only if the bucket changed while the lock was
 	 * dropped and the delete no longer rebuilt one. */
 	ehash_node_release(info, node);
+	/* Unlinked, synced or not: the bucket has room for one more key. */
+	if (rc == 0 || rc == EN_EHASH_DELETE_UNSYNCED)
+		atomic_inc(&ehash_bucket_frees[ehash_bucket_slot(info, index)]);
 	return rc;
 }
 

@@ -1479,6 +1479,12 @@ extern int ExternalHashTableEntryGetStatsAndTS(void *tbl_entry,
 #define EHASH_ADD_BUCKET_FULL	(-2)
 extern int ExternalHashTableAddKey(void *h_HashTbl, uint8_t keySize,
 				struct en_exthash_tbl_entry *tbl_entry);
+/* The slot a key's bucket folds onto, and how many keys have been unlinked
+ * from the buckets of a slot. A caller refused for a full bucket keeps its
+ * slot's count; once the count moves, the bucket may have room. Read it
+ * before the add, so a delete that runs alongside the add is not missed. */
+extern uint32_t ExternalHashTableKeySlot(void *h_HashTbl, uint8_t keySize, uint8_t *key);
+extern uint32_t ExternalHashTableSlotFrees(uint32_t slot);
 /* ExternalHashTableDeleteKey() return contract. 0 means the key was
  * unlinked AND a host-command sync completed, so no ucode walker can
  * still reach the entry -- the caller may free it. -1 means the key

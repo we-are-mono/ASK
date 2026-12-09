@@ -185,8 +185,12 @@ struct cdx_l2_encap {
 /* Insert a direction's classifier entry. A NULL encap derives the L2 framing
  * from the registered interfaces alone; a flow that carries tags, a PPPoE
  * session or a tunnel names them in encap. SUCCESS, -ENOSPC when the key's
- * bucket already chains its most keys, or FAILURE. */
+ * bucket already chains its most keys, or FAILURE. On -ENOSPC the slot that
+ * bucket folds onto is left in cdx_ehash_full_slot (ExternalHashTableKeySlot()),
+ * and that slot's count of unlinked keys as read before the add in
+ * cdx_ehash_full_frees, for the caller to read in the same transaction. */
 int insert_entry_in_classif_table_encap(PCtEntry entry, const struct cdx_l2_encap *encap);
+extern uint32_t cdx_ehash_full_slot, cdx_ehash_full_frees;
 int insert_l2_entry_in_classif_table(PCtEntry entry, const uint8_t *da, const uint8_t *sa,
 				     uint16_t ethertype, const struct cdx_l2_encap *encap);
 int delete_entry_from_classif_table(PCtEntry entry);

@@ -41,6 +41,9 @@ static unsigned sync_failed_lines, sync_recovered_lines;
     __atomic_compare_exchange_n((p), &old_, (n), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
     old_; })
 #define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
+typedef struct { int counter; } atomic_t;
+#define atomic_inc(a) __atomic_add_fetch(&(a)->counter, 1, __ATOMIC_SEQ_CST)
+#define atomic_read(a) __atomic_load_n(&(a)->counter, __ATOMIC_SEQ_CST)
 /* The barrier that makes what a store links visible to the FMan before the
  * store itself, counted: a case checks which operations issue one. */
 static unsigned link_barriers;
@@ -329,7 +332,13 @@ static void check_bucket_cap(void)
     assert(!found(e[i]) && syncs == before);
     for (i = 0; i < EHASH_BUCKET_KEYS_MAX; i++)
         assert(found(e[i]));
+    /* The refused key names its bucket's slot, whose count of unlinked
+     * keys moves with the delete that makes room, and only then. */
+    uint32_t slot = ExternalHashTableKeySlot(&info, KEY, &e[i]->hashentry.key[0]);
+    uint32_t frees = ExternalHashTableSlotFrees(slot);
+    assert(ExternalHashTableKeySlot(&info, KEY, &e[0]->hashentry.key[0]) == slot);
     removed(e[0]);
+    assert(ExternalHashTableSlotFrees(slot) == frees + 1);
     add(e[EHASH_BUCKET_KEYS_MAX]);
     for (i = 1; i <= EHASH_BUCKET_KEYS_MAX; i++)
         removed(e[i]);

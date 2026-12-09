@@ -18,6 +18,7 @@
 #include "dpa_ipsec.h"
 #include "dpa_wifi.h"
 #include "cdx_wg.h"
+#include "control_ipv4.h"
 #include "fm_ehash.h"
 
 static bool ft_observe;
@@ -1061,6 +1062,20 @@ int cdx_ft_add(const struct cdx_ft_rule *rule,
 	return rc;
 }
 EXPORT_SYMBOL_NS_GPL(cdx_ft_add, "ASK_CDX_FLOWTABLE");
+
+void cdx_ft_full_bucket(struct cdx_ft_full *full)
+{
+	cdx_ft_assert_held();
+	full->slot = cdx_ehash_full_slot;
+	full->frees = cdx_ehash_full_frees;
+}
+EXPORT_SYMBOL_NS_GPL(cdx_ft_full_bucket, "ASK_CDX_FLOWTABLE");
+
+bool cdx_ft_full_unchanged(const struct cdx_ft_full *full)
+{
+	return ExternalHashTableSlotFrees(full->slot) == full->frees;
+}
+EXPORT_SYMBOL_NS_GPL(cdx_ft_full_unchanged, "ASK_CDX_FLOWTABLE");
 
 int cdx_ft_l2_add(const struct cdx_ft_l2_rule *rule, struct cdx_ft_hw **result)
 {

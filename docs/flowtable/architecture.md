@@ -349,7 +349,12 @@ refused the same way, before RTNL and counted as a reject, for a direction
 software keeps offering; one nothing offers again goes on to admission, where a
 hardware key its torn-down previous generation still holds is taken back
 first, freeing the slot it takes, and one a live generation holds retires it
-before capacity refuses it (see below).
+before capacity refuses it (see below). A direction whose key's hardware bucket
+was full is held the same way, for a direction software keeps offering: it is
+refused before RTNL while the bucket's slot has had no key unlinked since the
+refusal (a per-slot count the SDK keeps, read before the add), and for at most
+`FT_FULL_HOLD` (ten seconds), so the first offer after a key leaves that bucket
+is asked of the hardware again (A530).
 
 The selected next hop needs a live ARP neighbour whose MAC matches the rewrite.
 PERMANENT, REACHABLE, STALE, DELAY and PROBE are eligible; NOARP, unresolved,
