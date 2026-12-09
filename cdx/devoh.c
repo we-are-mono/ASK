@@ -349,15 +349,16 @@ int get_oh_port_pcd_fqinfo(uint32_t fm_idx, uint32_t handle, uint32_t index,
 
 /* A frame on an offline port's own default or error queue is one no owner
  * took; on a port nothing feeds, the Wi-Fi one, it should not happen at all.
- * Each is reported with its parse result and, for a contiguous frame, its
- * payload, but no more often than the network rate limit allows: a port that
- * does start receiving must not turn every frame into a console dump. The
- * buffer goes back to its pool either way, a scatter-gather frame's table and
- * segments included. */
+ * Each is reported by its descriptor and what the parser made of it, never by
+ * its bytes: they are users' traffic, decrypted on the IPsec port. No more
+ * often than the network rate limit allows, either: a port that does start
+ * receiving must not turn every frame into a console line. The buffer goes
+ * back to its pool either way, a scatter-gather frame's table and segments
+ * included. */
 static void ofport_rx_report(const char *handler, const struct qm_fd *fd,
 			     uint32_t fqid)
 {
-	uint8_t *ptr;
+	const fm_prs_result_t *pr;
 	uint32_t len = fd->length20;
 
 	if (!net_ratelimit())
@@ -367,13 +368,22 @@ static void ofport_rx_report(const char *handler, const struct qm_fd *fd,
 	       (fd->format == qm_fd_sg) ? "SGlist" : "simple");
 	if (!len)
 		return;
-	ptr = (uint8_t *)phys_to_virt(qm_fd_addr(fd));
-	pr_err("Displaying parse result:\n");
-	display_buff_data(ptr, 0x70);
-	if (fd->format != qm_fd_sg) {
-		pr_err("Displaying the packet:\n");
-		display_buff_data(ptr + fd->offset, len);
+	/* The parse result follows the port's private data at the start of
+	 * the first buffer (oh_set_buffer_layout()); only its summary fields,
+	 * not the checksum or fragment field it copies from the frame. A frame
+	 * that starts before its end has no parse result: what lies there is
+	 * the frame. */
+	if (fd->offset < DPA_TX_PRIV_DATA_SIZE + sizeof(fm_prs_result_t)) {
+		pr_err("%s::no parse result before offset %d\n", handler, fd->offset);
+		return;
 	}
+	pr = (const fm_prs_result_t *)((uint8_t *)phys_to_virt(qm_fd_addr(fd)) +
+				       DPA_TX_PRIV_DATA_SIZE);
+	pr_err("%s::parse result: lpid %u, shim %02x, l2 %04x, l3 %04x, l4 %02x, cplan %u, next %04x, eth %u, ip %u, l4 at %u, end %u\n",
+	       handler, pr->lpid, pr->shimr, be16_to_cpu((__force __be16)pr->l2r),
+	       be16_to_cpu((__force __be16)pr->l3r), pr->l4r, pr->cplan,
+	       be16_to_cpu((__force __be16)pr->nxthdr), pr->eth_off, pr->ip_off[0],
+	       pr->l4_off, pr->nxthdr_off);
 }
 
 static enum qman_cb_dqrr_result ofport_rx_defa(struct qman_portal *portal, struct qman_fq *fq,
