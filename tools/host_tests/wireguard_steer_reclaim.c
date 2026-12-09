@@ -165,9 +165,10 @@ static const struct cdx_wg_ops __rcu *cdx_wg_ops = &bound;
 /* What the router's prerouting and input hooks make of a peer's packets:
  * nothing, here; wireguard_rx_hooks.py judges the steers by them. */
 struct cdx_wg_steer;
-static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s)
+static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 {
 	assert(transaction);
+	*why = "";
 	return CDX_WG_OUTER_CLEAR;
 }
 

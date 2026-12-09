@@ -104,10 +104,22 @@ static void spin_unlock_bh(spinlock_t *l) { assert(l->held); l->held = false; bh
 
 /* Logs: what the steers say. */
 static unsigned int warned, held_said;
+static const char *held_why = "";
 static void pr_info(const char *fmt, ...)
 {
-	if (strstr(fmt, " held: "))
-		held_said++;
+	va_list ap;
+
+	if (!strstr(fmt, " held: "))
+		return;
+	held_said++;
+	/* The pair, then the reason. */
+	va_start(ap, fmt);
+	(void)va_arg(ap, const void *);
+	(void)va_arg(ap, unsigned int);
+	(void)va_arg(ap, const void *);
+	(void)va_arg(ap, unsigned int);
+	held_why = va_arg(ap, const char *);
+	va_end(ap);
 }
 static void pr_warn(const char *fmt, ...) { (void)fmt; }
 static void pr_warn_ratelimited(const char *fmt, ...) { warned++; }
@@ -129,6 +141,14 @@ static struct net {
 	unsigned int xt_seq;
 } init_net;
 static unsigned int nf_xt_seq(const struct net *net) { return net->xt_seq; }
+/* Whether an xfrm policy or a blocking default stands in the namespace,
+ * which the kernel's xfrm_flowtable_enabled() answers false for. */
+static bool xfrm_policy_standing;
+static inline bool xfrm_flowtable_enabled(struct net *net)
+{
+	assert(net == &init_net);
+	return !xfrm_policy_standing;
+}
 
 /* Work: the steers' worker, their tick -- armed a second on, or kicked at
  * once -- and the inline tick. */
@@ -169,6 +189,7 @@ static bool mod_delayed_work(int *wq, struct delayed_work *w, unsigned long dela
 struct net_device { int ifindex; bool running; };
 static bool netif_running(const struct net_device *dev) { return dev->running; }
 static const char *netdev_name(const struct net_device *dev) { return "dev"; }
+static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
 
 enum { CDX_WG_FREE, CDX_WG_OPEN, CDX_WG_GONE };
 #define CDX_WG_DEVS 8
@@ -885,6 +906,66 @@ int main(void)
 	cdx_wg_outer_judge_on(ask_pass, judge_now);
 	tick();
 	assert(s->state == CDX_WG_STEER_INSTALLED && judged == used + 1);
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+
+	/* An xfrm policy or a blocking default added while a steer is up: the
+	 * next frame takes the port's own receive, whose socket checks it
+	 * against the inbound policy, and the tick holds the steer, saying why
+	 * once, its entry out so frames stop going by its queue; nothing asks
+	 * the adapter meanwhile. Once none stands, the next tick installs it
+	 * again on the answer standing, and the frames go past. */
+	cdx_wg_outer_forget();
+	judge_rc = 0;
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1);
+	q = s->rxq;
+	assert(frame(q));
+	{
+		const unsigned int said = held_said, was_asks = asks, was_judged = judged,
+				   was_frame_judged = frame_judged, was_kicks = kicks;
+
+		xfrm_policy_standing = true;
+		assert(!frame(q));
+		assert(!frame(q));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && !entries_live && s->kept);
+		assert(held_said == said + 1 && strstr(held_why, "xfrm"));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1);
+		assert(!frame(q));
+		assert(asks == was_asks && judged == was_judged &&
+		       frame_judged == was_frame_judged && kicks == was_kicks);
+		xfrm_policy_standing = false;
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
+		assert(frame(q));
+	}
+	cdx_ft_begin();
+	cdx_wg_steers_drop(NULL);
+	cdx_ft_end();
+
+	/* A tuple first noted while one stands -- an IPsec policy set at boot
+	 * -- is held without being judged, the worker saying why once and the
+	 * tick no more, and installed by the first tick once none does. */
+	cdx_wg_outer_forget();
+	xfrm_policy_standing = true;
+	used = judged;
+	i = asks;
+	held_said = 0;
+	held_why = "";
+	sealed();
+	work();
+	assert(s->state == CDX_WG_STEER_HELD && s->kept && !entries_live);
+	assert(held_said == 1 && strstr(held_why, "xfrm"));
+	tick();
+	assert(s->state == CDX_WG_STEER_HELD && judged == used && asks == i);
+	assert(held_said == 1);
+	xfrm_policy_standing = false;
+	tick();
+	assert(s->state == CDX_WG_STEER_INSTALLED && judged == used + 1 && entries_live == 1);
 	cdx_ft_begin();
 	cdx_wg_steers_drop(NULL);
 	cdx_ft_end();

@@ -50,6 +50,7 @@
 #include <linux/fsl_bman.h>
 #include <net/ip.h>
 #include <net/wg_fastpath.h>
+#include <net/xfrm.h>
 #include <net/netfilter/nf_flow_table.h>
 
 #include "portdefs.h"
@@ -848,7 +849,13 @@ static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie
 
 /* Whether the seal may send a frame with outer header `o` now (struct
  * wg_fastpath_outer), past output and postrouting. Asked of every packet; the
- * template's cookie keeps the slot found for its header. */
+ * template's cookie keeps the slot found for its header. Never while an xfrm
+ * policy or a blocking default stands in the port's namespace
+ * (xfrm_flowtable_enabled(), as the flowtable's raw forward asks): WireGuard's
+ * own send routes each outer packet through the output policy lookup
+ * (ip_route_output_flow() with its socket), which a sealed frame would skip.
+ * Read for every packet, so a policy added under a standing template turns
+ * the next one to the device's transmit. */
 static bool cdx_wg_may_send(const struct wg_fastpath_outer *o,
 			    unsigned long *cookie)
 {
@@ -858,6 +865,8 @@ static bool cdx_wg_may_send(const struct wg_fastpath_outer *o,
 		.sport = o->sport, .dport = o->dport, .mark = o->mark,
 	};
 
+	if (!xfrm_flowtable_enabled(dev_net(o->dev)))
+		return false;
 	return cdx_wg_outer_may(&outer, cookie);
 }
 
@@ -1407,9 +1416,16 @@ static struct net_device *cdx_wg_rxq_dev(const struct cdx_wg_rxq *q)
  * adapter's answer for the peer's packets clears them under the ruleset in
  * force, as the seal asks of its own (the outer hooks section). Every frame,
  * in softirq under RCU; a frame declined for want of an answer asks the
- * adapter for one. */
+ * adapter for one. Never while an xfrm policy or a blocking default stands in
+ * the port's namespace (xfrm_flowtable_enabled(), as the flowtable's raw
+ * forward asks): the socket's receive checks each datagram against the
+ * inbound policy (xfrm4_policy_check() in udp_queue_rcv_one_skb(), ahead of
+ * WireGuard's encap_rcv), which a steered frame would skip. Read for every
+ * frame, so a policy added while a steer is up turns the next one back. */
 static bool cdx_wg_may_receive(struct cdx_wg_rxq *q)
 {
+	if (!xfrm_flowtable_enabled(dev_net(q->port)))
+		return false;
 	return cdx_wg_outer_may(&q->rx, &q->cookie);
 }
 
@@ -2242,17 +2258,32 @@ static bool cdx_wg_steer_owned(const struct cdx_wg_steer *s, struct cdx_wg_dev *
  * path meanwhile -- at line rate, some 20,000 a tenth of a second. Judged here,
  * the steer goes in in the worker's pass, as it did before the hooks were
  * asked. A steer's own ask is no use of the header (the outer hooks section).
+ *
+ * While an xfrm policy or a blocking default stands in the port's namespace,
+ * every steered frame would go to the port's own receive (cdx_wg_may_receive()):
+ * the steer is held as for a hook that could act, without asking the adapter,
+ * and *why says which held it.
+ *
  * Control mutex held, as for the slot's tuple; the judgement walks the
  * rulesets under RCU and does not sleep. */
-static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s)
+static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 {
 	int (*judge)(const struct cdx_wg_outer *o, bool refresh,
 		     struct cdx_wg_ruleset *rs);
 	const struct cdx_wg_outer o = cdx_wg_steer_outer(s);
 	struct cdx_wg_ruleset now, rs;
 	unsigned long judged, walked;
+	bool no_policy;
 	int i, r, rc = 0;
 
+	rcu_read_lock();
+	no_policy = xfrm_flowtable_enabled(dev_net(o.port));
+	rcu_read_unlock();
+	if (!no_policy) {
+		*why = "an xfrm policy or blocking default is set";
+		return CDX_WG_OUTER_HELD;
+	}
+	*why = "the router's prerouting or input hooks could act on the peer's packets";
 	cdx_wg_ruleset_read(&now);
 	/* A claim writes the slot, as a frame's does in softirq. */
 	local_bh_disable();
@@ -2302,6 +2333,14 @@ static void cdx_wg_steer_failed(struct cdx_wg_steer *s, int rc)
 	smp_store_release(&s->state, CDX_WG_STEER_FAILED);
 }
 
+/* Slot `s` held for `why` (cdx_wg_steer_hooks()): said once, as it enters
+ * CDX_WG_STEER_HELD, by the worker or the tick, whichever holds it. */
+static void cdx_wg_steer_say_held(const struct cdx_wg_steer *s, const char *why)
+{
+	pr_info("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u held: %s\n",
+		&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport), why);
+}
+
 /* Slot `s` just installed: say when its peer's packets took the miss path long
  * enough to matter for want of the steer -- not because the router's own
  * hooks held it (A456). Control mutex held. */
@@ -2343,6 +2382,7 @@ static void cdx_wg_steer_tick_fn(struct work_struct *work)
 		unsigned int st = smp_load_acquire(&s->state);
 		struct cdx_wg_dev *w;
 		struct cdx_wg_rxq *q;
+		const char *why;
 		u32 gen = 0;
 		int rc, hooks;
 
@@ -2371,15 +2411,15 @@ static void cdx_wg_steer_tick_fn(struct work_struct *work)
 			continue;
 		}
 		held = true;
-		hooks = cdx_wg_steer_hooks(s);
+		hooks = cdx_wg_steer_hooks(s, &why);
 		if (hooks == CDX_WG_OUTER_HELD) {
-			/* A rule that could act on the peer's packets: no
-			 * steer while it stands. An installed one's frames went
-			 * to the port's own receive since the commit. */
+			/* A rule that could act on the peer's packets, or an
+			 * xfrm policy: no steer while it stands. An installed
+			 * one's frames have gone to the port's own receive
+			 * since it appeared. */
 			s->kept = true;
 			if (st != CDX_WG_STEER_HELD) {
-				pr_info("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u held: the router's prerouting or input hooks could act on the peer's packets\n",
-					&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport));
+				cdx_wg_steer_say_held(s, why);
 				cdx_wg_steer_hold(s);
 			}
 			continue;
@@ -2428,6 +2468,7 @@ static void cdx_wg_steer_work_fn(struct work_struct *work)
 	for (i = 0; i < CDX_WG_STEERS; i++) {
 		struct cdx_wg_steer *s = &cdx_wg_steers[i];
 		struct cdx_wg_dev *w;
+		const char *why;
 		u32 gen;
 		int rc;
 
@@ -2462,11 +2503,12 @@ static void cdx_wg_steer_work_fn(struct work_struct *work)
 		 * question judging a tuple just noted here and now. With an
 		 * answer that holds it, or none to be had, the tuple waits,
 		 * HELD, for the tick. */
-		switch (cdx_wg_steer_hooks(s)) {
+		switch (cdx_wg_steer_hooks(s, &why)) {
 		case CDX_WG_OUTER_CLEAR:
 			break;
 		case CDX_WG_OUTER_HELD:
 			s->kept = true;
+			cdx_wg_steer_say_held(s, why);
 			fallthrough;
 		default:
 			cdx_wg_steer_hold(s);
