@@ -98,7 +98,7 @@ static int __init bman_debugfs_module_init(void)
 		goto _return;
 	}
 	d = debugfs_create_file("query_bp_state",
-		S_IRUGO,
+		0400,
 		dfs_root,
 		NULL,
 		&query_bp_state_fops);
