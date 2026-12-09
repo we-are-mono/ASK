@@ -556,7 +556,7 @@ static bool HasFmPcdOfNode(struct device_node *fm_node,
 
 static t_LnxWrpFmDev * ReadFmDevTreeNode (struct platform_device *of_dev)
 {
-    t_LnxWrpFmDev       *p_LnxWrpFmDev;
+    t_LnxWrpFmDev       *p_LnxWrpFmDev = NULL;
     struct device_node  *fm_node, *dev_node;
     struct of_device_id ids[OF_DEV_ID_NUM];
     struct resource     res;
@@ -571,21 +571,21 @@ static t_LnxWrpFmDev * ReadFmDevTreeNode (struct platform_device *of_dev)
     uint32_prop = (uint32_t *)of_get_property(fm_node, "cell-index", &lenp);
     if (unlikely(uint32_prop == NULL)) {
         REPORT_ERROR(MAJOR, E_INVALID_VALUE, ("of_get_property(%s, cell-index) failed", fm_node->full_name));
-        return NULL;
+        goto put;
     }
     tmp_prop = be32_to_cpu(*uint32_prop);
 
     if (WARN_ON(lenp != sizeof(uint32_t)))
-        return NULL;
+        goto put;
 
     if (tmp_prop > INTG_MAX_NUM_OF_FM) {
         REPORT_ERROR(MAJOR, E_INVALID_VALUE, ("fm id!"));
-        return NULL;
+        goto put;
     }
     p_LnxWrpFmDev = CreateFmDev(tmp_prop);
     if (!p_LnxWrpFmDev) {
         REPORT_ERROR(MAJOR, E_NULL_POINTER, NO_MSG);
-        return NULL;
+        goto put;
     }
     p_LnxWrpFmDev->dev = &of_dev->dev;
     p_LnxWrpFmDev->id = tmp_prop;
@@ -594,8 +594,7 @@ static t_LnxWrpFmDev * ReadFmDevTreeNode (struct platform_device *of_dev)
     p_LnxWrpFmDev->irq = of_irq_to_resource(fm_node, 0, NULL);
     if (unlikely(p_LnxWrpFmDev->irq == /*NO_IRQ*/0)) {
         REPORT_ERROR(MAJOR, E_INVALID_VALUE, ("of_irq_to_resource() = %d", NO_IRQ));
-        DestroyFmDev(p_LnxWrpFmDev);
-        return NULL;
+        goto destroy;
     }
 
     /* Get the FM error interrupt */
@@ -603,16 +602,14 @@ static t_LnxWrpFmDev * ReadFmDevTreeNode (struct platform_device *of_dev)
 
     if (unlikely(p_LnxWrpFmDev->err_irq == /*NO_IRQ*/0)) {
         REPORT_ERROR(MAJOR, E_INVALID_VALUE, ("of_irq_to_resource() = %d", NO_IRQ));
-        DestroyFmDev(p_LnxWrpFmDev);
-        return NULL;
+        goto destroy;
     }
 
     /* Get the FM address */
     _errno = of_address_to_resource(fm_node, 0, &res);
     if (unlikely(_errno < 0)) {
         REPORT_ERROR(MAJOR, E_INVALID_VALUE, ("of_address_to_resource() = %d", _errno));
-        DestroyFmDev(p_LnxWrpFmDev);
-        return NULL;
+        goto destroy;
     }
 
 
@@ -624,36 +621,32 @@ static t_LnxWrpFmDev * ReadFmDevTreeNode (struct platform_device *of_dev)
     if (IS_ERR(clk)) {
         dev_err(&of_dev->dev, "%s: Failed to get FM clock structure\n",
                 __func__);
-        of_node_put(fm_node);
-        DestroyFmDev(p_LnxWrpFmDev);
-        return NULL;
+        goto destroy;
     }
 
     clk_rate = clk_get_rate(clk);
     if (!clk_rate) {
         dev_err(&of_dev->dev, "%s: Failed to determine FM clock rate\n",
                 __func__);
-        of_node_put(fm_node);
-        DestroyFmDev(p_LnxWrpFmDev);
-        return NULL;
+        goto destroy;
     }
 
     p_LnxWrpFmDev->fmDevSettings.param.fmClkFreq = DIV_ROUND_UP(clk_rate, 1000000); /* In MHz, rounded */
     /* Get the MURAM base address and size */
     memset(ids, 0, sizeof(ids));
     if (WARN_ON(strlen("muram") >= sizeof(ids[0].name)))
-        return NULL;
+        goto destroy;
     strcpy(ids[0].name, "muram");
     if (WARN_ON(strlen("fsl,fman-muram") >= sizeof(ids[0].compatible)))
-        return NULL;
+        goto destroy;
     strcpy(ids[0].compatible, "fsl,fman-muram");
     for_each_child_of_node(fm_node, dev_node) {
         if (likely(of_match_node(ids, dev_node) != NULL)) {
             _errno = of_address_to_resource(dev_node, 0, &res);
             if (unlikely(_errno < 0)) {
                 REPORT_ERROR(MAJOR, E_INVALID_VALUE, ("of_address_to_resource() = %d", _errno));
-                DestroyFmDev(p_LnxWrpFmDev);
-                return NULL;
+                of_node_put(dev_node);
+                goto destroy;
             }
 
             p_LnxWrpFmDev->fmMuramBaseAddr = 0;
@@ -669,8 +662,8 @@ static t_LnxWrpFmDev * ReadFmDevTreeNode (struct platform_device *of_dev)
             _errno = of_address_to_resource(dev_node, 0, &res);
             if (unlikely(_errno < 0)) {
                 REPORT_ERROR(MAJOR, E_INVALID_VALUE, ("of_address_to_resource() = %d", _errno));
-                DestroyFmDev(p_LnxWrpFmDev);
-                return NULL;
+                of_node_put(dev_node);
+                goto destroy;
             }
             p_LnxWrpFmDev->fmVspBaseAddr = 0;
             p_LnxWrpFmDev->fmVspPhysBaseAddr = res.start;
@@ -709,6 +702,12 @@ static t_LnxWrpFmDev * ReadFmDevTreeNode (struct platform_device *of_dev)
     p_LnxWrpFmDev->active = TRUE;
 
     return p_LnxWrpFmDev;
+
+destroy:
+    DestroyFmDev(p_LnxWrpFmDev);
+put:
+    of_node_put(fm_node);
+    return NULL;
 }
 
 struct device_node *GetFmAdvArgsDevTreeNode (uint8_t fmIndx)
@@ -724,13 +723,17 @@ struct device_node *GetFmAdvArgsDevTreeNode (uint8_t fmIndx)
             REPORT_ERROR(MAJOR, E_INVALID_VALUE,
                          ("of_get_property(%s, cell-index) failed",
                           dev_node->full_name));
+            of_node_put(dev_node);
             return NULL;
         }
         tmp_prop = be32_to_cpu(*uint32_prop);
-        if (WARN_ON(lenp != sizeof(uint32_t)))
+        if (WARN_ON(lenp != sizeof(uint32_t))) {
+            of_node_put(dev_node);
             return NULL;
+        }
         if (tmp_prop > INTG_MAX_NUM_OF_FM) {
             REPORT_ERROR(MAJOR, E_INVALID_VALUE, ("fm id!"));
+            of_node_put(dev_node);
             return NULL;
         }
         if (fmIndx == tmp_prop)
@@ -1302,18 +1305,21 @@ void fm_port_get_buff_layout_ext_params(struct fm_port *port, struct fm_port_par
     port_node = GetFmPortAdvArgsDevTreeNode(fm_node,
                                             p_LnxWrpFmPortDev->settings.param.portType,
                                             p_LnxWrpFmPortDev->settings.param.portId);
-    if (!port_node) /* no advance parameters for FMan-Port */
+    if (!port_node) { /* no advance parameters for FMan-Port */
+        of_node_put(fm_node);
         return;
+    }
 
     uint32_prop = (uint32_t *)of_get_property(port_node, "buffer-layout", &lenp);
     if (uint32_prop) {
        if (WARN_ON(lenp != sizeof(uint32_t)*2))
-            return;
+            goto put;
 
         params->manip_extra_space = (uint8_t)be32_to_cpu(uint32_prop[0]);
         params->data_align        = (uint16_t)be32_to_cpu(uint32_prop[1]);
     }
 
+put:
     of_node_put(port_node);
     of_node_put(fm_node);
 }
