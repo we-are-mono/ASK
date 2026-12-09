@@ -52,12 +52,14 @@ The monitor gives up on a wedge within 45 seconds: its holder's 30 s, up to 5 s
 until a probe sees it, and two more misses 5 s apart.
 
 One holder keeping RTNL 30 seconds still fails, by design: it is what a wedge
-looks like. An unprivileged user can still cause one -- a dying namespace's
-devices are unregistered under a single RTNL hold -- and one held through three
-probes, some 40 seconds, costs a reset and a recovery attempt. Where nothing
-needs them, consumers can disable unprivileged user namespaces
-(`user.max_user_namespaces=0`, which stops root's too, or a kernel without
-`CONFIG_USER_NS`) (A496). A request left unanswered
+looks like. With unprivileged user namespaces enabled, any local user can hold
+RTNL that long: a dying namespace's devices are unregistered under a single
+RTNL hold. One held through three probes, some 40 seconds, trips the health
+probe, resets the board and spends a recovery attempt; done again after each
+boot, it spends the whole budget and leaves hardware offload off. Deployments
+that do not need unprivileged user namespaces should set
+`user.max_user_namespaces=0` (which stops root's too), or build the kernel
+without `CONFIG_USER_NS` (A496). A request left unanswered
 while no holder keeps RTNL -- its waiter stopped, or stalled outside RTNL --
 keeps the probe at 75: no miss, and no proof to clear the budget or refund an
 attempt on.
