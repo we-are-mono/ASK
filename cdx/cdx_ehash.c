@@ -3794,7 +3794,10 @@ int cdx_init_frag_module(void)
 
 #define PROC_FRAG_DIR "ucode_frag"
 
-static struct proc_dir_entry *frag_proc_dir, *stats_file, *alloc_free_test_file;
+static struct proc_dir_entry *frag_proc_dir, *stats_file;
+#ifdef CDX_DEBUG_FLOWTABLE
+static struct proc_dir_entry *alloc_free_test_file;
+#endif
 
 static int frag_stats_show(struct seq_file *m, void *v)
 {
@@ -3830,6 +3833,7 @@ static const struct proc_ops frag_stats_fp = {
 	.proc_release	= single_release,
 };
 
+#ifdef CDX_DEBUG_FLOWTABLE
 static int buff_alloc_test_show(struct seq_file *m, void *v)
 {
 	int ii, acquired = 0;
@@ -3875,13 +3879,16 @@ static const struct proc_ops buf_alloc_test_fp = {
 	.proc_lseek	= seq_lseek,
 	.proc_release	= single_release,
 };
+#endif
 
 static void cdx_deinit_frag_procfs(void)
 {
 	proc_remove(frag_proc_dir);
 	frag_proc_dir = NULL;
 	stats_file = NULL;
+#ifdef CDX_DEBUG_FLOWTABLE
 	alloc_free_test_file = NULL;
+#endif
 }
 
 int cdx_init_frag_procfs(void)
@@ -3900,6 +3907,7 @@ int cdx_init_frag_procfs(void)
 		goto err_remove;
 	}
 
+#ifdef CDX_DEBUG_FLOWTABLE
 	/* Exercises 128 bman acquire/release cycles per read - root only */
 	alloc_free_test_file = proc_create("test_alloc_buf_n_free", 0400, frag_proc_dir, &buf_alloc_test_fp);
 	if (!alloc_free_test_file)
@@ -3907,6 +3915,7 @@ int cdx_init_frag_procfs(void)
 		DPA_INFO("%s(%d) proc_create failed\n",__func__,__LINE__);
 		goto err_remove;
 	}
+#endif
 
 	return 0;
 

@@ -393,7 +393,7 @@ CDX owns a few procfs files of its own. None of them is offload state.
 | `/proc/cdx_pcd_schemes` | KeyGen scheme hit counts | keep; a later cleanup could move CDX's files under a `/proc/cdx/` directory of their own |
 | `/proc/fqid_stats/{tx,rx,pcd,sa}/…` | per-frame-queue QMan dumps, from NXP | keep; the IPsec tests address `sa/<in_sa>` |
 | `/proc/ucode_frag/stats` | microcode fragmentation counters | keep |
-| `/proc/ucode_frag/test_alloc_buf_n_free` | a test hook that runs 128 BMan acquire/release cycles per read, **built into production** | remove from production builds, or gate it like the other hooks |
+| `/proc/ucode_frag/test_alloc_buf_n_free` | test-image hook (`CDX_DEBUG_FLOWTABLE`) that runs 128 BMan acquire/release cycles per read | keep in the test image only |
 | `/proc/cdx/last_freed_key`, `/proc/cdx_split_key_fail`, `/proc/cdx_mc_hcsync_fail` | test-image hooks (`CDX_DEBUG_*`) | candidates for debugfs, where fault injection belongs |
 
 ## Known gaps this layout does not close
