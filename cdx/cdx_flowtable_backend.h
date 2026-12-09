@@ -479,12 +479,15 @@ static inline void cdx_ft_wg_mac(const struct net_device *dev, u8 *mac)
 	mac[5] = dev->ifindex;
 }
 
-/* The full bucket that refused an add with -ENOSPC: the slot its bucket folds
- * onto and that slot's count of unlinked keys as read before the add
- * (ExternalHashTableKeySlot(), fm_ehash.h). The count moving says the bucket may have room again. */
+/* The full bucket that refused an add with -ENOSPC: its table, its index and
+ * its count of unlinked keys as read before the add
+ * (ExternalHashTableKeyBucket(), fm_ehash.h). The count moving says a key has
+ * left that bucket and it may have room again. The table is compared and read,
+ * never owned: CDX deletes its tables only when it unloads, after this module. */
 struct cdx_ft_full {
-	u32 slot;
+	void *table;
 	u32 frees;
+	u16 bucket;
 };
 
 /* Process-context transactions serialize adapter state with CDX hardware
@@ -644,9 +647,9 @@ int cdx_ft_add(const struct cdx_ft_rule *rule,
 	       const struct cdx_ft_stats_binding *stats,
 	       struct cdx_ft_hw **result);
 /* After cdx_ft_add() returned -ENOSPC, in the same transaction:
- * cdx_ft_full_bucket() records the refusing bucket's slot and its count;
+ * cdx_ft_full_bucket() records the refusing bucket and its count;
  * cdx_ft_full_unchanged() is true while no key has been unlinked from that
- * slot since. */
+ * bucket since. */
 void cdx_ft_full_bucket(struct cdx_ft_full *full);
 bool cdx_ft_full_unchanged(const struct cdx_ft_full *full);
 

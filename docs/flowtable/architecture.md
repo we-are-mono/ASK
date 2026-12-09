@@ -351,10 +351,22 @@ hardware key its torn-down previous generation still holds is taken back
 first, freeing the slot it takes, and one a live generation holds retires it
 before capacity refuses it (see below). A direction whose key's hardware bucket
 was full is held the same way, for a direction software keeps offering: it is
-refused before RTNL while the bucket's slot has had no key unlinked since the
-refusal (a per-slot count the SDK keeps, read before the add), and for at most
-`FT_FULL_HOLD` (ten seconds), so the first offer after a key leaves that bucket
-is asked of the hardware again (A530).
+refused before RTNL while that bucket has had no key unlinked since the
+refusal (a count the SDK keeps per bucket, beside its lock, read before the
+add), and for at most `FT_FULL_HOLD` (ten seconds), so the first offer after a
+key leaves that bucket is asked of the hardware again, and a delete from any
+other bucket releases nothing. The record is keyed on the generation's handle
+and direction, and a direction's key cannot move within its generation: the
+offer's ingress port and every field of the key come from the flow's tuple,
+written once when the flow is created. A station moving to another port of a
+bridge VLAN (`br-lan.N`), or a tunnel's underlay hop changing, is a new key only
+in a new generation: until something retires this one (the dependency watch on
+a direction it has installed, or the flow ending), what it offers is still the
+key the bucket refused, so recording the ingress port would only compare it
+with itself. The hold is also answered only while the offer's borrowed routes
+are current; a change only the walk finds, such as a PPPoE redial that keeps
+the unit's routes, waits for the hold to run out, `FT_FULL_HOLD` at most
+(A530).
 
 The selected next hop needs a live ARP neighbour whose MAC matches the rewrite.
 PERMANENT, REACHABLE, STALE, DELAY and PROBE are eligible; NOARP, unresolved,

@@ -15,6 +15,8 @@
 typedef struct { unsigned magic; } spinlock_t;
 #define SPINLOCK_READY 0x5a5au
 #define spin_lock_init(lock) ((lock)->magic = SPINLOCK_READY)
+/* A bucket's count of unlinked keys. */
+typedef struct { int counter; } atomic_t;
 #include "ehash_layout.h"
 static unsigned allocations, calls, fail_call, frees, reported, sleeps;
 #undef REPORT_ERROR
@@ -99,11 +101,12 @@ static struct en_exthash_info *create(uint16_t mask)
     return ExternalHashTableSet(&pcd, &params);
 }
 
-/* Every bucket lock initialised and every bucket empty. */
+/* Every bucket lock initialised, every bucket's count zero and every bucket
+ * empty. */
 static void check_ready(const struct en_exthash_info *info)
 {
     for (uint32_t i = 0; i <= info->hashmask; i++)
-        assert(info->bucket_lock[i].magic == SPINLOCK_READY);
+        assert(info->bucket_lock[i].magic == SPINLOCK_READY && !info->bucket_frees[i].counter);
     for (uint32_t i = 0; i < info->tablesize; i++)
         assert(!((const uint8_t *)info->table_base)[i]);
 }
@@ -113,8 +116,9 @@ int main(void)
     struct en_exthash_info *info;
     unsigned needed;
 
-    /* The table, one array of bucket locks, its buckets and its spare: a
-     * zeroed node, as ExternalHashTableAllocCumulativeEntry() hands out. */
+    /* The table, one array of bucket locks, one of bucket counts, its buckets
+     * and its spare: a zeroed node, as ExternalHashTableAllocCumulativeEntry()
+     * hands out. */
     info = create(1);
     assert(info && !reported && info->hashmask == 1 && info->tablesize == 2 * sizeof(struct en_exthash_bucket));
     assert(info->spare && sleeps == 1);
@@ -122,7 +126,7 @@ int main(void)
         assert(!((uint8_t *)info->spare)[i]);
     check_ready(info);
     needed = calls;
-    assert(allocations == needed && needed == 4);
+    assert(allocations == needed && needed == 5);
     FreeEnEhashInfo(info);
     assert(!allocations);
 

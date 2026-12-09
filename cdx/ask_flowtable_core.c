@@ -393,6 +393,17 @@ static void ft_tc_held_forget(const struct nf_flow_offload_handle *handle)
  * asked of the hardware again. One nothing offers again goes on to
  * admission, as it does past a full table: a refusal there is never retried.
  *
+ * Keyed before the parse, on the handle and direction alone, because the key
+ * the bucket refused cannot move under them: an offer's ingress port
+ * (nf_ingress_ifindex, the rule's meta key) and the rest of its key come from
+ * the flow's tuple, written once when the flow is made (ft_offer_installed()
+ * relies on the same). A station moving to another port of a bridge VLAN, or
+ * a tunnel's underlay hop changing, is a new key only in a new generation:
+ * until something retires this one (the dependency watch on a direction it
+ * has installed, or the flow ending), what it offers is still the key the
+ * bucket refused, so recording the ingress port here would only compare it
+ * with itself.
+ *
  * A record goes when it is found released, when Linux tears the generation
  * down, or after FT_FULL_HELD further refusals, oldest first. A stale record
  * -- its generation gone without a deletion reaching here, its handle's
@@ -3911,10 +3922,15 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 			 * live generation holds retires it before capacity
 			 * refuses it. */
 			rc = ask_refuse(-ENOSPC);
-		} else if (!entry && ft_software_reoffers(cls) && ft_full_held(cls)) {
+		} else if (!entry && ft_software_reoffers(cls) && ft_full_held(cls) &&
+			   ft_offer_routes_current(cls)) {
 			/* Its key's bucket was full and has lost no key since:
 			 * refused again as it was then, without RTNL or the
-			 * walk (ft_full_note()). */
+			 * walk (ft_full_note()) -- while its borrowed routes are
+			 * current, as an installed direction is held to them.
+			 * What only the walk finds, such as a PPPoE redial that
+			 * keeps the unit's routes (ft_session_current()), waits
+			 * for the hold to run out, FT_FULL_HOLD at most. */
 			rc = ask_refuse(-ENOSPC);
 		} else if (binding->parked) {
 			/* Declined without touching the flow: its handle stays

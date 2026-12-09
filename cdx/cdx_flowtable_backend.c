@@ -1066,14 +1066,17 @@ EXPORT_SYMBOL_NS_GPL(cdx_ft_add, "ASK_CDX_FLOWTABLE");
 void cdx_ft_full_bucket(struct cdx_ft_full *full)
 {
 	cdx_ft_assert_held();
-	full->slot = cdx_ehash_full_slot;
-	full->frees = cdx_ehash_full_frees;
+	full->table = cdx_ehash_full.table;
+	full->frees = cdx_ehash_full.frees;
+	full->bucket = cdx_ehash_full.bucket;
 }
 EXPORT_SYMBOL_NS_GPL(cdx_ft_full_bucket, "ASK_CDX_FLOWTABLE");
 
 bool cdx_ft_full_unchanged(const struct cdx_ft_full *full)
 {
-	return ExternalHashTableSlotFrees(full->slot) == full->frees;
+	/* No table: nothing recorded a full bucket, so nothing is held. */
+	return full->table &&
+	       ExternalHashTableBucketFrees(full->table, full->bucket) == full->frees;
 }
 EXPORT_SYMBOL_NS_GPL(cdx_ft_full_unchanged, "ASK_CDX_FLOWTABLE");
 

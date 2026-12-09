@@ -33,10 +33,8 @@ def test_ehash_cumulative(tmp_path):
         + re.search(r"^#define\s+EHASH_DELETE_NEEDS_NODE\s.*$", pcd, re.M).group() + "\n"
         + re.search(r"^#define\s+EHASH_CHAIN_MAX\s.*$", pcd, re.M).group() + "\n"
         + re.search(r"^#define\s+EHASH_BUCKET_KEYS_MAX\s.*$", pcd, re.M).group() + "\n"
-        # The buckets' counts of unlinked keys, as declared.
-        + pcd[pcd.index("#define EHASH_BUCKET_FREE_SLOTS"):pcd.index("static uint32_t ehash_bucket_slot(")]
         + "".join(function(pcd, name) for name in (
-            "ehash_bucket_slot", "ExternalHashTableKeySlot", "ExternalHashTableSlotFrees",
+            "ExternalHashTableKeyBucket", "ExternalHashTableBucketFrees",
             "find_entry_in_bucket", "ehash_bucket_keys", "ehash_node_entry",
             "ExternalHashTableAllocCumulativeEntry",
             "ExternalHashTableCumulativeEntryFree", "ehash_node_take_spare", "ehash_node_alloc",
