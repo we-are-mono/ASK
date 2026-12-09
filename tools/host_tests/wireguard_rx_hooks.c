@@ -179,8 +179,18 @@ static bool mod_delayed_work(int *wq, struct delayed_work *w, unsigned long dela
 }
 
 /* Devices and registrations. */
-struct net_device { int ifindex; bool running; };
+struct net_device { int ifindex; bool running; int l3mdev_master; };
 static bool netif_running(const struct net_device *dev) { return dev->running; }
+/* The index of the l3mdev (VRF) master `dev` is enslaved to, 0 with none,
+ * and whether it is enslaved to one. */
+static int l3mdev_master_ifindex(struct net_device *dev)
+{
+	return dev->l3mdev_master;
+}
+static bool netif_is_l3_slave(const struct net_device *dev)
+{
+	return dev->l3mdev_master != 0;
+}
 static const char *netdev_name(const struct net_device *dev) { return "dev"; }
 static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
 
@@ -338,7 +348,10 @@ static int cdx_ehash_steer_del(struct hw_ct *ct)
 
 /* ---- the adapter, the seal, the steer queue ------------------------------- */
 
-static struct net_device wg0 = { 7, true }, wan = { 2, true };
+static struct net_device wg0 = { .ifindex = 7, .running = true },
+			 wan = { .ifindex = 2, .running = true };
+/* A VRF the port may be enslaved to. */
+#define VRF_WAN	9
 static struct nf_hook_entries list_a, list_b;
 #define ROUTER	0x0100a8c0
 
@@ -1003,6 +1016,43 @@ int main(void)
 		answer(slot, true);
 		tick();
 		assert(s->state == CDX_WG_STEER_INSTALLED && held_said == said + 3);
+	}
+
+	/* A port enslaved to a VRF: Linux runs the peer's packets past hooks
+	 * with the master as their device and delivers them to a socket only
+	 * as the VRF allows, none of which the fast path follows. A policy
+	 * for the VRF's device leaves a port outside it alone; once the port
+	 * is enslaved, with nothing else changed, the next frame takes the
+	 * port's own receive and the tick holds the steer, saying why once,
+	 * neither asking the adapter nor looking policy up; released, the
+	 * steer goes in again and the frames go past. */
+	{
+		const unsigned int said = held_said, was_asks = asks, was_judged = judged,
+				   was_frame_judged = frame_judged;
+		const struct flowi4 *f = &xfrm_model.last[XFRM_POLICY_IN];
+		unsigned int looked;
+		int vrf_block;
+
+		vrf_block = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_IN, .ifindex = VRF_WAN, .transform = true });
+		assert(frame(q) && f->flowi4_oif == LOOPBACK_IFINDEX);
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1);
+		xfrm_model_del(vrf_block);
+		wan.l3mdev_master = VRF_WAN;
+		looked = xfrm_model.lookups[XFRM_POLICY_IN];
+		assert(!frame(q) && !frame(q));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && !entries_live);
+		assert(held_said == said + 1 && strstr(held_why, "VRF"));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1 && !frame(q));
+		assert(xfrm_model.lookups[XFRM_POLICY_IN] == looked && asks == was_asks &&
+		       judged == was_judged && frame_judged == was_frame_judged);
+		wan.l3mdev_master = 0;
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
+		assert(frame(q));
 	}
 	cdx_ft_begin();
 	cdx_wg_steers_drop(NULL);
