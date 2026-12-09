@@ -367,8 +367,10 @@ static void qman_get_ip_revision(struct device_node *dn)
 			pr_warn("Revision=0x%04x, but portal '%s' has"
 							" 0x%04x\n",
 			qman_ip_rev, dn->full_name, ip_rev);
-		if (qman_ip_rev == ip_rev)
+		if (qman_ip_rev == ip_rev) {
+			of_node_put(dn);
 			break;
+		}
 	}
 }
 
@@ -641,8 +643,10 @@ __init int qman_init(void)
 	 * are initialised.) */
 	for_each_compatible_node(dn, NULL, "fsl,pool-channel-range") {
 		ret = fsl_pool_channel_range_sdqcr(dn);
-		if (ret)
+		if (ret) {
+			of_node_put(dn);
 			return ret;
+		}
 	}
 
 	memset(affine_portals, 0, sizeof(void *) * num_possible_cpus());
@@ -767,28 +771,36 @@ __init int qman_resource_init(void)
 	/* Initialise FQID allocation ranges */
 	for_each_compatible_node(dn, NULL, "fsl,fqid-range") {
 		ret = fsl_fqid_range_init(dn);
-		if (ret)
+		if (ret) {
+			of_node_put(dn);
 			return ret;
+		}
 	}
 	/* Initialise CGRID allocation ranges */
 	for_each_compatible_node(dn, NULL, "fsl,cgrid-range") {
 		ret = fsl_cgrid_range_init(dn);
-		if (ret)
+		if (ret) {
+			of_node_put(dn);
 			return ret;
+		}
 	}
 	/* Parse pool channels into the allocator. (Must happen after portals
 	 * are initialised.) */
 	for_each_compatible_node(dn, NULL, "fsl,pool-channel-range") {
 		ret = fsl_pool_channel_range_init(dn);
-		if (ret)
+		if (ret) {
+			of_node_put(dn);
 			return ret;
+		}
 	}
 
 	/* Parse CEETM */
 	for_each_compatible_node(dn, NULL, "fsl,qman-ceetm") {
 		ret = fsl_ceetm_init(dn);
-		if (ret)
+		if (ret) {
+			of_node_put(dn);
 			return ret;
+		}
 	}
 	return 0;
 }

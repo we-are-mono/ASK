@@ -520,11 +520,14 @@ struct device_node *GetFmPortAdvArgsDevTreeNode(struct device_node *fm_node,
             REPORT_ERROR(MAJOR, E_INVALID_VALUE,
                          ("of_get_property(%s, cell-index) failed",
                           port_node->full_name));
+            of_node_put(port_node);
             return NULL;
         }
         tmp_prop = be32_to_cpu(*uint32_prop);
-        if (WARN_ON(lenp != sizeof(uint32_t)))
+        if (WARN_ON(lenp != sizeof(uint32_t))) {
+            of_node_put(port_node);
             return NULL;
+        }
     	if ((portId == tmp_prop) &&
     	    (of_device_is_compatible(port_node, portTypeString))) {
             return port_node;
@@ -550,8 +553,10 @@ static t_Error CheckNConfigFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
     port_node = GetFmPortAdvArgsDevTreeNode(fm_node,
                                             p_LnxWrpFmPortDev->settings.param.portType,
                                             p_LnxWrpFmPortDev->settings.param.portId);
-    if (!port_node) /* no advance parameters for FMan-Port */
+    if (!port_node) { /* no advance parameters for FMan-Port */
+        of_node_put(fm_node);
         return E_OK;
+    }
 
     uint32_prop = (uint32_t *)of_get_property(port_node, "num-tnums", &lenp);
     if (uint32_prop) {
@@ -622,8 +627,10 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
     port_node = GetFmPortAdvArgsDevTreeNode(fm_node,
                                             p_LnxWrpFmPortDev->settings.param.portType,
                                             p_LnxWrpFmPortDev->settings.param.portId);
-    if (!port_node) /* no advance parameters for FMan-Port */
+    if (!port_node) { /* no advance parameters for FMan-Port */
+        of_node_put(fm_node);
         return E_OK;
+    }
 
     uint32_prop = (uint32_t *)of_get_property(port_node, "vsp-window", &lenp);
     if (uint32_prop) {
@@ -641,7 +648,7 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
             (p_LnxWrpFmPortDev->settings.param.portType == e_FM_PORT_TYPE_TX_10G) ||
             ((p_LnxWrpFmPortDev->settings.param.portType == e_FM_PORT_TYPE_OH_OFFLINE_PARSING) &&
              p_LnxWrpFmPortDev->settings.frag_enabled))
-            return E_OK;
+            goto put;
 
         memset(&portVSPAllocParams, 0, sizeof(portVSPAllocParams));
         memset(&fmVspParams, 0, sizeof(fmVspParams));
@@ -682,7 +689,7 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
         /* We're initializing only the default VSP that are being used by the Linux-Ethernet-driver */
         if ((p_LnxWrpFmPortDev->settings.param.portType == e_FM_PORT_TYPE_OH_OFFLINE_PARSING) &&
             !p_LnxWrpFmPortDev->opExtPools.numOfPoolsUsed)
-            return E_OK;
+            goto put;
 
         p_LnxWrpFmPortDev->h_DfltVsp = FM_VSP_Config(&fmVspParams);
         if (!p_LnxWrpFmPortDev->h_DfltVsp)
@@ -705,6 +712,7 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
             RETURN_ERROR(MINOR, err, NO_MSG);
     }
 
+put:
     of_node_put(port_node);
     of_node_put(fm_node);
 
