@@ -640,6 +640,10 @@ struct en_exthash_info {
 	uint32_t flags;
 	void *table_base;	//base of table in DDR
 	spinlock_t *bucket_lock;	//one spin lock per bucket, in one array
+	/* Keys unlinked from each bucket, one count per bucket beside its
+	 * lock (ExternalHashTableBucketFrees()). Atomic: a delete counts its
+	 * key after dropping the bucket lock. */
+	atomic_t *bucket_frees;
 	void *h_Ad;		//handle to muRam holding AD
 	unsigned int tree_owners;
 	struct en_exthash_node node; //ccnode
@@ -1479,12 +1483,12 @@ extern int ExternalHashTableEntryGetStatsAndTS(void *tbl_entry,
 #define EHASH_ADD_BUCKET_FULL	(-2)
 extern int ExternalHashTableAddKey(void *h_HashTbl, uint8_t keySize,
 				struct en_exthash_tbl_entry *tbl_entry);
-/* The slot a key's bucket folds onto, and how many keys have been unlinked
- * from the buckets of a slot. A caller refused for a full bucket keeps its
- * slot's count; once the count moves, the bucket may have room. Read it
+/* The bucket a key hashes to, and how many keys have been unlinked from a
+ * bucket. A caller refused for a full bucket keeps its bucket's count; once
+ * the count moves, a key has left that bucket and it may have room. Read it
  * before the add, so a delete that runs alongside the add is not missed. */
-extern uint32_t ExternalHashTableKeySlot(void *h_HashTbl, uint8_t keySize, uint8_t *key);
-extern uint32_t ExternalHashTableSlotFrees(uint32_t slot);
+extern uint16_t ExternalHashTableKeyBucket(void *h_HashTbl, uint8_t keySize, uint8_t *key);
+extern uint32_t ExternalHashTableBucketFrees(void *h_HashTbl, uint16_t index);
 /* ExternalHashTableDeleteKey() return contract. 0 means the key was
  * unlinked AND a host-command sync completed, so no ucode walker can
  * still reach the entry -- the caller may free it. -1 means the key

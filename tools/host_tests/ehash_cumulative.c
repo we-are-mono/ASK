@@ -125,7 +125,9 @@ static int ehash_delete_hcsync(struct en_exthash_info *info)
 #define KEY 16
 static struct en_exthash_bucket bucket;
 static spinlock_t bucket_lock;
-static struct en_exthash_info info = { .table_base = &bucket, .bucket_lock = &bucket_lock, .pcd = &pcd };
+static atomic_t bucket_frees;
+static struct en_exthash_info info = { .table_base = &bucket, .bucket_lock = &bucket_lock,
+                                       .bucket_frees = &bucket_frees, .pcd = &pcd };
 
 static struct en_exthash_tbl_entry *entry(unsigned n)
 {
@@ -225,8 +227,9 @@ static void check_find(void)
     struct en_exthash_tbl_entry *e[12], *stranger = entry(999);
     struct en_exthash_bucket buckets[4] = { 0 };
     spinlock_t locks[4] = { 0 };
-    struct en_exthash_info wide = { .table_base = buckets, .bucket_lock = locks, .pcd = &pcd,
-                                    .hashmask = 3 };
+    atomic_t frees[4] = { 0 };
+    struct en_exthash_info wide = { .table_base = buckets, .bucket_lock = locks,
+                                    .bucket_frees = frees, .pcd = &pcd, .hashmask = 3 };
     unsigned before;
 
     /* An empty table links nothing; nor does a malformed request. */
@@ -332,17 +335,66 @@ static void check_bucket_cap(void)
     assert(!found(e[i]) && syncs == before);
     for (i = 0; i < EHASH_BUCKET_KEYS_MAX; i++)
         assert(found(e[i]));
-    /* The refused key names its bucket's slot, whose count of unlinked
-     * keys moves with the delete that makes room, and only then. */
-    uint32_t slot = ExternalHashTableKeySlot(&info, KEY, &e[i]->hashentry.key[0]);
-    uint32_t frees = ExternalHashTableSlotFrees(slot);
-    assert(ExternalHashTableKeySlot(&info, KEY, &e[0]->hashentry.key[0]) == slot);
+    /* The refused key names its bucket, whose count of unlinked keys moves
+     * with the delete that makes room, and only then. */
+    uint16_t index = ExternalHashTableKeyBucket(&info, KEY, &e[i]->hashentry.key[0]);
+    uint32_t frees = ExternalHashTableBucketFrees(&info, index);
+    assert(ExternalHashTableKeyBucket(&info, KEY, &e[0]->hashentry.key[0]) == index);
     removed(e[0]);
-    assert(ExternalHashTableSlotFrees(slot) == frees + 1);
+    assert(ExternalHashTableBucketFrees(&info, index) == frees + 1);
     add(e[EHASH_BUCKET_KEYS_MAX]);
     for (i = 1; i <= EHASH_BUCKET_KEYS_MAX; i++)
         removed(e[i]);
     assert(!bucket.h);
+}
+
+/* A refused key's count moves with a delete from its own bucket and with no
+ * other: not one from another bucket of its table, however far apart, nor
+ * one from the same bucket of another table. */
+static void check_frees_per_bucket(void)
+{
+    enum { BUCKETS = 2048, REFUSED = 5 };
+    struct en_exthash_bucket *buckets = calloc(BUCKETS, sizeof(*buckets));
+    spinlock_t *locks = calloc(BUCKETS, sizeof(*locks));
+    atomic_t *frees_of = calloc(BUCKETS, sizeof(*frees_of));
+    struct en_exthash_info big = { .table_base = buckets, .bucket_lock = locks,
+                                   .bucket_frees = frees_of, .pcd = &pcd,
+                                   .hashmask = BUCKETS - 1 };
+    struct en_exthash_tbl_entry *e = entry(0x700);
+    uint16_t index;
+    uint32_t frees;
+
+    assert(buckets && locks && frees_of);
+    add_bucket = REFUSED;
+    index = ExternalHashTableKeyBucket(&big, KEY, &e->hashentry.key[0]);
+    assert(index == REFUSED);
+    frees = ExternalHashTableBucketFrees(&big, index);
+    release_entry(e);
+    for (unsigned other = REFUSED + 1; other < BUCKETS; other += 1023) {
+        add_bucket = other;
+        e = entry(0x700 + other);
+        assert(ExternalHashTableAddKey(&big, KEY, e) == (int)other);
+        assert(ExternalHashTableDeleteKey(&big, other, e) == 0 && !buckets[other].h);
+        release_entry(e);
+        assert(ExternalHashTableBucketFrees(&big, index) == frees);
+    }
+    /* The other table's only bucket: index 0 of its own. */
+    add_bucket = 0;
+    e = entry(0x702);
+    add(e);
+    removed(e);
+    assert(ExternalHashTableBucketFrees(&big, 0) == 0);
+    add_bucket = REFUSED;
+    e = entry(0x701);
+    assert(ExternalHashTableAddKey(&big, KEY, e) == REFUSED);
+    assert(ExternalHashTableDeleteKey(&big, REFUSED, e) == 0);
+    release_entry(e);
+    assert(ExternalHashTableBucketFrees(&big, index) == frees + 1);
+    add_bucket = 0;
+    if (big.spare) ExternalHashTableCumulativeEntryFree(big.spare);
+    free(frees_of);
+    free(locks);
+    free(buckets);
 }
 
 /* Deletes that defer their barrier, for a caller retiring many keys behind one:
@@ -355,8 +407,9 @@ static void check_deferred(void)
     struct en_exthash_tbl_entry *e[3];
     struct en_exthash_bucket second_bucket = { 0 };
     spinlock_t second_lock = { 0 };
+    atomic_t second_frees = { 0 };
     struct en_exthash_info second = { .table_base = &second_bucket, .bucket_lock = &second_lock,
-                                      .pcd = &pcd };
+                                      .bucket_frees = &second_frees, .pcd = &pcd };
     struct en_cumulative_tbl_entry *own, *spare;
     unsigned before;
 
@@ -786,6 +839,7 @@ int main(void)
     check_delete_during_sync();
     check_find();
     check_bucket_cap();
+    check_frees_per_bucket();
 
     /* The table's destruction frees its spare, and with it the last node. */
     ExternalHashTableCumulativeEntryFree(xchg(&info.spare, NULL));

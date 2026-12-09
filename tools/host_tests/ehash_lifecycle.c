@@ -35,6 +35,7 @@ typedef struct { unsigned magic; } spinlock_t;
 struct en_exthash_info {
     void *table_base, *h_Ad, *pcd;
     spinlock_t *bucket_lock;
+    void *bucket_frees;
     unsigned tree_owners, hashmask, num_keys, tablesize;
     struct en_exthash_node node;
     struct en_cumulative_tbl_entry *spare;
@@ -95,6 +96,7 @@ static struct en_exthash_info *table(t_FmPcd *pcd)
     t->tablesize = 2 * sizeof(struct en_exthash_bucket);
     t->table_base = allocate(t->tablesize);
     t->bucket_lock = allocate(2 * sizeof(spinlock_t));
+    t->bucket_frees = allocate(2 * sizeof(int));
     t->spare = allocate(1);
     return t;
 }
@@ -460,13 +462,16 @@ int main(void)
         assert(!allocations);
     }
     /* Failed creation must release the same partially allocated resources:
-     * the table alone, with its bucket locks, and with its buckets too. */
-    for (unsigned n = 0; n < 3; n++) {
+     * the table alone, with its bucket locks, with its bucket counts, and
+     * with its buckets too. */
+    for (unsigned n = 0; n < 4; n++) {
         struct en_exthash_info *t = allocate(sizeof(*t));
         t->pcd = &pcd; t->hashmask = 1;
         if (n > 0)
             t->bucket_lock = allocate(2 * sizeof(spinlock_t));
-        if (n > 1) {
+        if (n > 1)
+            t->bucket_frees = allocate(2 * sizeof(int));
+        if (n > 2) {
             t->tablesize = 2 * sizeof(struct en_exthash_bucket);
             t->table_base = allocate(t->tablesize);
         }

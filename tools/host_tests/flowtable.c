@@ -1964,11 +1964,12 @@ static u32 full_bucket = 7, bucket_frees;
 static void cdx_ft_full_bucket(struct cdx_ft_full *full)
 {
     assert(cdx_info->ctrl.mutex);
-    *full = (struct cdx_ft_full){ .slot = full_bucket, .frees = bucket_frees };
+    *full = (struct cdx_ft_full){ .table = &full_bucket, .bucket = full_bucket,
+                                  .frees = bucket_frees };
 }
 static bool cdx_ft_full_unchanged(const struct cdx_ft_full *full)
 {
-    return full->slot != full_bucket || full->frees == bucket_frees;
+    return full->bucket != full_bucket || full->frees == bucket_frees;
 }
 static int cdx_ft_add(const struct cdx_ft_rule *r,
                       const struct cdx_ft_stats_binding *stats, struct cdx_ft_hw **hw)
@@ -7518,6 +7519,18 @@ static void test_bucket_full_reoffer(void)
            ft_full_find(&many[1], 0) && ft_full_find(&many[FT_FULL_HELD], 0));
     ft_full_forget(&many[1]);
     assert(ft_fulls == FT_FULL_HELD - 1 && !ft_full_find(&many[1], 0));
+    remove_all();
+    /* A held direction whose borrowed route has moved on is not answered
+     * from the hold: its generation is retired, as an installed one's is. */
+    fixture(); cls.command = FLOW_CLS_REPLACE;
+    hardware_alloc_error = -ENOSPC;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC && ft_fulls == 1);
+    hardware_alloc_error = 0;
+    u64 routes = ft_route_invalidations;
+    route.dst.valid = false;
+    (void)ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding);
+    assert(handle.invalid && ft_route_invalidations == routes + 1 && !ft_count);
+    remove_all();
 }
 
 /* A direction already in hardware offered again, which Linux does about once

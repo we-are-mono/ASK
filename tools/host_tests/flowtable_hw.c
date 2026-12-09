@@ -1050,33 +1050,44 @@ typedef struct { int counter; } atomic_t;
 #define cond_resched() ((void)0)
 #define might_sleep() ((void)0)
 #define lockdep_assert_not_held(m) assert(!*(m))
-/* The slot of the bucket the last add found full and its count as read
- * before that add, and the slots' counts of unlinked keys (fm_ehash.c). */
-static uint32_t cdx_ehash_full_slot, cdx_ehash_full_frees;
-static uint32_t slot_frees[4];
-static uint32_t ExternalHashTableSlotFrees(uint32_t slot) { return slot_frees[slot % 4]; }
+/* The bucket the last add found full, its table and its count as read before
+ * that add (control_ipv4.h), and two tables' per-bucket counts of unlinked
+ * keys (fm_ehash.c). */
+struct cdx_ehash_full { void *table; uint32_t frees; uint16_t bucket; };
+static struct cdx_ehash_full cdx_ehash_full;
+static uint32_t table_frees[2][4];
+static uint32_t ExternalHashTableBucketFrees(void *table, uint16_t bucket)
+{
+    return ((uint32_t *)table)[bucket % 4];
+}
 #include "backend_production.inc"
 
 /* A refusal for a full bucket names the bucket that refused it with the count
- * read before the add, and stays unchanged until a key leaves that bucket's
- * slot -- including one that left between that read and the refusal. */
+ * read before the add, and stays unchanged until a key leaves that bucket --
+ * including one that left between that read and the refusal -- whatever
+ * leaves another bucket of its table or the same bucket of another table. */
 static void test_full_bucket(void)
 {
-    struct cdx_ft_full full;
+    struct cdx_ft_full full = { 0 };
 
-    cdx_ehash_full_slot = 2; cdx_ehash_full_frees = 4; slot_frees[2] = 5;
+    /* Nothing recorded a full bucket: nothing is held. */
+    assert(!cdx_ft_full_unchanged(&full));
+    cdx_ehash_full = (struct cdx_ehash_full){ .table = table_frees[0], .frees = 4, .bucket = 2 };
+    table_frees[0][2] = 5;
     cdx_ft_begin();
     cdx_ft_full_bucket(&full);
     cdx_ft_end();
-    assert(full.slot == 2 && full.frees == 4 && !cdx_ft_full_unchanged(&full));
-    cdx_ehash_full_frees = 5;
+    assert(full.table == table_frees[0] && full.bucket == 2 && full.frees == 4 &&
+           !cdx_ft_full_unchanged(&full));
+    cdx_ehash_full.frees = 5;
     cdx_ft_begin();
     cdx_ft_full_bucket(&full);
     cdx_ft_end();
-    assert(full.slot == 2 && full.frees == 5 && cdx_ft_full_unchanged(&full));
-    slot_frees[3]++;
+    assert(full.frees == 5 && cdx_ft_full_unchanged(&full));
+    table_frees[0][3]++;
+    table_frees[1][2]++;
     assert(cdx_ft_full_unchanged(&full));
-    slot_frees[2]++;
+    table_frees[0][2]++;
     assert(!cdx_ft_full_unchanged(&full));
 }
 
