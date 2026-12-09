@@ -338,8 +338,14 @@ static int cdx_check_fman_firmware(void)
 	}
 
 	fm = fm_bind(&pdev->dev);
+	if (!fm) {
+		put_device(&pdev->dev);
+		pr_err("cdx: fsl,fman device not bound to its driver\n");
+		return -EPROBE_DEFER;
+	}
 	rc = fm_get_fw_rev(fm, &pkg, &maj, &min);
 	fm_unbind(fm);
+	put_device(&pdev->dev);
 	if (rc) {
 		pr_err("cdx: cannot read FMAN firmware revision (%d)\n", rc);
 		return rc;
