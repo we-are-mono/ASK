@@ -38,6 +38,7 @@ from ask_orch.process import run_process
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "cdx/cdx_wg.c"
 HEADER = ROOT / "cdx/cdx_wg.h"
+BACKEND = ROOT / "cdx/cdx_flowtable_backend.h"
 FUNCTIONS = ("cdx_wg_outer_same", "cdx_wg_outer_answer", "cdx_wg_outer_find",
              "cdx_wg_outer_ask", "cdx_wg_outer_judge_on", "cdx_wg_outer_holds",
              "cdx_wg_outer_release", "cdx_wg_outer_xfrm_plain", "cdx_wg_outer_xfrm_oif", "cdx_wg_port_vrf",
@@ -84,7 +85,8 @@ def test_the_seal_sends_only_what_the_hooks_let_through(tmp_path):
     assert answers, "a slot's answers and the adapter's pass in cdx_wg.c"
     (tmp_path / "wireguard_outer_hooks_types.inc").write_text(_outer_header() + declared.group())
     (tmp_path / "wireguard_outer_hooks_production.inc").write_text(
-        slots.group() + answers.group() + "".join(function(source, name) for name in FUNCTIONS))
+        slots.group() + answers.group() + function(BACKEND.read_text(), "cdx_local_in_oif")
+        + "".join(function(source, name) for name in FUNCTIONS))
     binary = tmp_path / "wireguard_outer_hooks"
     run_process([
         os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",

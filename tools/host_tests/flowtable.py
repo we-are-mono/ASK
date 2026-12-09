@@ -123,10 +123,13 @@ def test_decoder_and_lifecycle(tmp_path):
     owner = ["ft_nf_handle", "ft_nf_owner_valid", "ft_nf_owner_invalidate", "ft_nf_owner_account",
              "ft_nf_owner_used", "ft_nf_owner_release"]
     (tmp_path / "flowtable_production.inc").write_text(
+        # The local route's device a strip's inbound policy check names,
+        # shared with the WireGuard steers.
+        function(hardware, "cdx_local_in_oif")
         # What a policy change keeps of its policy, past the harness's own
         # selector; and the set the route and policy notifiers note changes
         # in, with its bounds, as declared.
-        re.search(r"^struct ft_policy_change \{.*?^\};\n", source, re.M | re.S).group()
+        + re.search(r"^struct ft_policy_change \{.*?^\};\n", source, re.M | re.S).group()
         + source[source.index("#define FT_ROUTE_CHANGES"):
                  source.index("/* Whether @addr is in the prefix")]
         # The stopped-port sweep's queue, lock and work item, as declared.
