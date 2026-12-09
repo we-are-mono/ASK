@@ -393,7 +393,7 @@ static void dpa_get_curr_cnt(struct dpa_ptp_tsu *tsu,
 		struct dpa_ptp_time *curr_time)
 {
 	struct mac_device *mac_dev = tsu->dpa_priv->mac_dev;
-	u64 tmp;
+	u64 tmp = 0;
 	u32 mod;
 
 	if (mac_dev->fm_rtc_get_cnt)
@@ -426,7 +426,7 @@ static void dpa_set_1588cnt(struct dpa_ptp_tsu *tsu,
 static void dpa_get_drift(struct dpa_ptp_tsu *tsu, u32 *addend)
 {
 	struct mac_device *mac_dev = tsu->dpa_priv->mac_dev;
-	u32 drift;
+	u32 drift = 0;
 
 	if (mac_dev->fm_rtc_get_drift)
 		mac_dev->fm_rtc_get_drift(get_fm_handle(tsu->dpa_priv->net_dev),
@@ -463,6 +463,10 @@ int dpa_ioctl_1588(struct net_device *dev, struct ifreq *ifr, int cmd)
 
 	if (!tsu || !tsu->valid)
 		return -ENODEV;
+
+	/* Copied to user space whole: zero the padding after nsec. */
+	memset(&ptp_data, 0, sizeof(ptp_data));
+	memset(&act_time, 0, sizeof(act_time));
 
 	switch (cmd) {
 	case PTP_ENBL_TXTS_IOCTL:
