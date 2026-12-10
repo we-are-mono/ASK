@@ -31,9 +31,12 @@ routes each of its own through the output lookup, and cdx's steer and seal
 skip both (A517). Each half runs beside DUMMY_POLICY, then under a block
 policy for its own direction of the outer pair, then with it gone again: a
 sealed upload under an outbound one, whose retransmits keep reaching the
-seal; a steered download under an inbound one. An inbound block also drops
-the upload's ACKs, so the upload stalls and a seal that ignored the policy
-would go unnoticed.
+seal; a steered download under an inbound one. The steer is held only for
+inbound policy, so its half runs beside the inbound and forwarding halves of
+the same unrelated site as well (DUMMY_IN_POLICY, DUMMY_FWD_POLICY), as a
+real IPsec site has them: a steer held for any inbound policy at all fails
+it. An inbound block also drops the upload's ACKs, so the upload stalls and
+a seal that ignored the policy would go unnoticed.
 """
 import asyncio
 import json
@@ -65,6 +68,11 @@ SLACK = 16
 # the direction took the detour.
 DUMMY_POLICY = ["src", "203.0.113.1/32", "dst", "203.0.113.2/32", "dir", "out"]
 DUMMY_TMPL = ["tmpl", "src", "203.0.113.1", "dst", "203.0.113.2", "proto", "esp", "mode", "tunnel"]
+# The same site's inbound and forwarding halves: they select nothing of the
+# test's either.
+DUMMY_IN_POLICY = ["src", "203.0.113.2/32", "dst", "203.0.113.1/32", "dir", "in"]
+DUMMY_FWD_POLICY = ["src", "203.0.113.2/32", "dst", "203.0.113.1/32", "dir", "fwd"]
+DUMMY_UNRELATED_TMPL = ["tmpl", "src", "203.0.113.2", "dst", "203.0.113.1", "proto", "esp", "mode", "tunnel"]
 
 
 class WanEnd:
@@ -212,7 +220,7 @@ async def policy(request, wg_rig):
     try:
         yield True
     finally:
-        await command(r.target, r.session, "ip", "xfrm", "policy", "del", *DUMMY_POLICY, check=False)
+        await policy_gone(r, DUMMY_POLICY)
 
 
 @pytest.mark.parametrize("wg_rig", [1], ids=["1T"], indirect=True)
@@ -414,7 +422,11 @@ def covering(src, dst, direction):
 
 
 async def policy_gone(r, selector):
+    """The policy `selector` names deleted, whether or not it was there, and
+    proven gone: a get for it fails."""
     await command(r.target, r.session, "ip", "xfrm", "policy", "del", *selector, check=False)
+    left = await command(r.target, r.session, "ip", "xfrm", "policy", "get", *selector, check=False)
+    assert left["rc"] != 0, ("an xfrm policy outlived its deletion", selector, left)
 
 
 @pytest.mark.parametrize("policy", [True], ids=["policy"], indirect=True)
@@ -505,15 +517,16 @@ async def test_xfrm_policy_holds_the_seal_it_covers(wg_rig, policy):
 @pytest.mark.parametrize("policy", [True], ids=["policy"], indirect=True)
 @pytest.mark.parametrize("wg_rig", [1], ids=["1T"], indirect=True)
 async def test_xfrm_policy_holds_the_steer_it_covers(wg_rig, policy):
-    """With DUMMY_POLICY configured, cdx steers the peer's download. A block
-    policy for the peer's outer packets holds the steer -- out, its tuple
-    held with one line in the log, nothing delivered to WireGuard -- and once
-    it goes the steer comes back and carries the download again, on the same
-    boot."""
+    """With DUMMY_POLICY, DUMMY_IN_POLICY and DUMMY_FWD_POLICY configured --
+    an unrelated site's outbound, inbound and forwarding policies -- cdx
+    steers the peer's download. A block policy for the peer's outer packets
+    holds the steer -- out, its tuple held with one line in the log, nothing
+    delivered to WireGuard -- and once it goes the steer comes back and
+    carries the download again, on the same boot."""
     r = wg_rig
     dut_wan = await dut_wan_address(r)
     selector = covering(WAN_IP, dut_wan, "in")
-    record = {"dummy": DUMMY_POLICY, "covering": selector}
+    record = {"dummy": [DUMMY_POLICY, DUMMY_IN_POLICY, DUMMY_FWD_POLICY], "covering": selector}
     cleanup = CleanupStack()
     held_line = re.compile(rf"WireGuard rx steer {re.escape(WAN_IP)}:{LISTEN} -> "
                            rf"{re.escape(dut_wan)}:{LISTEN} {re.escape(HELD_FOR_POLICY)}")
@@ -525,6 +538,13 @@ async def test_xfrm_policy_holds_the_steer_it_covers(wg_rig, policy):
         # One a killed run left goes first, and this one whatever happens.
         await policy_gone(r, selector)
         cleanup.push(lambda: policy_gone(r, selector))
+        # The unrelated site's inbound and forwarding halves, beside its
+        # outbound one, the same way.
+        for unrelated in (DUMMY_IN_POLICY, DUMMY_FWD_POLICY):
+            await policy_gone(r, unrelated)
+            cleanup.push(lambda unrelated=unrelated: policy_gone(r, unrelated))
+            await command(r.target, r.session, "ip", "xfrm", "policy", "add", *unrelated,
+                          *DUMMY_UNRELATED_TMPL)
         source = Source()
         server = await asyncio.start_server(source.serve, inner(0, 2), POLICY_DOWN_PORT)
 
