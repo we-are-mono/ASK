@@ -61,6 +61,8 @@ from _throughput import tcp_floor
 from _topology import TARGET_LAN_IF, TARGET_WAN_IF, lan_run_python
 from _flowtable_rig import assert_undisturbed, command, console_command, read
 from _flowtable_connections import counted
+from _flowtable_vrf import (MULTICAST_LISTS, VRF, VRF_TABLE, l3mdev_mrules_present, l3mdev_rules,
+                            l3mdev_rules_forget, mroute_policy_rules, vrf_add, vrf_gone, vrf_lines)
 
 # Both modes ran at the path's ceiling on four streams: 6o4 9.15 Gb/s
 # inserting and 9.14 stripping, 4o6 9.14 and 9.08 (docs/flowtable/tunnels.md).
@@ -884,6 +886,103 @@ async def test_held_strip_keeps_its_insert_off(tunnel_rig):
                            record)
     assert matched > 0, ("the rule never saw the remote's outer packets", record)
     assert back, ("the connection did not come back to hardware once the rule went", record)
+    _assert_tunnel(r, *_directions(r, list(tcp(back).values())))
+
+
+# Phases of the VRF case's connection, as the held case's.
+VRF_PHASE, VRF_PHASES = 1024, 6
+
+
+def _retired_by(state):
+    """What retires a direction a VRF's coming holds: a link change, counted
+    by the retirement worker's walk its registration asks for -- or a route
+    change, when the VRF is the namespace's first. vrf_add_fib_rules() then
+    adds the l3mdev rules in the same RTNL hold, and a rule added retires
+    every direction as a route change, which counts first if the walk has
+    not run yet."""
+    return state["link_invalidations"] + state["route_invalidations"]
+
+
+@pytest.mark.parametrize("tunnel_rig", ["6o4/vrf"], indirect=True)
+async def test_vrf_holds_the_tunnel(tunnel_rig):
+    """A VRF made in init_net while a 6o4 TCP connection runs in hardware both
+    ways -- nothing enslaved to it, no route leaked into it -- holds the
+    tunnel in software: its insert and its strip are retired, counted as a
+    link change, or as a route change by the l3mdev rules the namespace's
+    first VRF adds, and cdx's log says once that tunnels stay in software.
+    The connection keeps moving in software while the VRF stands, offered
+    again and refused both ways. With the VRF gone the log says so once, the
+    routed multicast learner counts none of the l3mdev rules the VRF left as
+    a policy rule, and the first offer after it takes both directions back,
+    on the same boot. The VRF goes whatever the outcome, and so do the rules
+    it left."""
+    r = tunnel_rig
+    shape = r.shape
+    record = {"vrf": VRF, "table": VRF_TABLE}
+
+    def tcp(state):
+        return {f["cookie"]: f for f in state["flows"] if f["proto"] == "6"}
+
+    async def run(script, **kwargs):
+        return await lan_run_python(r.lan, script, **kwargs)
+
+    # One a killed run left goes first, and this one whatever happens.
+    await vrf_gone(r)
+    record["rules_before"] = rules = await l3mdev_rules(r)
+    record["policy_before"] = policy = await mroute_policy_rules(r)
+    back = None
+    try:
+        await _offload_table(r, "tcp")
+        async with GatedTcp(run, source=r.lan_address, sport=shape.sport, peer=shape.inner_orch,
+                            dport=shape.dport, label="flowtable_tunnel_vrf",
+                            more=(VRF_PHASE,) * VRF_PHASES) as transfer:
+            await transfer.warmed()
+            record["installed"] = installed = await r.wait(lambda s: len(tcp(s)) == 2)
+            _assert_tunnel(r, *_directions(r, list(tcp(installed).values())))
+            record["lines_before"] = added, removed = await vrf_lines(r)
+            await vrf_add(r)
+            record["retired"] = await r.wait(
+                lambda s: not tcp(installed).keys() & tcp(s).keys()
+                and _retired_by(s) > _retired_by(installed), timeout=15)
+            record["mrules_put_back"] = await l3mdev_mrules_present(r)
+            # Offered again about once a second while it moves, and refused
+            # both ways each time.
+            await transfer.measure()
+            await transfer.measure()
+            record["held"] = held = await r.state()
+            record["lines_held"] = lines_held = await vrf_lines(r)
+            await vrf_gone(r)
+            record["lines_gone"] = lines_gone = await vrf_lines(r)
+            # The l3mdev rules the VRF left still stand, and are no policy.
+            record["rules_left"] = await l3mdev_rules(r)
+            record["policy_left"] = policy_left = await mroute_policy_rules(r)
+            # Back on the first offer after the VRF went: the connection
+            # moves, its upload offering it whole.
+            for _ in range(VRF_PHASES - 2):
+                await transfer.measure()
+                state = await r.state()
+                if len(tcp(state)) == 2:
+                    back = state
+                    break
+            record["back"] = back or await r.state()
+    finally:
+        try:
+            try:
+                await vrf_gone(r)
+            finally:
+                await l3mdev_rules_forget(r, rules)
+        finally:
+            r.record("tunnel-vrf", record)
+    assert not tcp(held), ("a direction of the connection stood in hardware past the VRF", record)
+    assert lines_held == (added + 1, removed), (
+        "the log did not say once that a VRF holds the tunnels", record)
+    assert lines_gone == (added + 1, removed + 1), (
+        "the log did not say once that the last VRF went", record)
+    assert set(MULTICAST_LISTS) <= set(record["rules_left"]), (
+        "the l3mdev mrules went with the VRF", record)
+    assert policy_left == policy, (
+        "the routed multicast learner counts a VRF's l3mdev rules as policy", record)
+    assert back, ("the connection did not come back to hardware once the VRF went", record)
     _assert_tunnel(r, *_directions(r, list(tcp(back).values())))
 
 

@@ -56,7 +56,7 @@ PORTS = {"routed": (48910, 48911), "mtu": (48920, 48921), "tcp": (48930, 48931),
          "marking": (48972, 48973), "inherit": (48974, 48975), "copy": (48976, 48977),
          "ce": (48986, 48987), "options": (48988, 48989), "encaplimit": (48978, 48979),
          "hbh": (48996, 48997), "input": (48990, 48991), "held": (48992, 48993),
-         "shaped": (48998, 48999)}
+         "shaped": (48998, 48999), "vrf": (48994, 48995)}
 
 # Where the WAN host's outer endpoint moves to: a second MAC on its WAN
 # bridge (_moved_host).

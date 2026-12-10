@@ -37,6 +37,12 @@ the same unrelated site as well (DUMMY_IN_POLICY, DUMMY_FWD_POLICY), as a
 real IPsec site has them: a steer held for any inbound policy at all fails
 it. An inbound block also drops the upload's ACKs, so the upload stalls and
 a seal that ignored the policy would go unnoticed.
+
+A VRF anywhere in init_net holds the steer too, enslaving nothing: Linux
+matches inbound policy against a VRF master for an address a route leaked
+into it holds, and runs an enslaved port's packets past the master's hooks,
+neither of which the steer follows. The steered download runs, a VRF is made
+and removed, and the steer has to be held and come back.
 """
 import asyncio
 import json
@@ -50,6 +56,8 @@ import pytest
 import pytest_asyncio
 
 from _flowtable_rig import TABLE, WAN_IP, command, read
+from _flowtable_vrf import (MULTICAST_LISTS, VRF, VRF_TABLE, l3mdev_mrules_present, l3mdev_rules,
+                            l3mdev_rules_forget, mroute_policy_rules, vrf_add, vrf_gone, vrf_lines)
 from _topology import LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, lan_run, lan_run_python
 from ask_orch.lifecycle import CleanupStack
 from flowtable_wireguard import LISTEN, host, inner, wg_counters, wg_rig  # noqa: F401  (wg_rig is a fixture)
@@ -621,3 +629,137 @@ async def test_xfrm_policy_holds_the_steer_it_covers(wg_rig, policy):
     assert held["delivered"] <= ALLOWANCE and held["dut_rx"] <= ALLOWANCE, (
         "the peer's frames reached WireGuard past a covering policy", record)
     assert lines == 1, (f"the log said the steer was held for the policy {lines} times", record)
+
+
+# ---- a VRF and the tunnel's steer ----
+
+# The download source's port on the WAN host's tunnel address, and what the
+# log says, once, as the steer is held for a VRF (cdx_wg_steer_hooks()).
+VRF_DOWN_PORT = 49177
+HELD_FOR_VRF = "held: a VRF exists in init_net"
+
+
+@pytest.mark.parametrize("wg_rig", [1], ids=["1T"], indirect=True)
+async def test_vrf_holds_the_steer(wg_rig):
+    """A VRF made in init_net while cdx steers the peer's download --
+    nothing enslaved to it, no route leaked into it -- holds the steer: out,
+    its tuple held with one line in the log naming the VRF as the reason,
+    the log saying once that the fast path stays in software, and nothing
+    delivered to WireGuard by cdx while Linux's own receive carries the
+    download. With the VRF gone the log says so once, the routed multicast
+    learner counts none of the l3mdev rules the VRF left as a policy rule,
+    and the steer comes back and carries the download again, on the same
+    boot. The VRF goes whatever the outcome, and so do the rules it left."""
+    r = wg_rig
+    dut_wan = await dut_wan_address(r)
+    record = {"vrf": VRF, "table": VRF_TABLE}
+    cleanup = CleanupStack()
+    held_line = re.compile(rf"WireGuard rx steer {re.escape(WAN_IP)}:{LISTEN} -> "
+                           rf"{re.escape(dut_wan)}:{LISTEN} {re.escape(HELD_FOR_VRF)}")
+
+    async def lines():
+        log = (await command(r.target, r.session, "dmesg"))["stdout"]
+        added, removed = await vrf_lines(r)
+        return {"held": len(held_line.findall(log)), "added": added, "removed": removed}
+
+    try:
+        # One a killed run left goes first, and this one whatever happens,
+        # and the l3mdev rules it leaves after it.
+        await vrf_gone(r)
+        record["rules_before"] = rules = await l3mdev_rules(r)
+        record["policy_before"] = policy = await mroute_policy_rules(r)
+        cleanup.push(lambda: l3mdev_rules_forget(r, rules))
+        cleanup.push(lambda: vrf_gone(r))
+        source = Source()
+        server = await asyncio.start_server(source.serve, inner(0, 2), VRF_DOWN_PORT)
+
+        async def close_server():
+            record["source"] = {"bytes": source.bytes, "connections": source.connections}
+            source.stopped.set()
+            server.close()
+            server.close_clients()
+            await server.wait_closed()
+        cleanup.push(close_server)
+        stop = f"/tmp/ask_wg_vrf_download.{secrets.token_hex(6)}.stop"
+        download = asyncio.create_task(lan_run_python(r.lan, DOWNLOAD.format(
+            source=r.sources[0], peer=inner(0, 2), port=VRF_DOWN_PORT, seconds=SECONDS + 30,
+            stop=stop), label="wireguard_vrf_download", timeout=SECONDS + 45))
+
+        async def stop_download():
+            try:
+                await lan_run(r.lan, f"touch {stop}", 5)
+            finally:
+                result = await download
+                record["download"] = {"rc": result.rc, "stdout": result.stdout}
+            return result
+        cleanup.push(stop_download)
+
+        # No VRF: the steer goes in and carries the download.
+        initial = await down_sample(r)
+
+        async def steering():
+            now = await down_sample(r)
+            assert not download.done(), ("the download ended before it was steered",
+                                         download.result().stdout)
+            return now["steers"] == 1 and now["delivered"] - initial["delivered"] >= MIN_FRAMES, now
+        record["installed"] = await until(steering, 20, "cdx never steered the download")
+        first = await down_sample(r)
+        await asyncio.sleep(WINDOW)
+        record["offloaded"] = offloaded = delta(first, await down_sample(r))
+        assert offloaded["delivered"] >= MIN_FRAMES and offloaded["dut_rx"] >= MIN_FRAMES, (
+            "the download was not steered before the VRF", record)
+        assert offloaded["steers"] == 0 and offloaded["held"] == 0, ("the steer moved", record)
+
+        # The VRF: the steer is held, said once with the VRF as the reason,
+        # the fast path said once to stay in software, and cdx delivers
+        # nothing past it.
+        record["lines_before"] = said = await lines()
+        await vrf_add(r)
+        record["mrules_put_back"] = await l3mdev_mrules_present(r)
+
+        async def holding():
+            now = await down_sample(r)
+            return now["steers"] == 0 and now["held"] == 1, now
+        record["held_state"] = await until(holding, HOLD_WITHIN, "the steer stood past a VRF")
+        second = await down_sample(r)
+        await asyncio.sleep(WINDOW)
+        record["blocked"] = held = delta(second, await down_sample(r))
+        record["lines_held"] = lines_held = await lines()
+
+        # It goes: said once, the l3mdev rules it left no policy to the
+        # routed multicast learner, and the steer comes back and carries
+        # the download again.
+        await vrf_gone(r)
+        record["lines_gone"] = lines_gone = await lines()
+        record["rules_left"] = rules_left = await l3mdev_rules(r)
+        record["policy_left"] = policy_left = await mroute_policy_rules(r)
+
+        async def back():
+            now = await down_sample(r)
+            return now["steers"] == 1 and now["held"] == 0, now
+        record["back"] = third = await until(back, BACK_WITHIN,
+                                             "the steer did not come back once the VRF went")
+
+        async def resumed():
+            now = await down_sample(r)
+            return now["delivered"] - third["delivered"] >= MIN_FRAMES, now
+        record["resumed"] = await until(resumed, RESUME_WITHIN, "the steered download did not resume")
+    finally:
+        try:
+            await cleanup.teardown("wireguard VRF, steer")
+        finally:
+            r.record("wireguard-vrf-steer", record)
+    assert held["delivered"] <= ALLOWANCE, ("cdx delivered the peer's frames past a VRF", record)
+    # The VRF holds the fast path, not the traffic: Linux's own receive
+    # carries the download meanwhile.
+    assert held["dut_rx"] >= MIN_FRAMES, ("the download stopped while the VRF held the steer",
+                                          record)
+    assert lines_held == {"held": said["held"] + 1, "added": said["added"] + 1,
+                          "removed": said["removed"]}, (
+        "the log did not say once that a VRF holds the steer", record)
+    assert lines_gone == {"held": said["held"] + 1, "added": said["added"] + 1,
+                          "removed": said["removed"] + 1}, (
+        "the log did not say once that the last VRF went", record)
+    assert set(MULTICAST_LISTS) <= set(rules_left), ("the l3mdev mrules went with the VRF", record)
+    assert policy_left == policy, (
+        "the routed multicast learner counts a VRF's l3mdev rules as policy", record)
