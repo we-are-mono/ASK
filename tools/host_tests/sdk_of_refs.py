@@ -51,14 +51,18 @@ def compile_and_run(tmp_path, name, production, banner):
 def test_dpaa_lookups_put_their_references(tmp_path):
     """dpaa_get_ts_info() and dpa_mac_probe() put the nodes and the device
     they look up, and dpa_mac_probe() reads the MAC node's timer while it
-    still holds the node."""
+    still holds the node; dpa_bp_probe() puts every buffer pool node it
+    reads, the last one included, whether it succeeds or fails."""
     dpaa = kernel_source() / FREESCALE / "sdk_dpaa"
     ethtool = (dpaa / "dpaa_ethtool.c").read_text()
     common = (dpaa / "dpaa_eth_common.c").read_text()
+    base = (dpaa / "dpaa_eth_base.c").read_text()
     compile_and_run(
         tmp_path, "dpaa_of_refs",
         function(ethtool, "dpaa_get_ts_info")
-        + function(common, "dpa_mac_probe", returns="struct mac_device *"),
+        + function(common, "dpa_mac_probe", returns="struct mac_device *")
+        + function(base, "dpa_bp_cmp")
+        + function(base, "dpa_bp_probe", returns="struct dpa_bp *"),
         "DPAA OF references")
 
 

@@ -152,11 +152,10 @@ dpa_bp_probe(struct platform_device *_of_dev, size_t *count)
 
 	sort(dpa_bp, *count, sizeof(*dpa_bp), dpa_bp_cmp, NULL);
 
-	return dpa_bp;
-
+	/* Each iteration put the node before it; the last one is put here,
+	 * on success as on error: only the values read from it are kept. */
 _return_of_node_put:
-	if (dev_node)
-		of_node_put(dev_node);
+	of_node_put(dev_node);
 
 	return dpa_bp;
 }
