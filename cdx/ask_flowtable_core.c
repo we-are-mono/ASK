@@ -2549,39 +2549,37 @@ static bool ft_tunnel_inbound_allowed(const struct cdx_ft_tunnel *tunnel)
 	 * instead; its insert, which the setting does not touch, stays offered. */
 	if (tunnel->flags & CDX_FT_TUNNEL_DSCP_COPY)
 		return false;
-	/* Decapsulation receives a plaintext outer packet. A policy requiring
-	 * transport ESP, a block or a blocking default cannot be bypassed by
-	 * a hardware inner-tuple hit. The normal policy generation check also
-	 * retires this direction when that answer changes. The outer packet is
-	 * delivered locally, so Linux checks it with the local route's device
-	 * as the flow's (cdx_local_in_oif()): a `dev <vrf>` policy covers it
-	 * on a port enslaved to that VRF. Enslaving or releasing the lower
-	 * device retires the direction (NETDEV_CHANGEUPPER, ft_netdev_event()),
-	 * so this is asked again on readmission. The lower device is found
-	 * under the admission's RTNL, which resolved the index; one gone
-	 * since leaves loopback, and the direction goes with it. */
+	/* Linux takes a 6o4 outer packet in with no inbound policy check:
+	 * tunnel4 registers the handler for protocol 41 with no_policy
+	 * (tunnel64_protocol), so ip_protocol_deliver_rcu() skips
+	 * xfrm4_policy_check(), and sit's ipip6_rcv() makes none of its own --
+	 * only its IPIP and MPLS receive does (sit_tunnel_rcv()). The strip
+	 * skips nothing Linux would apply, so no policy refuses it. */
+	if (tunnel->mode == CDX_FT_TUNNEL_6O4)
+		return true;
+	/* A 4o6 outer packet is checked (ipxip6_rcv(), xfrm6_policy_check()),
+	 * and the strip receives it in plaintext: a policy requiring transport
+	 * ESP, a block or a blocking default cannot be bypassed by a hardware
+	 * inner-tuple hit. The normal policy generation check also retires this
+	 * direction when that answer changes. The outer packet is delivered
+	 * locally, so Linux checks it with the local route's device as the
+	 * flow's (cdx_local_in_oif()): a `dev <vrf>` policy covers it on a port
+	 * enslaved to that VRF. Enslaving or releasing the lower device retires
+	 * the direction (NETDEV_CHANGEUPPER, ft_netdev_event()), so this is
+	 * asked again on readmission. The lower device is found under the
+	 * admission's RTNL, which resolved the index; one gone since leaves
+	 * loopback, and the direction goes with it. */
 	lower = __dev_get_by_index(&init_net, tunnel->lower_ifindex);
 	rcu_read_lock();
-	oif = lower ? cdx_local_in_oif(lower, tunnel->family,
-				       tunnel->family == AF_INET6 ?
-				       (const void *)&tunnel->local.in6 :
-				       (const void *)&tunnel->local.ip) :
+	oif = lower ? cdx_local_in_oif(lower, AF_INET6, &tunnel->local.in6) :
 		      LOOPBACK_IFINDEX;
 	rcu_read_unlock();
-	if (tunnel->family == AF_INET6) {
-		flow.u.ip6.saddr = tunnel->remote.in6;
-		flow.u.ip6.daddr = tunnel->local.in6;
-		flow.u.ip6.flowi6_proto = tunnel->proto;
-		flow.u.ip6.flowi6_iif = tunnel->lower_ifindex;
-		flow.u.ip6.flowi6_oif = oif;
-	} else {
-		flow.u.ip4.saddr = tunnel->remote.ip;
-		flow.u.ip4.daddr = tunnel->local.ip;
-		flow.u.ip4.flowi4_proto = tunnel->proto;
-		flow.u.ip4.flowi4_iif = tunnel->lower_ifindex;
-		flow.u.ip4.flowi4_oif = oif;
-	}
-	return xfrm_flowtable_in_plain(&init_net, &flow, tunnel->family);
+	flow.u.ip6.saddr = tunnel->remote.in6;
+	flow.u.ip6.daddr = tunnel->local.in6;
+	flow.u.ip6.flowi6_proto = tunnel->proto;
+	flow.u.ip6.flowi6_iif = tunnel->lower_ifindex;
+	flow.u.ip6.flowi6_oif = oif;
+	return xfrm_flowtable_in_plain(&init_net, &flow, AF_INET6);
 }
 
 bool ft_bridge_egress_filtered(const struct cdx_ft_rule *rule)
