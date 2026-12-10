@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Dumazet <edumazet@kernel.org>
+Date: Thu, 5 Nov 2026 13:40:43 +0100
+Subject: [PATCH] tcp: rate limit receive queue collapsing
+
+commit c2213d9b61c1d6e99645a636630ee767c7542f78 upstream.
+
+When a socket is over its receive buffer limit and its sk_rcvbuf can
+not grow, every incoming segment that needs memory goes through
+tcp_prune_queue(), which runs tcp_collapse_ofo_queue() and tcp_collapse()
+on the receive queue. Both walk their whole queue, even when there is
+nothing left to collapse.
+
+A peer can trigger this walk per packet, without refilling memory:
+
+1) The segment lands last in the out-of-order queue. Since commit
+   b0e01253a764 ("tcp: refine tcp_prune_ofo_queue() logic"),
+   tcp_prune_ofo_queue() drops nothing, the segment is dropped and
+   the queues are unchanged. The peer can send it again forever.
+
+2) The segment lands second to last: one skb is pruned, and one small
+   segment fills that space again.
+
+3) The out-of-order queue is empty and the receive queue alone is over
+   the limit (application not reading). Collapsing frees nothing,
+   the out-of-order segment is dropped, and the window is not closed.
+
+4) Collapsing frees just one skb, enough to queue the segment. The next
+   segment is over the limit again.
+
+Only allow a collapse if at least 1/8 of sk_rcvbuf of new memory was
+queued in the receive queues since the previous collapse. This restores
+the "12.5 % of the queue capacity" amortization of the 2018 SegmentSmack
+fixes (CVE-2018-5390), using the same unit as the sk_rcvbuf limit, so
+that peers sending small (bloated) segments are not penalized.
+
+The credit is the net growth of sk_rmem_alloc in tcp_queue_rcv() and
+tcp_data_queue_ofo(), so that:
+
+- Coalescing a segment into the tailroom of the previous skb charges no
+  memory, and earns no credit.
+- An out-of-order segment replacing or covering queued skbs only earns
+  the memory it adds.
+- Duplicates earn nothing.
+- Data moved from the out-of-order queue to the receive queue
+  (tcp_ofo_queue()) is not credited twice.
+
+In-order data is credited too, so that a receive queue filled by
+bloated in-order segments can still be collapsed when a hole appears.
+
+In-order segments are rate limited as well: a peer could otherwise send
+small in-order segments that each trigger a collapse freeing a single
+skb, enough to queue the segment, while the out-of-order queue holds
+many skbs that can not be collapsed.
+
+The credit is tracked in a new u32 tp->rcv_collapse_credit, placed in a
+hole of the tcp_sock_write_rx group: no other field moves, and tcp_sock
+size is unchanged. tcp_queue_rcv() now samples sk_rmem_alloc, and
+writes the credit until it saturates at sk_rcvbuf, so that the fast path
+stops writing it after a full buffer of new memory. Saturating at the
+goal would not work: sk_rcvbuf, and the goal with it, can grow later
+(for instance in tcp_clamp_window(), just before the goal is checked),
+and a socket over its limit can not earn more credit until the
+application reads.
+
+When collapsing is not allowed, tcp_prune_queue() goes directly to
+tcp_prune_ofo_queue(), which is cheap in the cases above.
+
+A regular flow can see a difference when it goes over its limit before
+1/8 of sk_rcvbuf of new memory was queued since the previous collapse:
+out-of-order skbs can be pruned (even for an in-order segment filling a
+hole), and an in-order segment that still does not fit is dropped,
+with a zero window advertised, where a collapse might have made room.
+
+Fixes: b0e01253a764 ("tcp: refine tcp_prune_ofo_queue() logic")
+Reported-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Eric Dumazet <edumazet@kernel.org>
+Reviewed-by: Willem de Bruijn <willemb@google.com>
+Reviewed-by: Kuniyuki Iwashima <kuniyu@google.com>
+Reviewed-by: Neal Cardwell <ncardwell@google.com>
+Link: https://patch.msgid.link/20261105124043.1543405-1-edumazet@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+[ Backport to 6.12: 6.12 has no tcp_can_ingest(), so tcp_prune_queue()
+  checks the collapse's result with the open-coded sk_rmem_alloc <=
+  sk_rcvbuf it uses everywhere else, and tcp_data_queue_ofo() does not
+  grow sk_rcvbuf at its end, so only the credit is added there. 6.12
+  lacks the 6.18 prerequisites that left a hole in tcp_sock_write_rx:
+  the credit goes at the group's end, where it moves none of the group's
+  members, and the group's size assert grows from 96 to 100. The fields
+  after the group move by 4 bytes, from tsq_node on by 8; tcp_sock keeps
+  its size on arm64. Carried until a 6.12 stable release includes this
+  fix; 6.18.66 has it (56874f7cc8f1). ]
+Signed-off-by: Tomaz Zaman <tomaz@mono.si>
+---
+ .../networking/net_cachelines/tcp_sock.rst    |  1 +
+ include/linux/tcp.h                           |  1 +
+ net/ipv4/tcp.c                                |  4 +-
+ net/ipv4/tcp_input.c                          | 55 +++++++++++++++----
+ 4 files changed, 49 insertions(+), 12 deletions(-)
+
+diff --git a/Documentation/networking/net_cachelines/tcp_sock.rst b/Documentation/networking/net_cachelines/tcp_sock.rst
+index 1c154cbd18487..14defa2f2619d 100644
+--- a/Documentation/networking/net_cachelines/tcp_sock.rst
++++ b/Documentation/networking/net_cachelines/tcp_sock.rst
+@@ -144,6 +144,7 @@ u32                           rcv_ooopack
+ u32                           rcv_rtt_last_tsecr                                              
+ struct                        rcv_rtt_est             -                   read_write          tcp_rcv_space_adjust,tcp_rcv_established
+ struct                        rcvq_space              -                   read_write          tcp_rcv_space_adjust
++u32                           rcv_collapse_credit     -                   read_write          tcp_queue_rcv,tcp_data_queue_ofo,tcp_prune_queue
+ struct                        mtu_probe                                                       
+ u32                           plb_rehash                                                      
+ u32                           mtu_info                                                        
+diff --git a/include/linux/tcp.h b/include/linux/tcp.h
+index 7272cb37b5be9..cac284f378c9f 100644
+--- a/include/linux/tcp.h
++++ b/include/linux/tcp.h
+@@ -343,6 +343,7 @@ struct tcp_sock {
+ 		u32	seq;
+ 		u64	time;
+ 	} rcvq_space;
++	u32	rcv_collapse_credit; /* memory queued since last collapse */
+ 	__cacheline_group_end(tcp_sock_write_rx);
+ 	/* End of Hot Path */
+ 
+diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c
+index d1999b1cedaa1..89f0c025ce316 100644
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -3405,6 +3405,7 @@ int tcp_disconnect(struct sock *sk, int flags)
+ 	tp->rx_opt.dsack = 0;
+ 	tp->rx_opt.num_sacks = 0;
+ 	tp->rcv_ooopack = 0;
++	tp->rcv_collapse_credit = 0;
+ 
+ 
+ 	/* Clean up fastopen related fields */
+@@ -5099,7 +5100,8 @@ static void __init tcp_struct_check(void)
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct tcp_sock, tcp_sock_write_rx, bytes_acked);
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct tcp_sock, tcp_sock_write_rx, rcv_rtt_est);
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct tcp_sock, tcp_sock_write_rx, rcvq_space);
+-	CACHELINE_ASSERT_GROUP_SIZE(struct tcp_sock, tcp_sock_write_rx, 96);
++	CACHELINE_ASSERT_GROUP_MEMBER(struct tcp_sock, tcp_sock_write_rx, rcv_collapse_credit);
++	CACHELINE_ASSERT_GROUP_SIZE(struct tcp_sock, tcp_sock_write_rx, 100);
+ }
+ 
+ void __init tcp_init(void)
+diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+index 1674d10a0c6a7..778e1d1e38217 100644
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -5061,6 +5061,20 @@ static int tcp_try_rmem_schedule(struct sock *sk, struct sk_buff *skb,
+ 	return 0;
+ }
+ 
++/* Credit the memory added to the receive queues since @rmem was sampled
++ * toward the next allowed collapse. Saturate at sk_rcvbuf, not at the goal
++ * checked in tcp_prune_queue(): sk_rcvbuf (and the goal) can grow later,
++ * for instance in tcp_clamp_window().
++ */
++static void tcp_collapse_credit_add(struct sock *sk, int rmem)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	int delta = atomic_read(&sk->sk_rmem_alloc) - rmem;
++
++	if (delta > 0 && tp->rcv_collapse_credit < (u32)sk->sk_rcvbuf)
++		tp->rcv_collapse_credit += delta;
++}
++
+ static void tcp_data_queue_ofo(struct sock *sk, struct sk_buff *skb)
+ {
+ 	struct tcp_sock *tp = tcp_sk(sk);
+@@ -5068,6 +5082,7 @@ static void tcp_data_queue_ofo(struct sock *sk, struct sk_buff *skb)
+ 	struct sk_buff *skb1;
+ 	u32 seq, end_seq;
+ 	bool fragstolen;
++	int rmem;
+ 
+ 	tcp_save_lrcv_flowlabel(sk, skb);
+ 	tcp_ecn_check_ce(sk, skb);
+@@ -5078,6 +5093,8 @@ static void tcp_data_queue_ofo(struct sock *sk, struct sk_buff *skb)
+ 		tcp_drop_reason(sk, skb, SKB_DROP_REASON_PROTO_MEM);
+ 		return;
+ 	}
++	/* Sampled after tcp_try_rmem_schedule(), which can prune. */
++	rmem = atomic_read(&sk->sk_rmem_alloc);
+ 
+ 	tcp_measure_rcv_mss(sk, skb);
+ 	/* Disable header prediction. */
+@@ -5207,13 +5224,18 @@ static void tcp_data_queue_ofo(struct sock *sk, struct sk_buff *skb)
+ 		skb_condense(skb);
+ 		skb_set_owner_r(skb, sk);
+ 	}
++	/* Net growth: coalescing can charge nothing, and covered skbs
++	 * were freed.
++	 */
++	tcp_collapse_credit_add(sk, rmem);
+ }
+ 
+ static int __must_check tcp_queue_rcv(struct sock *sk, struct sk_buff *skb,
+ 				      bool *fragstolen)
+ {
+-	int eaten;
++	int rmem = atomic_read(&sk->sk_rmem_alloc);
+ 	struct sk_buff *tail = skb_peek_tail(&sk->sk_receive_queue);
++	int eaten;
+ 
+ 	eaten = (tail &&
+ 		 tcp_try_coalesce(sk, tail,
+@@ -5223,6 +5245,7 @@ static int __must_check tcp_queue_rcv(struct sock *sk, struct sk_buff *skb,
+ 		tcp_add_receive_queue(sk, skb);
+ 		skb_set_owner_r(skb, sk);
+ 	}
++	tcp_collapse_credit_add(sk, rmem);
+ 	return eaten;
+ }
+ 
+@@ -5706,18 +5729,28 @@ static int tcp_prune_queue(struct sock *sk, const struct sk_buff *in_skb)
+ 	if (atomic_read(&sk->sk_rmem_alloc) <= sk->sk_rcvbuf)
+ 		return 0;
+ 
+-	tcp_collapse_ofo_queue(sk);
+-	if (!skb_queue_empty(&sk->sk_receive_queue))
+-		tcp_collapse(sk, &sk->sk_receive_queue, NULL,
+-			     skb_peek(&sk->sk_receive_queue),
+-			     NULL,
+-			     tp->copied_seq, tp->rcv_nxt);
++	/* Collapsing walks both queues and is expensive, and can free
++	 * almost nothing. Require at least 1/8 of sk_rcvbuf of new memory
++	 * in the receive queues since the previous collapse, otherwise
++	 * a stream of segments could trigger one collapse per packet.
++	 */
++	if (tp->rcv_collapse_credit >= (u32)sk->sk_rcvbuf >> 3) {
++		tp->rcv_collapse_credit = 0;
+ 
+-	if (atomic_read(&sk->sk_rmem_alloc) <= sk->sk_rcvbuf)
+-		return 0;
++		tcp_collapse_ofo_queue(sk);
++		if (!skb_queue_empty(&sk->sk_receive_queue))
++			tcp_collapse(sk, &sk->sk_receive_queue, NULL,
++				     skb_peek(&sk->sk_receive_queue),
++				     NULL,
++				     tp->copied_seq, tp->rcv_nxt);
+ 
+-	/* Collapsing did not help, destructive actions follow.
+-	 * This must not ever occur. */
++		if (atomic_read(&sk->sk_rmem_alloc) <= sk->sk_rcvbuf)
++			return 0;
++	}
++
++	/* Collapsing did not help (or was not allowed),
++	 * destructive actions follow.
++	 */
+ 
+ 	tcp_prune_ofo_queue(sk, in_skb);
+ 
+-- 
+2.47.3
+

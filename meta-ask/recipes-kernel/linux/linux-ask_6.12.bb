@@ -15,6 +15,7 @@ SRC_URI += "\
            file://001-ipv6-gro-limit-extension-headers.patch \
            file://002-tcp-cookie_v6_check-ir-addresses.patch \
            file://003-inet-frags-reject-mixed-secpath-fragments.patch \
+           file://004-tcp-rate-limit-receive-queue-collapsing.patch \
            file://010-ask-fast-path-core.patch \
            file://040-ask-xfrm-ipsec-offload.patch \
            file://070-ask-ppp-hooks.patch \

@@ -143,6 +143,7 @@ def pytest_collection_modifyitems(config, items):
             "ipsec_vlan_iperf_probe.py",
             "reassembly_storm.py",
             "ipv6_reassembly_storm.py",
+            "tcp_collapse_storm.py",
         }:
             item.add_marker("slow")
         if (
