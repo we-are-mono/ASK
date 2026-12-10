@@ -79,7 +79,7 @@ MODULE_DEVICE_TABLE(of, mac_match);
 
 static int __cold mac_probe(struct platform_device *_of_dev)
 {
-	int			 _errno, i;
+	int			 _errno, i, ports = 0;
 	struct device		*dev;
 	struct device_node	*mac_node, *dev_node;
 	struct mac_device	*mac_dev;
@@ -88,6 +88,7 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	int			nph;
 	u32			cell_index;
 	const struct of_device_id *match;
+	bool			 fixed_link = false;
 
 	dev = &_of_dev->dev;
 	mac_node = dev->of_node;
@@ -123,8 +124,9 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	if (unlikely(of_dev == NULL)) {
 		dev_err(dev, "of_find_device_by_node(%s) failed\n",
 				dev_node->full_name);
+		of_node_put(dev_node);
 		_errno = -EINVAL;
-		goto _return_of_node_put;
+		goto _return_dev_set_drvdata;
 	}
 
 	mac_dev->fm_dev = fm_bind(&of_dev->dev);
@@ -132,19 +134,23 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	put_device(&of_dev->dev);
 	if (unlikely(mac_dev->fm_dev == NULL)) {
 		dev_err(dev, "fm_bind(%s) failed\n", dev_node->full_name);
+		of_node_put(dev_node);
 		_errno = -ENODEV;
-		goto _return_of_node_put;
+		goto _return_dev_set_drvdata;
 	}
 
 	mac_dev->fm = (void *)fm_get_handle(mac_dev->fm_dev);
 	of_node_put(dev_node);
+
+	/* From here every error exit unbinds FMan, and whatever else the
+	 * probe took after it, in reverse (the labels at the end). */
 
 	/* Get the address of the memory mapped registers */
 	_errno = of_address_to_resource(mac_node, 0, &res);
 	if (unlikely(_errno < 0)) {
 		dev_err(dev, "of_address_to_resource(%s) = %d\n",
 				mac_node->full_name, _errno);
-		goto _return_dev_set_drvdata;
+		goto _return_fm_unbind;
 	}
 
 	mac_dev->res = __devm_request_region(
@@ -154,7 +160,7 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	if (unlikely(mac_dev->res == NULL)) {
 		dev_err(dev, "__devm_request_mem_region(mac) failed\n");
 		_errno = -EBUSY;
-		goto _return_dev_set_drvdata;
+		goto _return_fm_unbind;
 	}
 
 	mac_dev->vaddr = devm_ioremap(dev, mac_dev->res->start,
@@ -163,7 +169,7 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	if (unlikely(mac_dev->vaddr == NULL)) {
 		dev_err(dev, "devm_ioremap() failed\n");
 		_errno = -EIO;
-		goto _return_dev_set_drvdata;
+		goto _return_fm_unbind;
 	}
 
 #define TBIPA_OFFSET		0x1c
@@ -200,7 +206,7 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	if (unlikely(_errno)) {
 		dev_err(dev, "Cannot read cell-index of mac node %s from device tree\n",
 				mac_node->full_name);
-		goto _return_dev_set_drvdata;
+		goto _return_fm_unbind;
 	}
 	mac_dev->cell_index = (uint8_t)cell_index;
 	if (mac_dev->cell_index >= 8) {
@@ -214,7 +220,7 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 		dev_err(dev, "of_get_mac_address(%s) failed\n",
 				mac_node->full_name);
 		_errno = -EINVAL;
-		goto _return_dev_set_drvdata;
+		goto _return_fm_unbind;
 	}
 
 	/* Verify the number of port handles */
@@ -223,31 +229,33 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 		dev_err(dev, "Cannot read port handles of mac node %s from device tree\n",
 				mac_node->full_name);
 		_errno = nph;
-		goto _return_dev_set_drvdata;
+		goto _return_fm_unbind;
 	}
 
 	if (nph != ARRAY_SIZE(mac_dev->port_dev)) {
 		dev_err(dev, "Not supported number of port handles of mac node %s from device tree\n",
 				mac_node->full_name);
 		_errno = -EINVAL;
-		goto _return_dev_set_drvdata;
+		goto _return_fm_unbind;
 	}
 
+	/* ports counts the ports bound, which an error exit unbinds. */
 	for_each_port_device(i, mac_dev->port_dev) {
 		dev_node = of_parse_phandle(mac_node, "fsl,fman-ports", i);
 		if (unlikely(dev_node == NULL)) {
 			dev_err(dev, "Cannot find port node referenced by mac node %s from device tree\n",
 					mac_node->full_name);
 			_errno = -EINVAL;
-			goto _return_of_node_put;
+			goto _return_port_unbind;
 		}
 
 		of_dev = of_find_device_by_node(dev_node);
 		if (unlikely(of_dev == NULL)) {
 			dev_err(dev, "of_find_device_by_node(%s) failed\n",
 					dev_node->full_name);
+			of_node_put(dev_node);
 			_errno = -EINVAL;
-			goto _return_of_node_put;
+			goto _return_port_unbind;
 		}
 
 		mac_dev->port_dev[i] = fm_port_bind(&of_dev->dev);
@@ -256,9 +264,11 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 		if (unlikely(mac_dev->port_dev[i] == NULL)) {
 			dev_err(dev, "dev_get_drvdata(%s) failed\n",
 					dev_node->full_name);
+			of_node_put(dev_node);
 			_errno = -EINVAL;
-			goto _return_of_node_put;
+			goto _return_port_unbind;
 		}
+		ports++;
 		of_node_put(dev_node);
 	}
 
@@ -306,26 +316,36 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	if (!mac_dev->phy_node) {
 		struct phy_device *phy;
 
+		/* Each exit returns an error: _errno still holds the
+		 * successful result of the call before it, and a probe that
+		 * returned it would leave the device bound with no driver
+		 * data for mac_remove(). */
 		if (!of_phy_is_fixed_link(mac_node)) {
 			dev_err(dev, "Wrong PHY information of mac node %s\n",
 				mac_node->full_name);
-			goto _return_dev_set_drvdata;
+			_errno = -EINVAL;
+			goto _return_port_unbind;
 		}
 
 		_errno = of_phy_register_fixed_link(mac_node);
 		if (_errno)
-			goto _return_dev_set_drvdata;
+			goto _return_port_unbind;
+		fixed_link = true;
 
 		mac_dev->fixed_link = devm_kzalloc(mac_dev->dev,
 						   sizeof(*mac_dev->fixed_link),
 						   GFP_KERNEL);
-		if (!mac_dev->fixed_link)
-			goto _return_dev_set_drvdata;
+		if (!mac_dev->fixed_link) {
+			_errno = -ENOMEM;
+			goto _return_fixed_link;
+		}
 
 		mac_dev->phy_node = of_node_get(mac_node);
 		phy = of_phy_find_device(mac_dev->phy_node);
-		if (!phy)
-			goto _return_dev_set_drvdata;
+		if (!phy) {
+			_errno = -ENODEV;
+			goto _return_phy_node_put;
+		}
 
 		mac_dev->fixed_link->link = phy->link;
 		mac_dev->fixed_link->speed = phy->speed;
@@ -340,7 +360,7 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	_errno = mac_dev->init(mac_dev);
 	if (unlikely(_errno < 0)) {
 		dev_err(dev, "mac_dev->init() = %d\n", _errno);
-		goto _return_dev_set_drvdata;
+		goto _return_phy_node_put;
 	}
 
 	/* pause frame autonegotiation enabled*/
@@ -352,8 +372,10 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 	mac_dev->rx_pause_req = mac_dev->tx_pause_req = true;
 	mac_dev->rx_pause_active = mac_dev->tx_pause_active = false;
 	_errno = set_mac_active_pause(mac_dev, true, true);
-	if (unlikely(_errno < 0))
+	if (unlikely(_errno < 0)) {
 		dev_err(dev, "set_mac_active_pause() = %d\n", _errno);
+		goto _return_uninit;
+	}
 
 	dev_info(dev,
 		"FMan MAC address: %02hx:%02hx:%02hx:%02hx:%02hx:%02hx\n",
@@ -362,8 +384,21 @@ static int __cold mac_probe(struct platform_device *_of_dev)
 
 	goto _return;
 
-_return_of_node_put:
-	of_node_put(dev_node);
+	/* An initialised MAC names mac_dev, which devres frees with a failed
+	 * probe, as the application its events go to: it goes first. */
+_return_uninit:
+	mac_dev->uninit(mac_dev->get_mac_handle(mac_dev));
+_return_phy_node_put:
+	of_node_put(mac_dev->phy_node);
+	mac_dev->phy_node = NULL;
+_return_fixed_link:
+	if (fixed_link)
+		of_phy_deregister_fixed_link(mac_node);
+_return_port_unbind:
+	while (ports--)
+		fm_port_unbind(mac_dev->port_dev[ports]);
+_return_fm_unbind:
+	fm_unbind(mac_dev->fm_dev);
 _return_dev_set_drvdata:
 	dev_set_drvdata(dev, NULL);
 _return:
@@ -378,6 +413,12 @@ static void __cold mac_remove(struct platform_device *of_dev)
 
 	dev = &of_dev->dev;
 	mac_dev = (struct mac_device *)dev_get_drvdata(dev);
+
+	/* What probe took for the PHY: its node, and a fixed link it
+	 * registered. */
+	of_node_put(mac_dev->phy_node);
+	if (mac_dev->fixed_link)
+		of_phy_deregister_fixed_link(dev->of_node);
 
 	for_each_port_device(i, mac_dev->port_dev)
 		fm_port_unbind(mac_dev->port_dev[i]);

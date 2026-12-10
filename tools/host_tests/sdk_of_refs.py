@@ -80,6 +80,23 @@ def test_fman_readers_put_their_references(tmp_path):
         "FMan OF references")
 
 
+def test_mac_probe_unwinds(tmp_path):
+    """mac_probe() gives back on each error exit what it took before it --
+    FMan's binding, each port's, the TBI node, the PHY node and a fixed link
+    it registered -- and returns an error with no driver data; a probe that
+    succeeds leaves driver data, and mac_remove() gives back the rest."""
+    mac = (kernel_source() / FREESCALE / "sdk_dpaa/mac.c").read_text()
+    supported = re.search(r"^#define MEMAC_SUPPORTED \\\n(?:.*\\\n)*.*\n", mac, re.M)
+    table = re.search(r"^static const struct of_device_id mac_match\[\] = \{.*?^\};\n", mac,
+                      re.M | re.S)
+    assert supported and table
+    compile_and_run(
+        tmp_path, "mac_probe",
+        supported.group() + table.group() + function(mac, "free_macdev")
+        + function(mac, "mac_probe") + function(mac, "mac_remove"),
+        "MAC probe")
+
+
 def test_fman_extended_args_put_their_nodes(tmp_path):
     """The FMan's and each port's extended-args readers put the nodes they
     hold on every exit: a property of the wrong length, a dma-aid-mode they
