@@ -772,6 +772,8 @@ enum ft_mr_state {
 	/* Multicast acceleration is switched off; see ft_mc_enabled. */
 	FT_MR_REFUSED_PAUSED,
 	FT_MR_REFUSED_POLICY,
+	/* A VIF device of the group is in a VRF, or is one; see ft_mr_derive(). */
+	FT_MR_REFUSED_VRF,
 	FT_MR_REFUSED_WILDCARD,
 	FT_MR_REFUSED_SCOPE,
 	FT_MR_REFUSED_INGRESS,

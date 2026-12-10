@@ -207,6 +207,9 @@ struct net_device {
     bool physical;
     bool bridge_master;
     bool bridge_port;
+    /* A VRF (an l3mdev master), or a device enslaved to one. */
+    bool l3_master;
+    bool l3_slave;
     bool vlan;
     u16 vlan_proto;
     u16 vlan_id;
@@ -282,6 +285,10 @@ static bool netif_is_bridge_port(const struct net_device *d)
     return d->bridge_port;
 }
 static bool is_vlan_dev(const struct net_device *d) { return d->vlan; }
+__attribute__((unused))
+static bool netif_is_l3_master(const struct net_device *d) { return d->l3_master; }
+__attribute__((unused))
+static bool netif_is_l3_slave(const struct net_device *d) { return d->l3_slave; }
 static u16 vlan_dev_vlan_proto(const struct net_device *d)
 {
     return htons(d->vlan_proto);
@@ -422,7 +429,9 @@ static void mr_cache_put(struct mr_mfc *c)
 #define RTNL_FAMILY_IPMR 128
 #define RTNL_FAMILY_IP6MR 129
 struct fib_notifier_info { int family; };
-struct fib_rule { bool is_default; };
+/* A rule: whether it is the family's default one, and whether it is an
+ * l3mdev rule, which a VRF's creation adds (vrf_add_fib_rules()). */
+struct fib_rule { bool is_default; u8 l3mdev; };
 struct fib_rule_notifier_info { struct fib_notifier_info info; struct fib_rule *rule; };
 struct vif_entry_notifier_info {
     struct fib_notifier_info info;
@@ -979,6 +988,29 @@ int main(void)
     ft_mr_policy[ft_mr_idx(AF_INET6)] = 1;
     assert(derive(g, &plan) == FT_MR_PENDING);
     ft_mr_plan_put(&plan);
+    ft_mr_policy[ft_mr_idx(AF_INET6)] = 0;
+    /* A VIF device in a VRF, or a VRF itself: the l3mdev rule takes what
+     * arrives by it, or leaves through it, to the VRF's table, and the VRF
+     * hands an IPv4 stream arriving on its slave to ipmr as its own
+     * (vrf_ip_rcv()) -- neither of which this learner follows. The group
+     * stays in software, for the parent's device and each oif's alike, its
+     * oifs named all the same; out of the VRF, it is carried. A VRF beside
+     * the group's devices holds nothing. */
+    WAN.l3_slave = true;
+    assert(!strcmp(ft_mr_state_text(refuse(g)), "refused-vrf"));
+    assert(derive(g, &plan) != FT_MR_PENDING && plan.oifs_known &&
+           plan.oif_count == 1 && plan.oif[0] == LAN.ifindex);
+    WAN.l3_slave = false;
+    WAN.l3_master = true;
+    assert(!strcmp(ft_mr_state_text(refuse(g)), "refused-vrf"));
+    WAN.l3_master = false;
+    LAN.l3_slave = true;
+    assert(!strcmp(ft_mr_state_text(refuse(g)), "refused-vrf"));
+    LAN.l3_slave = false;
+    LAN2.l3_master = true;
+    assert(derive(g, &plan) == FT_MR_PENDING);
+    ft_mr_plan_put(&plan);
+    LAN2.l3_master = false;
     free(g);
 
     /* ---- the contract's order --------------------------------------- */
@@ -1000,12 +1032,15 @@ int main(void)
     LAN.mtu = 1400;
     init_net.xfrm.policy_count[XFRM_POLICY_OUT] = 1;
     xfrm_governed = LAN.ifindex;
+    LAN2.l3_slave = true;               /* an oif in a VRF */
     ft_mc_enabled = false;
     ft_mr_policy[ft_mr_idx(AF_INET)] = 1;
     assert(refuse(g) == FT_MR_REFUSED_PAUSED);
     ft_mc_enabled = true;
     assert(refuse(g) == FT_MR_REFUSED_POLICY);
     ft_mr_policy[ft_mr_idx(AF_INET)] = 0;
+    assert(refuse(g) == FT_MR_REFUSED_VRF);
+    LAN2.l3_slave = false;
     assert(refuse(g) == FT_MR_REFUSED_WILDCARD);
     g->src.ip = ip4(10, 0, 0, 52);
     assert(refuse(g) == FT_MR_REFUSED_SCOPE);
@@ -2142,10 +2177,10 @@ int main(void)
         memset(&ev, 0, sizeof(ev));
         ev.event = FIB_EVENT_RULE_ADD;
         ev.family = AF_INET;
-        ev.rule_default = true;
+        ev.rule_inert = true;
         ft_mr_apply(&ev);
         assert(ft_mr_policy[ft_mr_idx(AF_INET)] == 0);
-        ev.rule_default = false;
+        ev.rule_inert = false;
         ft_mr_apply(&ev);
         ft_mr_apply(&ev);
         assert(ft_mr_policy[ft_mr_idx(AF_INET)] == 2);
@@ -2158,6 +2193,42 @@ int main(void)
         ft_mr_apply(&ev);
         ft_mr_apply(&ev);
         assert(ft_mr_policy[ft_mr_idx(AF_INET)] == 0);
+
+        /* An l3mdev rule -- each family gets one with the namespace's first
+         * VRF (vrf_add_fib_rules()) and keeps it after the last VRF goes --
+         * matches only a lookup through a device in a VRF, or a VRF itself
+         * (l3mdev_fib_rule_match()). It holds no group back on its own:
+         * counted by neither family, as the chain reports it added or
+         * deleted, while any other rule still is. A group whose VIF device
+         * is in a VRF is refused for that (ft_mr_derive()). */
+        {
+            static const int families[] = { RTNL_FAMILY_IPMR, RTNL_FAMILY_IP6MR };
+            struct fib_rule l3mdev = { .l3mdev = 1 }, other = { 0 };
+
+            for (unsigned f = 0; f < ARRAY_SIZE(families); f++) {
+                struct fib_rule_notifier_info fri = { .info.family = families[f] };
+                const u8 family = f ? AF_INET6 : AF_INET;
+                struct ft_mr_event *e;
+
+                fri.rule = &l3mdev;
+                e = ft_mr_event_alloc(FIB_EVENT_RULE_ADD, &fri.info);
+                assert(e && !IS_ERR(e) && e->family == family);
+                assert(ft_mr_apply(e) && ft_mr_policy[ft_mr_idx(family)] == 0);
+                free(e);
+                fri.rule = &other;
+                e = ft_mr_event_alloc(FIB_EVENT_RULE_ADD, &fri.info);
+                assert(ft_mr_apply(e) && ft_mr_policy[ft_mr_idx(family)] == 1);
+                free(e);
+                fri.rule = &l3mdev;
+                e = ft_mr_event_alloc(FIB_EVENT_RULE_DEL, &fri.info);
+                assert(ft_mr_apply(e) && ft_mr_policy[ft_mr_idx(family)] == 1);
+                free(e);
+                fri.rule = &other;
+                e = ft_mr_event_alloc(FIB_EVENT_RULE_DEL, &fri.info);
+                assert(ft_mr_apply(e) && ft_mr_policy[ft_mr_idx(family)] == 0);
+                free(e);
+            }
+        }
 
         drop_all();
     }
@@ -2334,7 +2405,7 @@ int main(void)
         static const enum ft_mr_state all[] = {
             FT_MR_PENDING, FT_MR_INSTALLED, FT_MR_BRIDGED, FT_MR_UNCONFIRMED,
             FT_MR_REFUSED_PAUSED,
-            FT_MR_REFUSED_POLICY, FT_MR_REFUSED_WILDCARD,
+            FT_MR_REFUSED_POLICY, FT_MR_REFUSED_VRF, FT_MR_REFUSED_WILDCARD,
             FT_MR_REFUSED_SCOPE, FT_MR_REFUSED_INGRESS, FT_MR_REFUSED_HOST,
             FT_MR_REFUSED_THRESHOLD, FT_MR_REFUSED_LISTENER,
             FT_MR_REFUSED_MTU, FT_MR_REFUSED_XFRM, FT_MR_REFUSED_FILTER,

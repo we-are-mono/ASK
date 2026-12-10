@@ -122,6 +122,20 @@ redirected it, so one such rule anywhere in a family keeps **every** routed
 group of that family in software: `refused-policy`. The count is per family and
 the registration dump makes it right from load.
 
+An l3mdev rule is not counted. The namespace's first VRF adds one to each
+family, unicast and multicast alike (`vrf_add_fib_rules()`), and nothing takes
+them away when the last VRF goes; counted, they kept every routed group in
+software until a reboot. Such a rule matches only a lookup whose device is in a
+VRF or is one (`l3mdev_update_flow()`, `l3mdev_fib_rule_match()`), so it sends
+nothing elsewhere for a group whose VIF devices are in none. A group whose
+parent or an oif VIF device is in a VRF, or is a VRF, is refused on its own:
+`refused-vrf`. ipmr takes such a stream to the VRF's table, and the VRF hands
+an IPv4 one arriving on its slave to ipmr as its own (`vrf_ip_rcv()`), neither
+of which this learner follows. A VRF none of a group's devices is in changes
+nothing about how the group is forwarded, so it holds nothing back. Putting a
+device in a VRF or taking it out raises `NETDEV_CHANGEUPPER`, which asks every
+group again.
+
 **The group.** A specific source and a specific group. `INADDR_ANY` /
 `in6addr_any` as the origin — and the `(*,*)` form ipmr also carries — is
 `refused-wildcard`, because the classifier composes an external *hash* over the
@@ -867,7 +881,8 @@ family over:
 | The MFC entry deleted | `FIB_EVENT_ENTRY_DEL` | retired, `MFC_OFFLOAD` cleared, the mfc put |
 | Its parent or thresholds | `FIB_EVENT_ENTRY_REPLACE` | re-derived; a changed ingress is a delete and an add, because the port is part of the key and `cdx_mc_group_replace()` refuses a changed one |
 | A VIF added or removed | `FIB_EVENT_VIF_*` | every group of that family re-derived: an index only means anything against the table it indexes |
-| A policy rule | `FIB_EVENT_RULE_*` | the family's count moves and every group re-derived |
+| A policy rule | `FIB_EVENT_RULE_*` | the family's count moves and every group re-derived; the default rule and an l3mdev rule count for nothing |
+| A device put in a VRF or taken out of one | `NETDEV_CHANGEUPPER` | every group re-derived; one with a VIF device in a VRF goes to software as `refused-vrf` |
 | An XFRM policy or default added, changed, expired or flushed | `NETEVENT_XFRM_POLICY_UPDATE` (patch 140) | every group re-derived and `mroute_xfrm_changes` counted; an IPv4 group whose copy an output policy governs goes to software as `refused-xfrm`, and one the transaction finds judged under an older generation waits for the next pass |
 | The multicast switch flipped (the service stopping, disabled, or enabled again) | the `multicast` parameter's setter, which wakes both learners | every group re-derived: off, each is `refused-paused` and out of hardware -- rechecked inside the transaction, so a stop that read nothing installed sees nothing added after -- with its watch still armed; on, each is carried again as its contract allows |
 | A port down or unregistering | the netdev chain, beside `ft_mc_device_gone()` | the group's references on it released synchronously and the group re-derived. A port the group copies out of takes only the copies half of the set with it — the listeners and the recorded spec that borrows them — and the ingress stays, so when what is left can still be carried the re-derivation swaps the chain under the same root rather than reading a released ingress as a new key. That is a port that went away with its VIF. One that is only down, or has lost carrier, is still an oif ipmr forwards to and still a listener of the set, and a set with a port that cannot carry is refused whole (`cdx_mc_port_supported()`): the group leaves hardware and is tried again at each refresh up to the retry ceiling, and whenever a port comes back up. The ingress's own port releases the whole set; the installed entry keeps its own hold on the ingress until the worker deletes it, because the backend deletes through that device, so unregistration waits only for the worker it scheduled |
@@ -1039,7 +1054,9 @@ routed through a bridge names the bridge as `in`: the port its stream arrives
 on is the bridged group's to know, and that row — `mcast … routed=eth3/287` —
 names it, with its own copies beside the routed ones. `mroute_policy_rules`
 is the one most likely to be needed: a single non-default ipmr rule keeps a
-whole family in software and nothing else on the box would say so.
+whole family in software and nothing else on the box would say so. It counts
+no l3mdev rule, so a VRF's leaving it at 0 says the rules a VRF left behind
+hold nothing back.
 
 ## Deliberately excluded
 

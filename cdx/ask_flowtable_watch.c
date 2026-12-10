@@ -927,6 +927,10 @@ int ft_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
 			ft_device_retire(dev, &ft_link_invalidations);
 		if (role == FT_DEV_PORT || role == FT_DEV_NAMED)
 			ft_port_stopped(dev);
+		/* And a VIF device put in a VRF or taken out of one, which no MFC
+		 * event reports: every routed group is asked again, one with
+		 * such a device going to software (ft_mr_derive()). */
+		ft_mr_kick();
 		break;
 	}
 	}

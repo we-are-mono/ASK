@@ -120,6 +120,7 @@ static const char *ft_mr_state_text(enum ft_mr_state state)
 	case FT_MR_UNCONFIRMED:		return "pending-confirm";
 	case FT_MR_REFUSED_PAUSED:	return "refused-paused";
 	case FT_MR_REFUSED_POLICY:	return "refused-policy";
+	case FT_MR_REFUSED_VRF:		return "refused-vrf";
 	case FT_MR_REFUSED_WILDCARD:	return "refused-wildcard";
 	case FT_MR_REFUSED_SCOPE:	return "refused-scope";
 	case FT_MR_REFUSED_INGRESS:	return "refused-ingress";
@@ -169,7 +170,9 @@ struct ft_mr_event {
 	struct net_device *dev;
 	unsigned short vif_index;
 	unsigned short vif_flags;
-	bool rule_default;
+	/* A rule that sends no stream anywhere the default table would not:
+	 * the family's default rule, or an l3mdev one (ft_mr_event_alloc()). */
+	bool rule_inert;
 };
 
 static LIST_HEAD(ft_mr_groups);
@@ -656,6 +659,14 @@ static struct net_device *ft_mr_vif_dev(unsigned int idx, int ct)
 	return dev;
 }
 
+/* Whether VIF device `dev` is a VRF (an l3mdev master) or enslaved to one,
+ * which keeps its group in software (ft_mr_derive()). Under RTNL, which every
+ * enslavement and release takes. */
+static bool ft_mr_vrf_dev(const struct net_device *dev)
+{
+	return dev && (netif_is_l3_master(dev) || netif_is_l3_slave(dev));
+}
+
 /* Whether every IPv4 copy of a group leaves untransformed and unblocked by
  * XFRM, which a hardware copy -- one that never takes the output route -- is.
  *
@@ -780,6 +791,23 @@ static enum ft_mr_state ft_mr_derive(struct ft_mr_group *g,
 	 * right from load rather than from the first change. */
 	if (ft_mr_policy[idx])
 		return FT_MR_REFUSED_POLICY;
+	/* A VIF device in a VRF, or a VRF itself. ipmr's rules pick the table
+	 * by the stream's device: the l3mdev rule the namespace's first VRF
+	 * gives each family takes what arrives by such a device, or leaves
+	 * through one, to the VRF's own table (l3mdev_update_flow(),
+	 * l3mdev_fib_rule_match()), and the VRF hands an IPv4 stream arriving on
+	 * its slave to ipmr as its own (vrf_ip_rcv()). This learner reads the
+	 * default table alone, so the group stays in software, its oifs named
+	 * all the same. A VRF none of the group's devices is in changes nothing
+	 * of how it is forwarded, which is why the l3mdev rule counts as no
+	 * policy rule (ft_mr_apply()). Enslaving or releasing a device raises
+	 * NETDEV_CHANGEUPPER, which asks every group again (ft_netdev_event()). */
+	if (ft_mr_vrf_dev(ft_mr_vif_dev(idx, mfc->mfc_parent)))
+		return FT_MR_REFUSED_VRF;
+	for (ct = mfc->mfc_un.res.minvif; ct < mfc->mfc_un.res.maxvif; ct++)
+		if (mfc->mfc_un.res.ttls[ct] != 255 &&
+		    ft_mr_vrf_dev(ft_mr_vif_dev(idx, ct)))
+			return FT_MR_REFUSED_VRF;
 	if (!ft_mr_specific(g->family, &g->src, &g->dst))
 		return FT_MR_REFUSED_WILDCARD;
 	if (!ft_mr_scope_ok(g->family, &g->dst))
@@ -1017,7 +1045,7 @@ static bool ft_mr_apply(struct ft_mr_event *ev)
 	switch (ev->event) {
 	case FIB_EVENT_RULE_ADD:
 	case FIB_EVENT_RULE_DEL:
-		if (ev->rule_default)
+		if (ev->rule_inert)
 			return true;
 		if (ev->event == FIB_EVENT_RULE_ADD)
 			ft_mr_policy[idx]++;
@@ -1147,9 +1175,17 @@ static struct ft_mr_event *ft_mr_event_alloc(unsigned long event,
 	case FIB_EVENT_RULE_ADD:
 	case FIB_EVENT_RULE_DEL:
 		fri = container_of(info, struct fib_rule_notifier_info, info);
-		ev->rule_default = ev->family == AF_INET6 ?
-			ip6mr_rule_default(fri->rule) :
-			ipmr_rule_default(fri->rule);
+		/* An l3mdev rule matches only a lookup through a device that is
+		 * in a VRF or is one (l3mdev_fib_rule_match(), from what
+		 * l3mdev_update_flow() makes of the stream's device), and a
+		 * group with such a VIF device is refused for that itself
+		 * (ft_mr_derive()). Counting it would hold every group in
+		 * software from the namespace's first VRF on: that VRF gives
+		 * every family one (vrf_add_fib_rules()), and nothing removes
+		 * it when the last VRF goes. */
+		ev->rule_inert = fri->rule->l3mdev ||
+			(ev->family == AF_INET6 ? ip6mr_rule_default(fri->rule) :
+						  ipmr_rule_default(fri->rule));
 		break;
 	case FIB_EVENT_VIF_ADD:
 	case FIB_EVENT_VIF_DEL:

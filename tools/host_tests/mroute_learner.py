@@ -73,6 +73,7 @@ def test_mroute_learner(tmp_path):
             "ft_mr_expand",
             "ft_mr_plan_put",
             "ft_mr_vif_dev",
+            "ft_mr_vrf_dev",
             "ft_mr_xfrm_plain",
             "ft_mr_derive",
             "ft_mr_plan_same",
@@ -388,6 +389,19 @@ def test_an_address_change_asks_every_routed_group_again():
     # And a copy riding a bridged group: the route it publishes changes, and
     # the flow carrying it is rebuilt.
     assert "a->listener[i].src_mac" in function(source, "ft_mc_route_same")
+
+
+def test_an_upper_change_asks_every_routed_group_again():
+    """A VIF device enslaved to a VRF, or released from one, raises
+    NETDEV_CHANGEUPPER and no MFC event, and keeps its group in software
+    while it is in one (the first test proves the refusal). The upper change
+    itself has to ask every group again, or an installed group keeps
+    forwarding in hardware what ipmr now takes to the VRF's table until the
+    next refresh."""
+    netdev = function(flowtable_source(), "ft_netdev_event")
+    arm = netdev[netdev.index("case NETDEV_CHANGEUPPER:"):]
+    arm = arm[:arm.index("break;")]
+    assert "ft_mr_kick();" in arm
 
 
 def test_exit_drains_before_the_module_text_goes_away():
