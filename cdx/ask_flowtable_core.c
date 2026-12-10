@@ -2430,11 +2430,35 @@ static bool ft_tc_offer_refused(const struct flow_cls_offload *cls, const struct
 	return true;
 }
 
+/* Whether the direction inserts or strips a tunnel, 6o4 or 4o6. */
+bool ft_rule_tunnel(const struct cdx_ft_rule *rule)
+{
+	return rule->in_tunnel.present || rule->out_tunnel.present;
+}
+
+/* Whether a VRF holds the direction's tunnel in software: while init_net has
+ * an l3mdev master (cdx_net_l3mdev()), Linux may take the outer packets
+ * through paths the hardware's insert and strip skip, and the outer hooks'
+ * judge does not probe. A lower device enslaved to a VRF has them cross the
+ * master's prerouting and input, or output and postrouting
+ * (drivers/net/vrf.c); and with the tunnel's local address in a VRF a route
+ * leaked into, a strip's outer packet is forwarded to it -- the forward
+ * chain and the forward policy check (ip_forward(), xfrm4_policy_check()),
+ * postrouting out of the master, vrf_local_xmit(), then prerouting and input
+ * with the master -- before the tunnel takes it, and a 4o6 one's inbound
+ * policy is matched against the master, not loopback. Both
+ * directions are held, as for the strip's hooks (ft_parse()): nothing offers
+ * a strip again but its insert's software traffic. Asked at admission and by
+ * the recheck (ft_entry_bounded()); a VRF registering retires the rest
+ * (ft_changes_cover()). */
+static bool ft_tunnel_vrf_held(const struct cdx_ft_rule *rule)
+{
+	return ft_rule_tunnel(rule) && cdx_net_l3mdev(&init_net);
+}
+
 static bool ft_tunnel_inbound_allowed(const struct cdx_ft_tunnel *tunnel)
 {
 	struct flowi flow = {};
-	struct net_device *lower;
-	int oif;
 
 	if (!tunnel->present)
 		return true;
@@ -2461,22 +2485,13 @@ static bool ft_tunnel_inbound_allowed(const struct cdx_ft_tunnel *tunnel)
 	 * inner-tuple hit. The normal policy generation check also retires this
 	 * direction when that answer changes. The outer packet is delivered
 	 * locally, so Linux checks it with the local route's device as the
-	 * flow's (cdx_local_in_oif()): a `dev <vrf>` policy covers it on a port
-	 * enslaved to that VRF. Enslaving or releasing the lower device retires
-	 * the direction (NETDEV_CHANGEUPPER, ft_netdev_event()), so this is
-	 * asked again on readmission. The lower device is found under the
-	 * admission's RTNL, which resolved the index; one gone since leaves
-	 * loopback, and the direction goes with it. */
-	lower = __dev_get_by_index(&init_net, tunnel->lower_ifindex);
-	rcu_read_lock();
-	oif = lower ? cdx_local_in_oif(lower, AF_INET6, &tunnel->local.in6) :
-		      LOOPBACK_IFINDEX;
-	rcu_read_unlock();
+	 * flow's: loopback, as a VRF holds the direction before this is asked
+	 * (ft_tunnel_vrf_held()). */
 	flow.u.ip6.saddr = tunnel->remote.in6;
 	flow.u.ip6.daddr = tunnel->local.in6;
 	flow.u.ip6.flowi6_proto = tunnel->proto;
 	flow.u.ip6.flowi6_iif = tunnel->lower_ifindex;
-	flow.u.ip6.flowi6_oif = oif;
+	flow.u.ip6.flowi6_oif = LOOPBACK_IFINDEX;
 	return xfrm_flowtable_in_plain(&init_net, &flow, AF_INET6);
 }
 
@@ -2660,7 +2675,8 @@ static int ft_parse(struct cdx_ft_binding *binding,
 		return vlans;
 	}
 	out->in_vlans = vlans;
-	if (ft_bridge_egress_filtered(out) || !ft_tunnel_inbound_allowed(&out->in_tunnel))
+	if (ft_bridge_egress_filtered(out) || ft_tunnel_vrf_held(out) ||
+	    !ft_tunnel_inbound_allowed(&out->in_tunnel))
 		return ask_refuse(-EOPNOTSUPP);
 	/* A tunnel carries one family inside the other, and the mode the device
 	 * decided has to be the one the flow's family asks for: a sit device
@@ -3412,6 +3428,13 @@ static bool ft_entry_bounded(struct cdx_ft_entry *entry)
 {
 	if (ft_bridge_egress_filtered(&entry->rule)) {
 		ft_owner_invalidate(entry->owner, &ft_admission_invalidations);
+		return false;
+	}
+	/* A VRF that came to be after its admission -- one registered while
+	 * the direction was on its way to the table, past the walk the
+	 * registration asked for (ft_changes_cover()). */
+	if (ft_tunnel_vrf_held(&entry->rule)) {
+		ft_owner_invalidate(entry->owner, &ft_link_invalidations);
 		return false;
 	}
 	if (!ft_egress_mtu_current(&entry->rule)) {

@@ -388,21 +388,32 @@ int main(void)
 		       steer_kicks == was_kicks);
 	}
 
-	/* A port enslaved to a VRF: its packets leave output with the master
-	 * as their device, which the adapter's judge does not probe, so the
-	 * seal declines them, looking nothing up and asking nothing; released,
-	 * it seals again. */
+	/* A VRF in the port's namespace, the port enslaved to none or to one:
+	 * an enslaved port's packets leave output with the master as their
+	 * device, which the adapter's judge does not probe, and a route leaked
+	 * across VRFs can move any port's onto one. So the seal declines them,
+	 * looking nothing up and asking nothing, whichever VRFs there are; once
+	 * the last is gone, it seals again. */
 	{
 		const unsigned int was_asks = asks, was_judged = seal_judged,
 				   looked = xfrm_model.lookups[XFRM_POLICY_OUT];
 
-		l3mdev_master_of[wan.ifindex] = 9;
+		l3mdev_masters = 1;
 		assert(!seal(&peer, &cookie) && !seal(&peer, &cookie2));
+		l3mdev_masters = 2;
+		assert(!seal(&peer, &cookie));
+		l3mdev_masters = 1;
+		assert(!seal(&peer, &cookie));
 		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked &&
 		       asks == was_asks && seal_judged == was_judged);
-		l3mdev_master_of[wan.ifindex] = 0;
+		l3mdev_masters = 0;
 		assert(seal(&peer, &cookie));
 	}
+	/* An ipvlan in l3s mode on the port changes only what it receives: the
+	 * seal sends as before. */
+	l3s_lower_ifindex = wan.ifindex;
+	assert(seal(&peer, &cookie));
+	l3s_lower_ifindex = 0;
 
 	/* An nftables commit -- a drop rule added at output, say -- declines
 	 * the very next packet; the adapter judges again under the new ruleset.

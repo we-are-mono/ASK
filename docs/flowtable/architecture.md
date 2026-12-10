@@ -715,18 +715,32 @@ locally), its steer is held without asking the adapter and each of its steered
 frames takes the port's own receive: the socket's receive applies such a
 policy (`xfrm4_policy_check()`), and the fast path does not. "Delivered
 locally" means the local route's device, which that check matches a policy's
-`dev` against: the port's VRF master when the port is enslaved to one
-(`ip_rt_get_dev()`), and loopback otherwise (`cdx_wg_outer_xfrm_oif()`).
-A port enslaved to a VRF holds every steer and seal of its tunnels
-(`cdx_wg_port_vrf()`): Linux runs a received packet past prerouting a second
-time, and past input, with the master as its device, and a sent one past
-output and postrouting with the master (`drivers/net/vrf.c`), which the
-adapter's judge does not probe, and
-an unbound WireGuard socket takes a VRF's packets only with
-`udp_l3mdev_accept` set, which the steer's owner check does not read.
-Enslaving or releasing the port is seen by the next frame and tick. The log says why
+`dev` against: loopback while the namespace has no VRF (`ip_rt_get_dev()`),
+and otherwise the VRF master of whichever device holds the router's address --
+which a route leaked across VRFs can put in a VRF the port is not in, so
+nothing read off the port names it.
+So any l3mdev (VRF) master in the port's namespace holds every steer and seal
+of its tunnels (`cdx_wg_vrf()`), the port enslaved or not: Linux runs an
+enslaved port's received packet past prerouting a second time, and past input,
+with the master as its device, and a sent one past output and postrouting with
+the master (`drivers/net/vrf.c`), which the adapter's judge does not probe; an
+unbound WireGuard socket takes a VRF's packets only with `udp_l3mdev_accept`
+set, which the steer's owner check does not read; and a port in no VRF may
+have its peer's packets delivered on a master by a leaked route. cdx counts
+init_net's VRFs afresh under RTNL whenever one registers or unregisters
+(`cdx_net_l3mdev()`), and says any other namespace has one; frames and the
+tick read the count, so a VRF made or removed is seen by the next frame and
+tick. Every 6o4 and 4o6 tunnel is held the same way (below). An ipvlan in l3s
+mode on the port is no VRF master -- it carries `IFF_L3MDEV_RX_HANDLER` -- but
+Linux routes what the port receives as the slave holding its destination
+would, and input sees it on the slave (`ipvlan_l3_rcv()`,
+`ipvlan_nf_input()`), so the socket, its policy check and the rules that take
+the peer's packets are the slave's: the steers hold while the port carries the
+flag (`cdx_wg_l3s()`), read off the port per frame and at the tick, as ipvlan
+sets and clears it with no event on the port. The seal is not held for it:
+sent packets route as any other. The log says why
 a steer is held as it is held, and again when the reason changes -- the hooks,
-a policy -- never once a tick.
+a policy, a VRF, an ipvlan -- never once a tick.
 
 No WireGuard queue is held active (`cdx_wg_fq_opts()`). A held queue is in no
 work queue while its portal holds an entry of it, and the portals' prioritized
@@ -788,6 +802,24 @@ admitted alone would keep the connection's download in software for its life,
 long after the rule went. Held together, the upload stays on the software fast
 path, whose refresh offers the flow about once a second, and the first offer
 after the rule goes takes both directions in.
+
+A VRF takes a tunnel's outer packets past what the hardware's insert and
+strip skip and the outer hooks' judge does not probe. A lower device (a VLAN,
+a ppp unit, a bridge) enslaved to one has them cross the master's prerouting
+and input, or output and postrouting (`drivers/net/vrf.c`). With the port and
+the lower device in no VRF but the tunnel's local address in one a route
+leaks into, a strip's outer packet is forwarded there -- the forward chain
+and the forward policy check (`ip_forward()`, `xfrm4_policy_check()`),
+postrouting out of the master, `vrf_local_xmit()`, then prerouting and input
+with the master -- before the tunnel takes it; a 4o6 one's inbound policy is
+then matched against the master, not loopback. So while init_net has any
+l3mdev master (`cdx_net_l3mdev()`), both directions of every 6o4 and 4o6
+tunnel -- the strip and, as above, its insert -- are refused at admission
+(`ft_tunnel_vrf_held()`) and retired by the recheck; a VRF registering has the
+retirement worker's next walk retire them as well, and once the last is gone
+the next offer takes both in. Without a VRF a 6o4 strip asks no inbound
+policy: Linux checks none on its outer packet (`tunnel64_protocol` has
+`no_policy`, and `ipip6_rcv()` checks none).
 
 What remains:
 

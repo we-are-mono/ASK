@@ -696,6 +696,8 @@ static void ft_stopped_workfn(struct work_struct *work)
  * from the atomic netevent. */
 atomic64_t ft_mr_xfrm_changes = ATOMIC64_INIT(0);
 
+static void ft_retire_tunnels(void);
+
 int ft_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
@@ -714,6 +716,9 @@ int ft_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
 		ft_wifi_reconsider(dev);
 		/* And a WireGuard device that already exists. */
 		ft_wg_reconsider(dev);
+		/* And a VRF, which holds every tunnel from now on. */
+		if (netif_is_l3_master(dev))
+			ft_retire_tunnels();
 		break;
 	case NETDEV_UP:
 	case NETDEV_DOWN:
@@ -979,6 +984,9 @@ struct ft_changes {
 	 * first, and what it counts as: it retires every direction that looks
 	 * a route up in the family and follows every SA whose peer is in it. */
 	atomic64_t *family[2];
+	/* A VRF registered, which retires every direction through a tunnel:
+	 * admission holds those while one stands (ft_parse()). */
+	bool vrf;
 };
 
 /* What the notifiers noted, under ft_watch_lock; and what the retirement
@@ -1221,6 +1229,9 @@ static atomic64_t *ft_changes_cover(const struct ft_changes *c,
 		return counter;
 	if (ft_routes_cover(c, &entry->rule))
 		return &ft_route_invalidations;
+	/* Whether or not the VRF still stands: readmission asks. */
+	if (c->vrf && ft_rule_tunnel(&entry->rule))
+		return &ft_link_invalidations;
 	if (c->any_policy)
 		return &ft_ipsec_policy_invalidations;
 	for (i = 0; i < c->policies; i++)
@@ -1264,14 +1275,16 @@ bool ft_changes_apply(void)
 	memcpy(c->policy, ft_changes.policy, c->policies * sizeof(c->policy[0]));
 	c->any_policy = ft_changes.any_policy;
 	c->every = ft_changes.every;
+	c->vrf = ft_changes.vrf;
 	ft_changes.policies = 0;
 	ft_changes.any_policy = false;
 	ft_changes.every = NULL;
+	ft_changes.vrf = false;
 	spin_unlock_bh(&ft_watch_lock);
 	if (c->every)
 		ft_ipsec_all_moved();
 	if (!c->routes[0] && !c->routes[1] && !c->family[0] && !c->family[1] &&
-	    !c->policies && !c->any_policy && !c->every)
+	    !c->policies && !c->any_policy && !c->every && !c->vrf)
 		return false;
 	memset(&fl, 0, sizeof(fl));
 	list_for_each_entry(entry, &ft_neigh_entries, neigh_list) {
@@ -1400,6 +1413,18 @@ static void ft_retire_family(u8 family, atomic64_t *counter)
 	spin_lock_bh(&ft_watch_lock);
 	if (!ft_changes.family[f])
 		ft_changes.family[f] = counter;
+	spin_unlock_bh(&ft_watch_lock);
+	ft_retire_kick();
+}
+
+/* A VRF registered: every direction through a tunnel retired, which
+ * admission holds while one stands (ft_parse()), noted like a route's change
+ * for the retirement worker's next walk. One published after that walk is
+ * the recheck's (ft_entry_bounded()). */
+static void ft_retire_tunnels(void)
+{
+	spin_lock_bh(&ft_watch_lock);
+	ft_changes.vrf = true;
 	spin_unlock_bh(&ft_watch_lock);
 	ft_retire_kick();
 }

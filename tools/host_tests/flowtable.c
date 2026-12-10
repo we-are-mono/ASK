@@ -1574,18 +1574,22 @@ static bool xfrm_selector_match(const struct xfrm_selector *sel, const struct fl
     return (!sel->prefixlen_s || !memcmp(&sel->saddr.in6, &fl->u.ip6.saddr, 16)) &&
            (!sel->prefixlen_d || !memcmp(&sel->daddr.in6, &fl->u.ip6.daddr, 16));
 }
-/* VRF enslavement, as cdx_local_in_oif() asks it of a device: a case that
- * enslaves a tunnel's lower device names it and its master here. */
-static int vrf_slave_ifindex, vrf_master_ifindex;
-static int l3mdev_master_ifindex_rcu(const struct net_device *dev)
+/* The l3mdev (VRF) masters in init_net, as cdx's notifier counts them for
+ * cdx_net_l3mdev(), whichever devices they enslave; and the device a case
+ * registers as one, which the adapter's notifier asks netif_is_l3_master(). */
+static int l3mdev_masters;
+static const struct net_device *l3mdev_master;
+static bool cdx_net_l3mdev(const struct net *net)
 {
-    assert(dev && dev->ifindex > 0);
-    return dev->ifindex == vrf_slave_ifindex ? vrf_master_ifindex : 0;
+    assert(net == &init_net);
+    return l3mdev_masters != 0;
 }
-static bool rt6_need_strict(const struct in6_addr *daddr)
+static bool netif_is_l3_master(const struct net_device *dev)
 {
-    return ipv6_addr_type(daddr) & (IPV6_ADDR_MULTICAST | IPV6_ADDR_LINKLOCAL | IPV6_ADDR_LOOPBACK);
+    return dev == l3mdev_master;
 }
+/* Defined with the parser, asked by the retirement worker's walk ahead of it. */
+bool ft_rule_tunnel(const struct cdx_ft_rule *rule);
 static struct flowi last_tunnel_policy;
 static bool xfrm_flowtable_in_plain(struct net *net, const struct flowi *flow, u16 family)
 {
@@ -5093,22 +5097,8 @@ static void test_tunnel(void)
     assert(last_tunnel_policy.u.ip6.flowi6_proto == IPPROTO_IPIP);
     assert(last_tunnel_policy.u.ip6.flowi6_iif == ingress_tunnel.lower_ifindex);
     assert(last_tunnel_policy.u.ip6.flowi6_oif == LOOPBACK_IFINDEX);
-    /* Enslaved to a VRF, the same: IPv6 makes the local route's device the
-     * master (ip6_rt_get_dev_rcu()), save for a link-local, multicast or
-     * loopback address, which stays on loopback. */
-    vrf_slave_ifindex = ingress_tunnel.lower_ifindex;
-    vrf_master_ifindex = 99;
-    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
-    assert(last_tunnel_policy.u.ip6.flowi6_oif == 99);
-    {
-        const struct in6_addr link_local = { .s6_addr = { 0xfe, 0x80, [15] = 1 } };
-        const struct net_device *lower = __dev_get_by_index(&init_net, vrf_slave_ifindex);
-
-        assert(lower);
-        assert(cdx_local_in_oif(lower, AF_INET6, &link_local) == LOOPBACK_IFINDEX);
-        assert(cdx_local_in_oif(lower, AF_INET, &ingress_tunnel.saddr.ip) == 99);
-    }
-    vrf_slave_ifindex = vrf_master_ifindex = 0;
+    /* With a VRF in the namespace it is held before policy is asked
+     * (test_tunnel_vrf()). */
     tunnel_policy_allowed = false;
     assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
     tunnel_policy_allowed = true;
@@ -7930,6 +7920,104 @@ static void test_tunnel_received_hooks(void)
         assert(tunnel_received_installed && last_tunnel_received.ifindex == sit.ifindex &&
                last_tunnel_received.lower_ifindex == out.ifindex);
         tunnel_received_clear = true;
+        ft_retire_workfn(NULL);
+        assert(!ft_count);
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    }
+}
+
+/* A VRF in init_net, no tunnel's lower device enslaved to it. A lower device
+ * enslaved to one has Linux run the outer packets past the master's
+ * prerouting and input, or output and postrouting; and with the tunnel's
+ * local address in a VRF a route leaked into, they are forwarded to the
+ * master -- forward chain, forward policy, postrouting, then prerouting and
+ * input with the master -- before the tunnel takes them. The hardware's
+ * insert and strip skip all of it. So while one stands every direction
+ * through a tunnel, 6o4 or 4o6, strip or insert, is held: refused at
+ * admission and retired when a VRF registers, by the retirement worker's
+ * next walk, or by the next offer or counter pass; a direction with no
+ * tunnel is not. With the last VRF gone they are admitted again; with
+ * none, nothing is held. */
+static void test_tunnel_vrf(void)
+{
+    static void (*const tunnels[])(void) = {
+        ip6tnl_in_fixture, ip6tnl_out_fixture, sit_in_fixture, sit_out_fixture,
+    };
+    struct net_device vrf = { .ifindex = 40, .mtu = 65575 };
+    struct cdx_ft_rule decoded;
+    u64 links;
+
+    for (unsigned t = 0; t < 4; t++) {
+        tunnels[t]();
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    }
+    for (int vrfs = 1; vrfs >= 0; vrfs--) {
+        l3mdev_masters = vrfs + 1;
+        for (unsigned t = 0; t < 4; t++) {
+            tunnels[t]();
+            assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+        }
+        fixture();
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    }
+    l3mdev_masters = 0;
+    for (unsigned t = 0; t < 4; t++) {
+        tunnels[t]();
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    }
+
+    /* Installed, then a VRF comes: its registration has the worker's walk
+     * retire the direction; or one past that walk is retired by its next
+     * offer, or by the counter pass. */
+    for (unsigned pass = 0; pass < 3; pass++) {
+        for (unsigned t = 0; t < 4; t++) {
+            tunnels[t]();
+            cls.command = FLOW_CLS_REPLACE;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+            links = ft_link_invalidations;
+            l3mdev_masters = 1;
+            if (pass == 0) {
+                l3mdev_master = &vrf;
+                device_event(&vrf, NETDEV_REGISTER, false);
+                l3mdev_master = NULL;
+                assert(!handle.invalid);
+            } else if (pass == 1) {
+                assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+                assert(handle.invalid && ft_link_invalidations == links + 1);
+            } else {
+                cdx_ft_begin();
+                ft_stats_report(ft_find(&binding, cls.cookie));
+                cdx_ft_end();
+                assert(handle.invalid && ft_link_invalidations == links + 1);
+            }
+            ft_retire_workfn(NULL);
+            assert(handle.invalid && ft_link_invalidations == links + 1 && !ft_count);
+            drop_dev_records();
+            assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+            l3mdev_masters = 0;
+        }
+    }
+
+    /* A direction with no tunnel stays installed through a VRF's
+     * registration, and through its offers and counter passes. */
+    {
+        fixture();
+        cls.command = FLOW_CLS_REPLACE;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        links = ft_link_invalidations;
+        l3mdev_masters = 1;
+        l3mdev_master = &vrf;
+        device_event(&vrf, NETDEV_REGISTER, false);
+        l3mdev_master = NULL;
+        ft_retire_workfn(NULL);
+        assert(!handle.invalid && ft_count == 1 && ft_link_invalidations == links);
+        cdx_ft_begin();
+        ft_stats_report(ft_find(&binding, cls.cookie));
+        cdx_ft_end();
+        assert(!handle.invalid && ft_count == 1);
+        l3mdev_masters = 0;
+        ft_handle_invalidate(&handle, &ft_link_invalidations);
         ft_retire_workfn(NULL);
         assert(!ft_count);
         drop_dev_records();
@@ -13767,6 +13855,7 @@ int main(void)
     test_crossed_devices();
     test_tunnel_outer_hooks();
     test_tunnel_received_hooks();
+    test_tunnel_vrf();
     test_software_tc();
     test_software_tc_arrival();
     test_software_tc_loosened();

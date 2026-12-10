@@ -68,7 +68,7 @@ def test_decoder_and_lifecycle(tmp_path):
              "ft_prefix_holds", "ft_prefix_start", "ft_route_find", "ft_route_common", "ft_route_merge",
              "ft_route_changed", "ft_policy_changed", "ft_route_covered", "ft_route_noted",
              "ft_routes_cover", "ft_family_cover", "ft_changes_cover", "ft_changes_apply",
-             "ft_route_event", "ft_route6_event", "ft_neigh_event", "ft_retire_all", "ft_retire_family",
+             "ft_route_event", "ft_route6_event", "ft_neigh_event", "ft_retire_all", "ft_retire_family", "ft_retire_tunnels",
              "ft_nh_synced", "ft_fib_event", "ft_nexthop_event",
              "ft_ppp_rx_overhead", "ft_tunnel_under",
              "ft_dev_stats_release",
@@ -82,7 +82,7 @@ def test_decoder_and_lifecycle(tmp_path):
              "ft_tc_held_find", "ft_tc_held_note", "ft_tc_held_spend", "ft_tc_held_forget",
              "ft_destroy_defer", "ft_retire_deferred", "ft_deferred_destroys_drop", "ft_retire_batch",
              "ft_owner_retired", "ft_retire_workfn", "ft_settle_workfn", "ft_endpoint", "ft_exact6", "ft_qos_class_valid", "ft_qos_class", "ft_qos_remarks", "ft_qos_params_check", "ft_tuple_matches", "ft_nat_edit", "ft_translation",
-             "ft_vlan_lower", "ft_bridge_vlan", "ft_bridge_port_one", "ft_bridge_port", "ft_tunnel_dev", "ft_tunnel_hop", "ft_session_current", "ft_path_stack", "ft_same_tags", "ft_vlan_match", "ft_vlan_actions", "ft_port_arriving", "ft_mtu_less", "ft_port_mtu", "ft_rule_stripped", "ft_arriving", "ft_handed_on", "ft_rule_handed_on", "ft_mtu_carried", "ft_detours", "ft_ipv6_dev_mtu", "ft_egress_mtu_current", "ft_mtu_refused", "ft_fast_path", "ft_software_reoffers", "ft_tc_rx_bit", "ft_tc_side", "ft_rule_tc_soft", "ft_tc_offer_refused", "ft_bridge_egress_filtered", "ft_tunnel_inbound_allowed", "ft_parse", "ft_same_key", "ft_key_hash",
+             "ft_vlan_lower", "ft_bridge_vlan", "ft_bridge_port_one", "ft_bridge_port", "ft_tunnel_dev", "ft_tunnel_hop", "ft_session_current", "ft_path_stack", "ft_same_tags", "ft_vlan_match", "ft_vlan_actions", "ft_port_arriving", "ft_mtu_less", "ft_port_mtu", "ft_rule_stripped", "ft_arriving", "ft_handed_on", "ft_rule_handed_on", "ft_mtu_carried", "ft_detours", "ft_ipv6_dev_mtu", "ft_egress_mtu_current", "ft_mtu_refused", "ft_fast_path", "ft_software_reoffers", "ft_tc_rx_bit", "ft_tc_side", "ft_rule_tc_soft", "ft_tc_offer_refused", "ft_bridge_egress_filtered", "ft_rule_tunnel", "ft_tunnel_vrf_held", "ft_tunnel_inbound_allowed", "ft_parse", "ft_same_key", "ft_key_hash",
              "ft_key_holder", "ft_entry_alloc", "ft_install", "ft_install_current",
              # What a tc answer letting go of something retires, and what a
              # direction's admission retires after a scan that missed it: a
@@ -123,13 +123,10 @@ def test_decoder_and_lifecycle(tmp_path):
     owner = ["ft_nf_handle", "ft_nf_owner_valid", "ft_nf_owner_invalidate", "ft_nf_owner_account",
              "ft_nf_owner_used", "ft_nf_owner_release"]
     (tmp_path / "flowtable_production.inc").write_text(
-        # The local route's device a strip's inbound policy check names,
-        # shared with the WireGuard steers.
-        function(hardware, "cdx_local_in_oif")
         # What a policy change keeps of its policy, past the harness's own
         # selector; and the set the route and policy notifiers note changes
         # in, with its bounds, as declared.
-        + re.search(r"^struct ft_policy_change \{.*?^\};\n", source, re.M | re.S).group()
+        re.search(r"^struct ft_policy_change \{.*?^\};\n", source, re.M | re.S).group()
         + source[source.index("#define FT_ROUTE_CHANGES"):
                  source.index("/* Whether @addr is in the prefix")]
         # The stopped-port sweep's queue, lock and work item, as declared.

@@ -189,7 +189,7 @@ struct net_device {
     char name[8];
     struct net *net;
     unsigned type, addr_len, reg_state, mtu;
-    bool l3_slave, running, carrier, switch_port;
+    bool l3_slave, l3_master, running, carrier, switch_port;
     u8 dev_addr[6], perm_addr[6];
     int ifindex;
     const struct rtnl_link_ops *rtnl_link_ops;
@@ -208,12 +208,23 @@ static int netif_get_port_parent_id(struct net_device *d, struct netdev_phys_ite
 #define dev_net(d) ((d)->net)
 #define net_eq(a,b) ((a) == (b))
 #define netif_is_l3_slave(d) ((d)->l3_slave)
+#define netif_is_l3_master(d) ((d)->l3_master)
 #define netif_running(d) ((d)->running)
 #define netif_carrier_ok(d) ((d)->carrier)
+/* The devices listed, in any namespace, as for_each_netdev() walks one's:
+ * the core lists a device before its NETDEV_REGISTER and unlists it before
+ * its NETDEV_UNREGISTER. */
+static struct net_device *listed[8];
+static unsigned nlisted;
+#define for_each_netdev(n, d) \
+    for (unsigned listed_ = 0; listed_ < nlisted; listed_++) \
+        if (((d) = listed[listed_])->net != (n)) {} else
 #define NETDEV_PRE_UP 1
 #define NETDEV_UP 2
 #define NETDEV_CHANGE 3
 #define NETDEV_CHANGEMTU 4
+#define NETDEV_REGISTER 5
+#define NETDEV_UNREGISTER 6
 #define NOTIFY_DONE 0
 #define netdev_err(...) ((void)0)
 struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };
@@ -2193,6 +2204,58 @@ static void test_backend(void)
     test_restart_root(&in, &out, &info, &rule, &stats);
 }
 
+/* A device registered or unregistered: listed or unlisted first, as the core
+ * does, then the notifier. */
+static void l3mdev_event(struct net_device *dev, unsigned long event)
+{
+    struct netdev_notifier_info info = { .dev = dev };
+
+    if (event == NETDEV_REGISTER) {
+        assert(nlisted < 8);
+        listed[nlisted++] = dev;
+    } else {
+        for (unsigned i = 0; i < nlisted; i++)
+            if (listed[i] == dev)
+                listed[i--] = listed[--nlisted];
+    }
+    rtnl = true;
+    assert(cdx_ft_netdev_event(NULL, event, &info) == NOTIFY_DONE);
+    rtnl = false;
+}
+
+/* cdx_net_l3mdev(): whether init_net has a VRF, from the devices listed
+ * there whenever one registers or unregisters, so an unregistration raised
+ * again -- as for a device whose references are slow to go -- or one this
+ * notifier saw no registration for unbalances nothing; any other namespace
+ * is said to have one. A port or another namespace's VRF counts for none. */
+static void test_l3mdev_count(void)
+{
+    struct net_device port = { .name = "eth4", .net = &init_net },
+                      vrf_a = { .name = "vrf-a", .net = &init_net, .l3_master = true },
+                      vrf_b = { .name = "vrf-b", .net = &init_net, .l3_master = true },
+                      vrf_o = { .name = "vrf-o", .net = &other_net, .l3_master = true };
+
+    assert(!cdx_net_l3mdev(&init_net) && cdx_net_l3mdev(&other_net));
+    l3mdev_event(&port, NETDEV_REGISTER);
+    l3mdev_event(&vrf_o, NETDEV_REGISTER);
+    assert(!cdx_net_l3mdev(&init_net));
+    l3mdev_event(&vrf_a, NETDEV_REGISTER);
+    assert(cdx_net_l3mdev(&init_net));
+    l3mdev_event(&vrf_b, NETDEV_REGISTER);
+    l3mdev_event(&vrf_a, NETDEV_UNREGISTER);
+    l3mdev_event(&vrf_a, NETDEV_UNREGISTER);
+    assert(cdx_net_l3mdev(&init_net));
+    l3mdev_event(&vrf_b, NETDEV_UNREGISTER);
+    assert(!cdx_net_l3mdev(&init_net));
+    l3mdev_event(&vrf_b, NETDEV_UNREGISTER);
+    l3mdev_event(&vrf_a, NETDEV_REGISTER);
+    assert(cdx_net_l3mdev(&init_net));
+    l3mdev_event(&vrf_a, NETDEV_UNREGISTER);
+    l3mdev_event(&vrf_o, NETDEV_UNREGISTER);
+    l3mdev_event(&port, NETDEV_UNREGISTER);
+    assert(!cdx_net_l3mdev(&init_net) && !nlisted);
+}
+
 static void test_tunnel_keys(void)
 {
     for (unsigned ipv6 = 0; ipv6 < 2; ipv6++) {
@@ -2272,6 +2335,7 @@ int main(void)
            !(control_queue.flags & WQ_MEM_RECLAIM) && control_queue.max_active == 0);
     test_tunnel_keys();
     test_session_keys();
+    test_l3mdev_count();
     /* The ports carry the address the rule claims as its source. That is not
      * decoration: admission refuses any direction whose src_mac is not the
      * egress port's current address, so a fixture where they disagree

@@ -1095,6 +1095,7 @@ bool ft_neigh_used(struct cdx_ft_entry *entry, bool active);
 bool ft_changes_apply(void);
 void ft_invalidate_work(struct work_struct *work);
 bool ft_entry_uses(const struct cdx_ft_entry *entry, const struct net_device *dev);
+bool ft_rule_tunnel(const struct cdx_ft_rule *rule);
 int ft_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr);
 int ft_neigh_event(struct notifier_block *nb, unsigned long event, void *ptr);
 int ft_fib_event(struct notifier_block *nb, unsigned long event, void *ptr);

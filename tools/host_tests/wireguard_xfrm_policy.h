@@ -129,34 +129,23 @@ static bool xfrm_flowtable_in_plain(struct net *net, const struct flowi *fl, u16
 	return xfrm_model_plain(net, fl, family, XFRM_POLICY_IN);
 }
 
-/* VRF enslavement, by device index: the index of the l3mdev master a device
- * is enslaved to, 0 for none, as cdx_local_in_oif() and cdx_wg_port_vrf()
- * ask it. The includer has defined struct net_device, with its ifindex, and
- * rcu_depth. */
-#ifndef AF_INET6
-#define AF_INET6		10
-#endif
-#define L3MDEV_DEVS		16
-static int l3mdev_master_of[L3MDEV_DEVS];
+/* The l3mdev (VRF) masters in the namespace, as cdx's notifier counts them
+ * for cdx_net_l3mdev(), which cdx_wg_vrf() asks: a case makes or removes
+ * VRFs by setting this, whichever device, if any, it enslaves. */
+static int l3mdev_masters;
 
-static bool netif_is_l3_slave(const struct net_device *dev)
+static bool cdx_net_l3mdev(const struct net *net)
 {
-	assert(dev->ifindex > 0 && dev->ifindex < L3MDEV_DEVS);
-	return l3mdev_master_of[dev->ifindex] != 0;
+	assert(net == &init_net);
+	return l3mdev_masters != 0;
 }
 
-/* Under RCU, as the kernel's is: the includer counts its read sections in
- * rcu_depth. */
-static int l3mdev_master_ifindex_rcu(const struct net_device *dev)
-{
-	assert(rcu_depth && dev->ifindex > 0 && dev->ifindex < L3MDEV_DEVS);
-	return l3mdev_master_of[dev->ifindex];
-}
+/* The device, by index, an ipvlan in l3s mode rides, which carries
+ * IFF_L3MDEV_RX_HANDLER, as cdx_wg_l3s() asks it; 0 for none. The includer
+ * has defined struct net_device, with its ifindex. */
+static int l3s_lower_ifindex;
 
-/* Only IPv4 outer headers here. */
-struct in6_addr;
-static bool rt6_need_strict(const struct in6_addr *daddr)
+static bool netif_has_l3_rx_handler(const struct net_device *dev)
 {
-	assert(!"an IPv6 address asked of the WireGuard fast path");
-	return false;
+	return l3s_lower_ifindex && dev->ifindex == l3s_lower_ifindex;
 }
