@@ -39,13 +39,11 @@ import asyncio
 import errno
 import ipaddress
 import json
-import os
 import re
 import secrets
 import socket
 import statistics
 import struct
-import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,6 +52,7 @@ import pytest
 import pytest_asyncio
 
 from _topology import TARGET_WAN_IF
+from _wan_host import checksum as _checksum, host as _host, inject_interface as _inject_interface
 from ask_orch.artifacts import record
 from ask_orch.commands import command, read
 from ask_orch.lifecycle import CleanupStack, checked
@@ -117,13 +116,6 @@ CONNTRACK_TABLE = f'''table inet {TABLE} {{
 }}'''
 
 
-def _host(*argv):
-    """A command on this host, the WAN host, which sends the flood."""
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, (argv, result.stdout, result.stderr)
-    return result.stdout
-
-
 async def _write(r, path, value):
     """Write a /proc or /sys file on the DUT. The agent's rc is the byte count
     written, so success is a zero errno, not a zero rc."""
@@ -144,19 +136,6 @@ def _eui64_link_local(mac):
     octets = bytearray(bytes.fromhex(mac.replace(":", "")))
     octets[0] ^= 0x02
     return str(ipaddress.IPv6Address(b"\xfe\x80" + bytes(6) + octets[:3] + b"\xff\xfe" + octets[3:]))
-
-
-def _inject_interface():
-    """The WAN host's interface toward the DUT: ASK_WAN_INJECT_IF, or the one
-    holding the WAN traffic endpoint."""
-    configured = os.environ.get("ASK_WAN_INJECT_IF")
-    if configured:
-        return configured
-    endpoint = os.environ.get("ASK_WAN_IPERF_IP", "")
-    for link in json.loads(_host("ip", "-j", "-4", "addr")):
-        if any(a.get("local") == endpoint for a in link["addr_info"]):
-            return link["ifname"]
-    pytest.fail("set ASK_WAN_INJECT_IF to the WAN host's interface toward the DUT")
 
 
 @pytest_asyncio.fixture
@@ -269,13 +248,6 @@ async def _gauge(r, family):
     found = re.search(rf"^{tag}: inuse (\d+) memory (\d+)$", text, re.M)
     assert found, (path, text)
     return int(found[1]), int(found[2])
-
-
-def _checksum(header: bytes) -> int:
-    total = sum(struct.unpack(f"!{len(header) // 2}H", header))
-    while total >> 16:
-        total = (total & 0xFFFF) + (total >> 16)
-    return ~total & 0xFFFF
 
 
 def _first_fragments(r, family, count, size):
