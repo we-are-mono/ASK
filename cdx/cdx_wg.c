@@ -743,8 +743,11 @@ static int cdx_wg_outer_find(const struct cdx_wg_outer *o,
 	WRITE_ONCE(s->used, jiffies);
 	/* The claiming frame may judge the header at once. */
 	WRITE_ONCE(s->tried, jiffies - CDX_WG_OUTER_ASK_GAP);
-	smp_store_release(&s->state, CDX_WG_OUTER_NOTED);
+	/* NOTED lets the answers' stores in, which take the lock and not the
+	 * claim: published after the write is closed, so that none opens its
+	 * own on the count while this one is open. */
 	write_seqcount_end(&s->seq);
+	smp_store_release(&s->state, CDX_WG_OUTER_NOTED);
 	return slot;
 }
 
@@ -972,7 +975,9 @@ int cdx_wg_outer_get(unsigned int i, struct cdx_wg_outer *outer,
 		noted = READ_ONCE(s->state) == CDX_WG_OUTER_NOTED;
 		*outer = s->outer;
 	} while (read_seqcount_retry(&s->seq, seq));
-	if (!noted)
+	/* A slot being released has its header cleared before it reads EMPTY
+	 * (cdx_wg_outer_release()): none. */
+	if (!noted || !outer->wg)
 		return 0;
 	*used = READ_ONCE(s->used);
 	return cdx_wg_dev_open_rcu(outer->wg) ? 1 : -ENODEV;
@@ -991,8 +996,12 @@ static bool cdx_wg_outer_holds(struct cdx_wg_outer_slot *s,
 
 /* Slot `s` free: its header, ruleset and answer cleared, and xfrm_gen, which
  * gates xfrm_oif and xfrm_plain, so those two are left as they are; `used`
- * and `tried` are set again by the next claim. cdx_wg_outer_lock held, which
- * holds bottom halves off. */
+ * and `tried` are set again by the next claim. EMPTY lets a claimer in, which
+ * takes no lock: published after the write is closed, so that no claim opens
+ * its own on the count while this one is open. A reader between the two finds
+ * the slot NOTED with no header, which matches none and reads as none
+ * (cdx_wg_outer_get()). cdx_wg_outer_lock held, which holds bottom halves
+ * off. */
 static void cdx_wg_outer_release(struct cdx_wg_outer_slot *s)
 {
 	lockdep_assert_held(&cdx_wg_outer_lock);
@@ -1003,8 +1012,8 @@ static void cdx_wg_outer_release(struct cdx_wg_outer_slot *s)
 	s->answered = false;
 	s->clear = false;
 	s->xfrm_gen = 0;
-	smp_store_release(&s->state, CDX_WG_OUTER_EMPTY);
 	write_seqcount_end(&s->seq);
+	smp_store_release(&s->state, CDX_WG_OUTER_EMPTY);
 }
 
 /* Whether xfrm policy lets the packets of header `o` by with no transform,

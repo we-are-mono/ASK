@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,7 +26,11 @@ typedef uint16_t __be16;
 #define READ_ONCE(x)		(*(volatile __typeof__(x) *)&(x))
 #define WRITE_ONCE(x, v)	(*(volatile __typeof__(x) *)&(x) = (v))
 #define smp_load_acquire(p)	__atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define smp_store_release(p, v)	__atomic_store_n((p), (v), __ATOMIC_RELEASE)
+/* A store with release is where another CPU may first see what it publishes,
+ * a slot's state above all: what that CPU may then do runs there and then
+ * (published()). */
+static void published(const void *p);
+#define smp_store_release(p, v)	(__atomic_store_n((p), (v), __ATOMIC_RELEASE), published(p))
 #define cmpxchg(p, o, n)	__sync_val_compare_and_swap((p), (o), (n))
 #define rcu_access_pointer(p)	(p)
 #define __rcu
@@ -75,11 +80,18 @@ static void write_seqcount_begin(seqcount_t *s)
 	s->writing = true;
 	s->sequence++;
 }
+/* Another CPU's read the moment a write closes, run once a case arms it. */
+static void (*on_write_end)(const seqcount_t *s);
 static void write_seqcount_end(seqcount_t *s)
 {
+	void (*fn)(const seqcount_t *) = on_write_end;
+
 	assert(s->writing);
 	s->sequence++;
 	s->writing = false;
+	on_write_end = NULL;
+	if (fn)
+		fn(s);
 }
 
 /* The slots' lock, taken with bottom halves off. */
@@ -135,6 +147,23 @@ static void cdx_wg_steer_kick(void)
 
 #include "wireguard_outer_hooks_production.inc"
 
+/* Another CPU, run once a case arms it, the moment a slot's state is
+ * published: given the slot, it does what the state it finds there lets it
+ * do. */
+static void (*on_publish)(unsigned int slot);
+static void published(const void *p)
+{
+	void (*fn)(unsigned int) = on_publish;
+	unsigned int i;
+
+	for (i = 0; fn && i < CDX_WG_OUTERS; i++)
+		if (p == &cdx_wg_outers[i].state) {
+			on_publish = NULL;
+			fn(i);
+			return;
+		}
+}
+
 /* The header a seal's outer one is noted as: the router's own, sent. */
 static struct cdx_wg_outer sent_as(const struct wg_fastpath_outer *o)
 {
@@ -147,6 +176,55 @@ static struct cdx_wg_outer sent_as(const struct wg_fastpath_outer *o)
 static struct net_device wg0 = { .ifindex = 7 }, wg1 = { .ifindex = 8 },
 			 wan = { .ifindex = 2 }, lan = { .ifindex = 3 };
 static struct nf_hook_entries out_a, out_b, post_a, post_b;
+
+/* The adapter's answer for slot `i`, given on another CPU the moment the slot
+ * reads NOTED: what it finds there, clear, under the ruleset in force. Its
+ * lock is all that orders it against other writers of the slot. */
+static void answer_at_once(unsigned int i)
+{
+	const struct cdx_wg_outer o = cdx_wg_outers[i].outer;
+	struct cdx_wg_ruleset now;
+
+	assert(smp_load_acquire(&cdx_wg_outers[i].state) == CDX_WG_OUTER_NOTED);
+	cdx_wg_ruleset_read(&now);
+	assert(cdx_wg_outer_store(i, &o, &now, true, jiffies) >= 0);
+}
+
+/* The adapter's pass reading a slot the moment its release's write closes,
+ * before it reads EMPTY: a header cleared is no header, neither live nor a
+ * dead one to free. */
+static void read_mid_release(const seqcount_t *seq)
+{
+	unsigned int i = (unsigned int)((const struct cdx_wg_outer_slot *)
+		((const char *)seq - offsetof(struct cdx_wg_outer_slot, seq)) - cdx_wg_outers);
+	struct cdx_wg_outer got;
+	unsigned long used = 0;
+
+	assert(i < CDX_WG_OUTERS && cdx_wg_outers[i].state == CDX_WG_OUTER_NOTED);
+	rcu_depth++;
+	assert(cdx_wg_outer_get(i, &got, &used) == 0);
+	rcu_depth--;
+}
+
+/* The header a frame on another CPU claims back, the moment its idle slot is
+ * freed: in that frame's softirq, as the seal claims one. */
+static struct cdx_wg_outer claimed_back;
+static int claimed_back_at = -1;
+static void claim_at_once(unsigned int i)
+{
+	const bool softirq = in_softirq_now;
+	struct cdx_wg_ruleset now;
+	unsigned long judged;
+	int r;
+
+	assert(smp_load_acquire(&cdx_wg_outers[i].state) == CDX_WG_OUTER_EMPTY);
+	in_softirq_now = true;
+	cdx_wg_ruleset_read(&now);
+	claimed_back_at = cdx_wg_outer_find(&claimed_back, &now, &r, &judged,
+					    xfrm_flowtable_genid(&init_net) + 1, wan.ifindex);
+	assert(r == CDX_WG_OUTER_UNJUDGED);
+	in_softirq_now = softirq;
+}
 
 /* The adapter's pass, as cdx's seal asks for it. */
 static unsigned int asks;
@@ -407,6 +485,32 @@ int main(void)
 		assert(slot_of(&fresh) < 0);
 	}
 
+	/* A claimed slot is published NOTED only once the claim's write is
+	 * done. The adapter's answer, given on another CPU the moment the slot
+	 * reads NOTED, opens a write of its own under its lock alone, which
+	 * the claimer does not take: with the claim's write still open there,
+	 * the sequence count would read even mid-write, and a reader could
+	 * take half of one write and half of the other. The answer stands,
+	 * beside the claim's fields. */
+	{
+		struct wg_fastpath_outer fresh = peer;
+		unsigned long fresh_cookie = 0;
+		struct cdx_wg_outer_slot *claimed;
+
+		fresh.sport = 0x0789;
+		on_publish = answer_at_once;
+		assert(!seal(&fresh, &fresh_cookie) && fresh_cookie && !on_publish);
+		claimed = &cdx_wg_outers[fresh_cookie - 1];
+		assert(!claimed->seq.writing && !(claimed->seq.sequence & 1));
+		assert(claimed->answered && claimed->clear && claimed->xfrm_plain &&
+		       claimed->xfrm_gen == xfrm_model.genid + 1 &&
+		       claimed->xfrm_oif == wan.ifindex);
+		assert(seal(&fresh, &fresh_cookie));
+		got = claimed->outer;
+		cdx_wg_outer_free((unsigned int)(fresh_cookie - 1), &got);
+		assert(slot_of(&fresh) < 0);
+	}
+
 	/* A VRF in the port's namespace, the port enslaved to none or to one:
 	 * an enslaved port's packets leave output with the master as their
 	 * device, which the adapter's judge does not probe, and a route leaked
@@ -565,6 +669,24 @@ int main(void)
 	other.sport = 0x0fff;
 	cookie2 = 0;
 	assert(!seal(&other, &cookie2) && !cookie2 && slot_of(&other) < 0);
+	/* A freed slot is published EMPTY only once the release's write is
+	 * done. A frame on another CPU claims it back the moment it reads
+	 * EMPTY -- the adapter freeing a header as idle just as a packet of it
+	 * comes -- and opens its write with no lock at all, which the release
+	 * holds: with the release's write still open there, the sequence count
+	 * would read even mid-write. The slot is the frame's, whole, its
+	 * answer to come. */
+	/* Read between the two -- the write closed, EMPTY not yet published --
+	 * the slot is no header at all. */
+	s = slot_of(&peer);
+	got = cdx_wg_outers[s].outer;
+	claimed_back = got;
+	on_write_end = read_mid_release;
+	on_publish = claim_at_once;
+	cdx_wg_outer_free((unsigned int)s, &got);
+	assert(!on_write_end && !on_publish && claimed_back_at == s && slot_of(&peer) == s);
+	assert(!cdx_wg_outers[s].seq.writing && !(cdx_wg_outers[s].seq.sequence & 1));
+	assert(!cdx_wg_outers[s].answered && noted() == CDX_WG_OUTERS);
 
 	/* The adapter forgets every header -- no WireGuard device left, or it
 	 * unloads: nothing is sealed until it judges again. */
