@@ -424,9 +424,11 @@ def covering(src, dst, direction):
     """A policy selecting the tunnel's outer packets from `src` to `dst` by
     their own pair and ports, in `direction`: "out" for the router's own,
     which WireGuard's send routes through the output lookup, "in" for the
-    peer's, which its socket checks."""
-    return ["src", f"{src}/32", "dst", f"{dst}/32", "proto", "udp", "sport", str(LISTEN),
-            "dport", str(LISTEN), "dir", direction]
+    peer's, which its socket checks. The protocol goes by number: iproute2
+    resolves a selector's protocol name through /etc/protocols, which the
+    test image does not have."""
+    return ["src", f"{src}/32", "dst", f"{dst}/32", "proto", str(socket.IPPROTO_UDP),
+            "sport", str(LISTEN), "dport", str(LISTEN), "dir", direction]
 
 
 async def policy_gone(r, selector):
