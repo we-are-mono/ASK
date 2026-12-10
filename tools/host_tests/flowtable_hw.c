@@ -123,7 +123,8 @@ static union nf_inet_addr v6(u32 tail)
  * last terminal, restart, stall and unstarted-port lines are kept for what
  * they say. */
 static unsigned terminal_lines, stopped_lines, bypass_lines, restart_lines, stall_lines,
-                kept_lines, resume_lines;
+                kept_lines, resume_lines, vrf_lines;
+static char vrf_line[256];
 static char terminal_line[256], restart_line[256], stall_line[256], resume_line[256];
 __attribute__((format(printf, 1, 2)))
 static void host_log(const char *format, ...)
@@ -137,6 +138,10 @@ static void host_log(const char *format, ...)
     if (strstr(line, "reboot required")) {
         terminal_lines++;
         memcpy(terminal_line, line, sizeof(line));
+    }
+    if (strstr(line, "VRF")) {
+        vrf_lines++;
+        memcpy(vrf_line, line, sizeof(line));
     }
     stopped_lines += !!strstr(line, "ports stopped");
     bypass_lines += !!strstr(line, "classifier bypassed");
@@ -156,6 +161,7 @@ static void host_log(const char *format, ...)
 }
 #define pr_err(...) host_log(__VA_ARGS__)
 #define pr_warn(...) host_log(__VA_ARGS__)
+#define pr_info(...) host_log(__VA_ARGS__)
 #define pr_err_ratelimited(...) ((void)0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, value) ((x) = (value))
@@ -2227,7 +2233,9 @@ static void l3mdev_event(struct net_device *dev, unsigned long event)
  * there whenever one registers or unregisters, so an unregistration raised
  * again -- as for a device whose references are slow to go -- or one this
  * notifier saw no registration for unbalances nothing; any other namespace
- * is said to have one. A port or another namespace's VRF counts for none. */
+ * is said to have one. A port or another namespace's VRF counts for none.
+ * The log says so once as the first VRF comes, naming the device, and once
+ * as the last goes -- nothing in between, whatever is raised again. */
 static void test_l3mdev_count(void)
 {
     struct net_device port = { .name = "eth4", .net = &init_net },
@@ -2238,22 +2246,27 @@ static void test_l3mdev_count(void)
     assert(!cdx_net_l3mdev(&init_net) && cdx_net_l3mdev(&other_net));
     l3mdev_event(&port, NETDEV_REGISTER);
     l3mdev_event(&vrf_o, NETDEV_REGISTER);
-    assert(!cdx_net_l3mdev(&init_net));
+    assert(!cdx_net_l3mdev(&init_net) && !vrf_lines);
     l3mdev_event(&vrf_a, NETDEV_REGISTER);
     assert(cdx_net_l3mdev(&init_net));
+    assert(vrf_lines == 1 && !strcmp(vrf_line, "cdx: VRF vrf-a added: WireGuard seal and "
+           "steers and tunnels stay in software while any VRF exists\n"));
     l3mdev_event(&vrf_b, NETDEV_REGISTER);
     l3mdev_event(&vrf_a, NETDEV_UNREGISTER);
     l3mdev_event(&vrf_a, NETDEV_UNREGISTER);
-    assert(cdx_net_l3mdev(&init_net));
+    assert(cdx_net_l3mdev(&init_net) && vrf_lines == 1);
     l3mdev_event(&vrf_b, NETDEV_UNREGISTER);
     assert(!cdx_net_l3mdev(&init_net));
+    assert(vrf_lines == 2 && !strcmp(vrf_line, "cdx: last VRF vrf-b removed: WireGuard seal "
+           "and steers and tunnels can be offloaded again\n"));
     l3mdev_event(&vrf_b, NETDEV_UNREGISTER);
+    assert(vrf_lines == 2);
     l3mdev_event(&vrf_a, NETDEV_REGISTER);
-    assert(cdx_net_l3mdev(&init_net));
+    assert(cdx_net_l3mdev(&init_net) && vrf_lines == 3);
     l3mdev_event(&vrf_a, NETDEV_UNREGISTER);
     l3mdev_event(&vrf_o, NETDEV_UNREGISTER);
     l3mdev_event(&port, NETDEV_UNREGISTER);
-    assert(!cdx_net_l3mdev(&init_net) && !nlisted);
+    assert(!cdx_net_l3mdev(&init_net) && !nlisted && vrf_lines == 4);
 }
 
 static void test_tunnel_keys(void)

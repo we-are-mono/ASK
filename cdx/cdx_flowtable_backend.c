@@ -208,10 +208,14 @@ EXPORT_SYMBOL_NS_GPL(cdx_ft_observing, "ASK_CDX_FLOWTABLE");
  * device is listed by its NETDEV_REGISTER and unlisted by its
  * NETDEV_UNREGISTER, a namespace move raising both; and registering the
  * notifier replays NETDEV_REGISTER for every device there is, so VRFs made
- * before cdx loaded are counted from the start. */
+ * before cdx loaded are counted from the start.
+ *
+ * Held frames leave no trace per frame, so log once when the first VRF
+ * appears and once when the last one goes, naming the VRF `vrf` whose event
+ * did it; unloading replays no change of count, so says nothing. */
 static int cdx_l3mdev_masters;
 
-static void cdx_l3mdev_count(void)
+static void cdx_l3mdev_count(const struct net_device *vrf)
 {
 	struct net_device *dev;
 	int n = 0;
@@ -219,6 +223,14 @@ static void cdx_l3mdev_count(void)
 	ASSERT_RTNL();
 	for_each_netdev(&init_net, dev)
 		n += netif_is_l3_master(dev);
+	if (!n != !cdx_l3mdev_masters) {
+		if (n)
+			pr_info("cdx: VRF %s added: WireGuard seal and steers and tunnels stay in software while any VRF exists\n",
+				vrf->name);
+		else
+			pr_info("cdx: last VRF %s removed: WireGuard seal and steers and tunnels can be offloaded again\n",
+				vrf->name);
+	}
 	WRITE_ONCE(cdx_l3mdev_masters, n);
 }
 
@@ -245,7 +257,7 @@ static int cdx_ft_netdev_event(struct notifier_block *nb, unsigned long event,
 	/* A VRF, for cdx_net_l3mdev(). */
 	if ((event == NETDEV_REGISTER || event == NETDEV_UNREGISTER) &&
 	    netif_is_l3_master(dev)) {
-		cdx_l3mdev_count();
+		cdx_l3mdev_count(dev);
 		return NOTIFY_DONE;
 	}
 	/* A speed change passes through the carrier, so it arrives here too.
