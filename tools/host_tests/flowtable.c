@@ -5019,22 +5019,14 @@ static void test_tunnel(void)
     assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
     assert(decoded.in_tunnel.present && !decoded.out_tunnel.present);
     assert(decoded.in_tunnel.mode == CDX_FT_TUNNEL_6O4);
-    assert(last_tunnel_policy.u.ip4.saddr == ingress_tunnel.daddr.ip);
-    assert(last_tunnel_policy.u.ip4.daddr == ingress_tunnel.saddr.ip);
-    assert(last_tunnel_policy.u.ip4.flowi4_proto == IPPROTO_IPV6);
-    assert(last_tunnel_policy.u.ip4.flowi4_iif == ingress_tunnel.lower_ifindex);
-    assert(last_tunnel_policy.u.ip4.flowi4_oif == LOOPBACK_IFINDEX);
-    /* Its lower device enslaved to a VRF: Linux delivers the outer packet
-     * by a local route whose device is the master (ip_rt_get_dev()), and
-     * checks inbound policy with that as the flow's, so a `dev <vrf>`
-     * policy covers it. */
-    vrf_slave_ifindex = ingress_tunnel.lower_ifindex;
-    vrf_master_ifindex = 99;
-    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
-    assert(last_tunnel_policy.u.ip4.flowi4_oif == 99);
-    vrf_slave_ifindex = vrf_master_ifindex = 0;
+    /* Linux applies no inbound policy to a 6in4 outer packet: its protocol
+     * handler is registered with no_policy (tunnel64_protocol), and
+     * ipip6_rcv() checks none. So the strip asks none, and one that would
+     * refuse its outer packet, on any device, leaves it carried. */
+    memset(&last_tunnel_policy, 0, sizeof(last_tunnel_policy));
     tunnel_policy_allowed = false;
-    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    assert(!last_tunnel_policy.u.ip4.saddr && !last_tunnel_policy.u.ip4.daddr);
     tunnel_policy_allowed = true;
     assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
     assert(decoded.in_tunnel.header_size == 20);

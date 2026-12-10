@@ -98,11 +98,14 @@ statistics record, and their flow counters are summed. Each keeps its resource
 references until hardware retirement is proved. Other extension chains miss
 these entries and return to Linux.
 
-Admission also checks the inbound XFRM policy for the outer remote-to-local
+Admission also checks the inbound XFRM policy for a 4o6 outer remote-to-local
 packet. A matching block, a required transform, or a blocking default leaves
 receive processing in Linux. An unrelated policy or a plain allow policy
 still permits hardware decapsulation. Policy changes retire the old flow
-generation and readmission repeats the check.
+generation and readmission repeats the check. A 6o4 outer packet is not
+checked: Linux applies no inbound policy to it (`tunnel64_protocol` is
+registered with `no_policy`, and `ipip6_rcv()` checks none), so no policy
+holds its strip either.
 
 The outer packets meet the router's own netfilter hooks in software, too:
 those a direction inserts are the router's, and cross output and postrouting
@@ -374,8 +377,8 @@ Beyond the rules a routed flow already satisfies:
 - The outer packet's Ethernet source is the address of the device below the
   tunnel, which it leaves by, whether or not that is the port's own.
 - A tunnel and an IPsec transform may not appear on the same flow.
-- The outer receive packet must be allowed by inbound XFRM policy without a
-  transform.
+- A 4o6 outer receive packet must be allowed by inbound XFRM policy without a
+  transform (Linux checks none for 6o4).
 - The outer packets must pass the router's own hooks untouched: output and
   postrouting for those inserted, prerouting and input for those stripped.
 - A tunnel the kernel's walk crossed but the adapter's did not reach is refused
