@@ -388,6 +388,25 @@ int main(void)
 		       steer_kicks == was_kicks);
 	}
 
+	/* A header with no slot is looked up once by the packet that claims
+	 * one: the slot takes the answer the claim was let by on, under the
+	 * generation read before it, and its next packet looks nothing up. */
+	{
+		struct wg_fastpath_outer fresh = peer;
+		unsigned long fresh_cookie = 0;
+		const unsigned int looked = xfrm_model.lookups[XFRM_POLICY_OUT];
+
+		fresh.sport = 0x0456;
+		seal(&fresh, &fresh_cookie);
+		assert(fresh_cookie && slot_of(&fresh) >= 0);
+		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked + 1);
+		seal(&fresh, &fresh_cookie);
+		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked + 1);
+		got = cdx_wg_outers[fresh_cookie - 1].outer;
+		cdx_wg_outer_free((unsigned int)(fresh_cookie - 1), &got);
+		assert(slot_of(&fresh) < 0);
+	}
+
 	/* A VRF in the port's namespace, the port enslaved to none or to one:
 	 * an enslaved port's packets leave output with the master as their
 	 * device, which the adapter's judge does not probe, and a route leaked
@@ -601,7 +620,7 @@ int main(void)
 		jiffies += 5;
 		cdx_wg_ruleset_read(&now);
 		local_bh_disable();
-		assert(cdx_wg_outer_find(&rx, &now, &answer, &used) == r &&
+		assert(cdx_wg_outer_find(&rx, &now, &answer, &used, 0, 0) == r &&
 		       answer == CDX_WG_OUTER_HELD && used == cdx_wg_outers[r].judged);
 		local_bh_enable();
 		assert(cdx_wg_outers[r].used == before);
