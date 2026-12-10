@@ -38,11 +38,13 @@
 
 
 #include <linux/init.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
 #include <linux/fsl_qman.h>
 #include <linux/fsl_oh_port.h>
 
@@ -187,10 +189,25 @@ static void dump_oh_config(struct device *dev, struct dpa_oh_config_s *conf)
 	}
 }
 
-/* Destroys Frame Queues */
-static void oh_fq_destroy(struct qman_fq *fq)
+/* How long a retirement QMan answers pending is waited for: its FQRN comes
+ * once whatever holds the queue active lets it go. */
+#define OH_FQ_RETIRE_POLLS	100
+#define OH_FQ_RETIRE_POLL_MS	10
+
+/* Takes a created queue out of service and destroys it, from process
+ * context; returns whether it did. A retirement QMan answers pending --
+ * another consumer holds the queue active, as the consumer of an egress
+ * duple's, which disabling the port does not stop, may -- is waited for,
+ * bounded. A queue still changing past that, or retired holding frames or an
+ * ORL, does not go out of service: it stays in QMan's FQ table, which keeps
+ * pointing at its struct qman_fq, and is not destroyed. The wait is for the
+ * retired state, not for CHANGING to clear: the FQRN clears CHANGING before
+ * it marks the queue retired, under the queue's lock this look does not take,
+ * and qman_oos_fq() checks the state before taking it. */
+static bool oh_fq_destroy(struct qman_fq *fq)
 {
-	int _errno = 0;
+	enum qman_fq_state state;
+	int _errno, i;
 
 	_errno = qman_retire_fq(fq, NULL);
 	if (unlikely(_errno < 0))
@@ -198,14 +215,72 @@ static void oh_fq_destroy(struct qman_fq *fq)
 			KBUILD_BASENAME".c", __LINE__, __func__,
 			qman_fq_fqid(fq), _errno);
 
+	for (i = 0; _errno > 0 && i < OH_FQ_RETIRE_POLLS; i++) {
+		qman_fq_state(fq, &state, NULL);
+		if (state == qman_fq_state_retired)
+			break;
+		msleep(OH_FQ_RETIRE_POLL_MS);
+	}
+
 	_errno = qman_oos_fq(fq);
 	if (unlikely(_errno < 0)) {
-		pr_err(KBUILD_MODNAME": %s:%hu:%s(): qman_oos_fq(%u)=%d\n",
+		pr_err(KBUILD_MODNAME": %s:%hu:%s(): qman_oos_fq(%u)=%d: left in QMan's FQ table\n",
 			KBUILD_BASENAME".c", __LINE__, __func__,
 			qman_fq_fqid(fq), _errno);
+		return false;
 	}
 
 	qman_destroy_fq(fq, 0);
+	return true;
+}
+
+/* Destroys the first @created queues of the set @fqs, last first, and frees
+ * the set -- unless one of them stayed in QMan's FQ table, when the set is
+ * kept, never freed, so that whatever QMan still says of the queue finds its
+ * struct. */
+static void oh_fq_set_destroy(struct device *dev, struct qman_fq *fqs,
+			      unsigned int created)
+{
+	bool kept = false;
+
+	while (created)
+		kept |= !oh_fq_destroy(fqs + --created);
+	if (kept)
+		dev_err(dev, "the frame queue set from FQID %u is kept: QMan's FQ table still holds a queue of it\n",
+			qman_fq_fqid(fqs));
+	else
+		kfree(fqs);
+}
+
+/* Destroys the queues a duple list's entries created, last first. */
+static void oh_fq_duples_destroy(struct device *dev, struct list_head *duples)
+{
+	struct fq_duple *fqd;
+
+	list_for_each_entry_reverse(fqd, duples, fq_list) {
+		oh_fq_set_destroy(dev, fqd->fqs, fqd->fqs_created);
+		fqd->fqs = NULL;
+		fqd->fqs_created = 0;
+	}
+}
+
+/* Destroys every queue the probe created, in the reverse of the order it
+ * created them: the TX queues, the egress duples', the ingress duples'; and
+ * frees each set but one QMan still holds a queue of. With
+ * CONFIG_FSL_QMAN_FQ_LOOKUP QMan's FQ table points at a created queue's
+ * struct qman_fq until the queue is destroyed, and a message for the queue
+ * is written through it: no struct may be freed before. The sets are
+ * allocated outside devres for that, which would free them with the device
+ * whatever QMan holds. On probe's error path no queue has carried traffic,
+ * so each retires at once; at remove one may retire pending
+ * (oh_fq_destroy()). */
+static void oh_fqs_destroy(struct device *dev, struct dpa_oh_config_s *oh_config)
+{
+	oh_fq_set_destroy(dev, oh_config->egress_fqs, oh_config->egress_cnt);
+	oh_config->egress_fqs = NULL;
+	oh_config->egress_cnt = 0;
+	oh_fq_duples_destroy(dev, &oh_config->fqs_egress_list);
+	oh_fq_duples_destroy(dev, &oh_config->fqs_ingress_list);
 }
 
 /* Allocation code for the OH port's PCD frame queues */
@@ -445,9 +520,9 @@ oh_port_probe(struct platform_device *_of_dev)
 			goto return_kfree;
 		}
 
-		fqd->fqs = devm_kzalloc(dpa_oh_dev,
-				crt_fq_count * sizeof(struct qman_fq),
-				GFP_KERNEL);
+		/* Outside devres, as each set of queues (oh_fqs_destroy()). */
+		fqd->fqs = kcalloc(crt_fq_count, sizeof(struct qman_fq),
+				   GFP_KERNEL);
 		if (!fqd->fqs) {
 			dev_err(dpa_oh_dev, "Can't allocate structures for ingress frame queues for OH node %s referenced from node %s!\n",
 					oh_node->full_name,
@@ -479,6 +554,7 @@ oh_port_probe(struct platform_device *_of_dev)
 				_errno = -EINVAL;
 				goto return_kfree;
 			}
+			fqd->fqs_created++;
 		}
 	}
 
@@ -510,9 +586,8 @@ oh_port_probe(struct platform_device *_of_dev)
 			goto return_kfree;
 		}
 
-		fqd->fqs = devm_kzalloc(dpa_oh_dev,
-				crt_fq_count * sizeof(struct qman_fq),
-				GFP_KERNEL);
+		fqd->fqs = kcalloc(crt_fq_count, sizeof(struct qman_fq),
+				   GFP_KERNEL);
 		if (!fqd->fqs) {
 			dev_err(dpa_oh_dev,
 					"Can't allocate structures for egress frame queues for OH node %s referenced from node %s!\n",
@@ -576,6 +651,7 @@ oh_port_probe(struct platform_device *_of_dev)
 				_errno = -EINVAL;
 				goto return_kfree;
 			}
+			fqd->fqs_created++;
 		}
 	}
 
@@ -659,12 +735,11 @@ oh_port_probe(struct platform_device *_of_dev)
 	fq_idx = 0;
 	crt_fqid_base = be32_to_cpu(oh_tx_queues[fq_idx++]);
 	crt_fq_count = be32_to_cpu(oh_tx_queues[fq_idx++]);
-	oh_config->egress_cnt = crt_fq_count;
 
 	/* Allocate TX queues */
 	dev_dbg(dpa_oh_dev, "Allocating %d queues for TX...\n", crt_fq_count);
-	oh_config->egress_fqs = devm_kzalloc(dpa_oh_dev,
-		crt_fq_count * sizeof(struct qman_fq), GFP_KERNEL);
+	oh_config->egress_fqs = kcalloc(crt_fq_count, sizeof(struct qman_fq),
+					GFP_KERNEL);
 	if (oh_config->egress_fqs == NULL) {
 		dev_err(dpa_oh_dev,
 			"Can't allocate private data for TX queues for OH node %s referenced from node %s!\n",
@@ -685,6 +760,7 @@ oh_port_probe(struct platform_device *_of_dev)
 			_errno = -EINVAL;
 			goto return_kfree;
 		}
+		oh_config->egress_cnt++;
 	}
 
 config_port:
@@ -812,20 +888,18 @@ return_kfree:
 		return _errno;
 	if (oh_config->oh_port)
 		fm_port_unbind(oh_config->oh_port);
-	if (oh_config->egress_fqs)
-		devm_kfree(dpa_oh_dev, oh_config->egress_fqs);
+	/* Every queue created so far, and the sets holding them. */
+	oh_fqs_destroy(dpa_oh_dev, oh_config);
 
 	list_for_each_safe(fq_list, fq_list_tmp, &oh_config->fqs_ingress_list) {
 		fqd = list_entry(fq_list, struct fq_duple, fq_list);
 		list_del(fq_list);
-		devm_kfree(dpa_oh_dev, fqd->fqs);
 		devm_kfree(dpa_oh_dev, fqd);
 	}
 
 	list_for_each_safe(fq_list, fq_list_tmp, &oh_config->fqs_egress_list) {
 		fqd = list_entry(fq_list, struct fq_duple, fq_list);
 		list_del(fq_list);
-		devm_kfree(dpa_oh_dev, fqd->fqs);
 		devm_kfree(dpa_oh_dev, fqd);
 	}
 
@@ -836,7 +910,6 @@ return_kfree:
 static void __cold oh_port_remove(struct platform_device *_of_dev)
 {
 	struct dpa_oh_config_s *oh_config;
-	int i;
 
 	pr_info("Removing OH port...\n");
 
@@ -848,22 +921,21 @@ static void __cold oh_port_remove(struct platform_device *_of_dev)
 		return;
 	}
 
-	if (oh_config->egress_fqs)
-		for (i = 0; i < oh_config->egress_cnt; i++)
-			oh_fq_destroy(oh_config->egress_fqs + i);
-
-	if (oh_config->oh_port == NULL) {
+	/* The reverse of probe: the port stops first, so none of its queues
+	 * is held by it; then every queue probe created, the duples'
+	 * included, and the sets holding them; then the port's binding. */
+	if (oh_config->oh_port == NULL)
 		pr_err(KBUILD_MODNAME
 			": %s:%hu:%s(): No fm port in device private data!\n",
 			KBUILD_BASENAME".c", __LINE__, __func__);
-		goto free_egress_fqs;
-	}
+	else
+		fm_port_disable(oh_config->oh_port);
 
-	fm_port_disable(oh_config->oh_port);
+	oh_fqs_destroy(&_of_dev->dev, oh_config);
 
-free_egress_fqs:
-	if (oh_config->egress_fqs)
-		devm_kfree(&_of_dev->dev, oh_config->egress_fqs);
+	if (oh_config->oh_port)
+		fm_port_unbind(oh_config->oh_port);
+
 	devm_kfree(&_of_dev->dev, oh_config);
 	dev_set_drvdata(&_of_dev->dev, NULL);
 }

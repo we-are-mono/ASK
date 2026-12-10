@@ -1,9 +1,12 @@
-"""The SDK drivers' device-tree lookups, compiled from the kernel.
+"""The SDK drivers' device-tree lookups and bindings, compiled from the
+kernel.
 
 Each lookup that returns a node, a device or a clock hands the caller a
-reference. The DPAA timestamp query runs on every unprivileged `ethtool -T`,
-and the FMan readers on every probe: each has to give back what it took, on
-every path, and use nothing after giving it back.
+reference, as does each bind of an FMan or a port, and each frame queue a
+driver creates is a reference QMan's FQ table holds on its struct. The DPAA
+timestamp query runs on every unprivileged `ethtool -T`, and the probes and
+FMan readers on every probe: each has to give back what it took, on every
+path, and use nothing after giving it back.
 """
 
 from ask_orch.process import run_process
@@ -12,6 +15,7 @@ import os
 from pathlib import Path
 import re
 
+from _host_policer import after_includes
 from _kernel_source import kernel_source
 
 FREESCALE = Path("drivers/net/ethernet/freescale")
@@ -95,6 +99,25 @@ def test_mac_probe_unwinds(tmp_path):
         supported.group() + table.group() + function(mac, "free_macdev")
         + function(mac, "mac_probe") + function(mac, "mac_remove"),
         "MAC probe")
+
+
+def test_offline_port_destroys_its_queues(tmp_path):
+    """oh_port_probe() destroys every frame queue it created -- the ingress
+    and egress duples' and the TX queues -- before any of their structs is
+    freed, on each error exit; oh_port_remove() destroys them all and unbinds
+    the port; and either gives back every node and device reference."""
+    dpaa = kernel_source() / FREESCALE / "sdk_dpaa"
+    header = (dpaa / "offline_port.h").read_text()
+    common = (dpaa / "dpaa_eth_common.h").read_text()
+    structs = [re.search(rf"^struct {name} \{{.*?^\}};\n", header, re.M | re.S)
+               for name in ("fq_duple", "dpa_oh_config_s")]
+    init_port = re.search(r"^#define dpaa_eth_init_port\((?:.*\\\n)*.*\n", common, re.M)
+    assert all(structs) and init_port
+    (tmp_path / "offline_port_queues_types.inc").write_text(
+        "".join(s.group() for s in structs) + init_port.group())
+    compile_and_run(tmp_path, "offline_port_queues",
+                    after_includes((dpaa / "offline_port.c").read_text()),
+                    "offline port queues")
 
 
 def test_fman_extended_args_put_their_nodes(tmp_path):

@@ -39,6 +39,9 @@ struct qman_fq;
 struct fq_duple {
 	struct qman_fq *fqs;
 	int fqs_count;
+	/* How many of fqs, from the first, are created, and have to be
+	 * destroyed before fqs is freed. */
+	int fqs_created;
 	uint16_t channel_id;
 	struct list_head fq_list;
 };
@@ -48,6 +51,7 @@ struct dpa_oh_config_s {
 	uint32_t		error_fqid;
 	uint32_t		default_fqid;
 	struct fm_port		*oh_port;
+	/* The TX queues created, from the first of egress_fqs. */
 	uint32_t		egress_cnt;
 	struct qman_fq		*egress_fqs;
 	uint16_t		channel;
