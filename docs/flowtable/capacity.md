@@ -32,7 +32,11 @@ structure can grow by another 376 bytes before the next size class; the 72
 bytes are 2.25 MiB of the struct at the cap but nothing in slab. Its private
 CDX hardware owner is 328 bytes, with classifier allocations and Linux
 conntrack/flow storage additional. Measured memory use is recorded with the
-DUT proof, including KASAN and allocator effects.
+DUT proof, including KASAN and allocator effects. Each classifier hash table
+also keeps one 32-bit delete count per bucket for the full-bucket hold (A530),
+allocated with its bucket locks at cdx load: 128 KiB for a 32,768-bucket
+table, four such tables per classified port, approximately 3.5 MiB on the
+gateway-dk's five MACs and two offline ports.
 
 The target is tested directly at its full configured value. A failed test must
 identify whether the constraint is hardware, adapter code, Linux, or the traffic
