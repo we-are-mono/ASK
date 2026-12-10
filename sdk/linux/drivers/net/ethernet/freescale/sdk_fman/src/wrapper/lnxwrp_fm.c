@@ -758,6 +758,9 @@ static t_Error CheckNConfigFmAdvArgs (t_LnxWrpFmDev *p_LnxWrpFmDev)
     if (!dev_node) /* no advance parameters for FMan */
         return E_OK;
 
+    /* Every exit puts the node: an error is reported where it is found
+     * and returned through the one exit, with this module's code, as
+     * RETURN_ERROR would. */
     str_prop = (char *)of_get_property(dev_node, "dma-aid-mode", &lenp);
     if (str_prop) {
         if (strcmp(str_prop, "port") == 0)
@@ -765,39 +768,57 @@ static t_Error CheckNConfigFmAdvArgs (t_LnxWrpFmDev *p_LnxWrpFmDev)
         else if (strcmp(str_prop, "tnum") == 0)
             err = FM_ConfigDmaAidMode(p_LnxWrpFmDev->h_Dev, E_FMAN_DMA_AID_OUT_TNUM);
 
-        if (err != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+        if (err != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
     }
 
 	uint32_prop = (uint32_t *)of_get_property(dev_node,
 						"total-fifo-size", &lenp);
 	if (uint32_prop) {
 		tmp_prop = be32_to_cpu(*uint32_prop);
-		if (WARN_ON(lenp != sizeof(uint32_t)))
-			RETURN_ERROR(MINOR, E_INVALID_VALUE, NO_MSG);
+		err = E_INVALID_VALUE;
+		if (WARN_ON(lenp != sizeof(uint32_t))) {
+			REPORT_ERROR(MINOR, err, NO_MSG);
+			goto error;
+		}
 
 		if (FM_ConfigTotalFifoSize(p_LnxWrpFmDev->h_Dev,
-				tmp_prop) != E_OK)
-			RETURN_ERROR(MINOR, E_INVALID_VALUE, NO_MSG);
+				tmp_prop) != E_OK) {
+			REPORT_ERROR(MINOR, err, NO_MSG);
+			goto error;
+		}
 	}
 
     uint32_prop = (uint32_t *)of_get_property(dev_node, "tnum-aging-period",
 	&lenp);
 	if (uint32_prop) {
 		tmp_prop = be32_to_cpu(*uint32_prop);
-		if (WARN_ON(lenp != sizeof(uint32_t)))
-			RETURN_ERROR(MINOR, E_INVALID_VALUE, NO_MSG);
+		if (WARN_ON(lenp != sizeof(uint32_t))) {
+			err = E_INVALID_VALUE;
+			REPORT_ERROR(MINOR, err, NO_MSG);
+			goto error;
+		}
 
         err = FM_ConfigTnumAgingPeriod(p_LnxWrpFmDev->h_Dev,
             (uint16_t)tmp_prop/*tnumAgingPeriod*/);
 
-        if (err != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+        if (err != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
     }
 
+    err = E_OK;
+    goto put;
+
+error:
+    err = ERROR_CODE(err);
+put:
     of_node_put(dev_node);
 
-    return E_OK;
+    return err;
 }
 
 static void LnxwrpFmDevExceptionsCb(t_Handle h_App, e_FmExceptions exception)

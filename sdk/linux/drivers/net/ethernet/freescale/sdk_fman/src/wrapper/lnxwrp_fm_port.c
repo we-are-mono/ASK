@@ -568,64 +568,93 @@ static t_Error CheckNConfigFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
         return E_OK;
     }
 
+    /* Every exit puts both nodes: an error is reported where it is found
+     * and returned through the one exit, with this module's code, as
+     * RETURN_ERROR would. */
     uint32_prop = (uint32_t *)of_get_property(port_node, "num-tnums", &lenp);
     if (uint32_prop) {
-    	if (WARN_ON(lenp != sizeof(uint32_t)*2))
-            RETURN_ERROR(MINOR, E_INVALID_VALUE, NO_MSG);
+    	if (WARN_ON(lenp != sizeof(uint32_t)*2)) {
+            err = E_INVALID_VALUE;
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
 
         portRsrc.num   = be32_to_cpu(uint32_prop[0]);
         portRsrc.extra = be32_to_cpu(uint32_prop[1]);
 
         if ((err = FM_PORT_ConfigNumOfTasks(p_LnxWrpFmPortDev->h_Dev,
-                                            &portRsrc)) != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+                                            &portRsrc)) != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
     }
 
     uint32_prop = (uint32_t *)of_get_property(port_node, "num-dmas", &lenp);
     if (uint32_prop) {
-    	if (WARN_ON(lenp != sizeof(uint32_t)*2))
-            RETURN_ERROR(MINOR, E_INVALID_VALUE, NO_MSG);
+    	if (WARN_ON(lenp != sizeof(uint32_t)*2)) {
+            err = E_INVALID_VALUE;
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
 
         portRsrc.num   = be32_to_cpu(uint32_prop[0]);
         portRsrc.extra = be32_to_cpu(uint32_prop[1]);
 
         if ((err = FM_PORT_ConfigNumOfOpenDmas(p_LnxWrpFmPortDev->h_Dev,
-                                            &portRsrc)) != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+                                            &portRsrc)) != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
     }
 
     uint32_prop = (uint32_t *)of_get_property(port_node, "fifo-size", &lenp);
     if (uint32_prop) {
-    	if (WARN_ON(lenp != sizeof(uint32_t)*2))
-            RETURN_ERROR(MINOR, E_INVALID_VALUE, NO_MSG);
+    	if (WARN_ON(lenp != sizeof(uint32_t)*2)) {
+            err = E_INVALID_VALUE;
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
 
         portRsrc.num   = be32_to_cpu(uint32_prop[0]);
         portRsrc.extra = be32_to_cpu(uint32_prop[1]);
 
         if ((err = FM_PORT_ConfigSizeOfFifo(p_LnxWrpFmPortDev->h_Dev,
-                                            &portRsrc)) != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+                                            &portRsrc)) != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
     }
 
     uint32_prop = (uint32_t *)of_get_property(port_node, "errors-to-discard", &lenp);
     if (uint32_prop) {
-    	if (WARN_ON(lenp != sizeof(uint32_t)))
-            RETURN_ERROR(MINOR, E_INVALID_VALUE, NO_MSG);
+    	if (WARN_ON(lenp != sizeof(uint32_t))) {
+            err = E_INVALID_VALUE;
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
         if ((err = FM_PORT_ConfigErrorsToDiscard(p_LnxWrpFmPortDev->h_Dev,
-                                                 be32_to_cpu(uint32_prop[0]))) != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+                                                 be32_to_cpu(uint32_prop[0]))) != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
     }
 
+    err = E_OK;
+    goto put;
+
+error:
+    err = ERROR_CODE(err);
+put:
     of_node_put(port_node);
     of_node_put(fm_node);
 
-    return E_OK;
+    return err;
 }
 
 static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
 {
     struct device_node      *fm_node, *port_node;
-    t_Error                 err;
+    t_Error                 err = E_OK;
     const uint32_t          *uint32_prop;
     /*const char              *str_prop;*/
     int                     lenp;
@@ -642,6 +671,9 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
         return E_OK;
     }
 
+    /* As CheckNConfigFmPortAdvArgs(): every exit puts both nodes, an
+     * error reported where it is found and returned with this module's
+     * code. */
     uint32_prop = (uint32_t *)of_get_property(port_node, "vsp-window", &lenp);
     if (uint32_prop) {
         t_FmPortVSPAllocParams  portVSPAllocParams;
@@ -651,8 +683,11 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
 
         p_LnxWrpFmDev = ((t_LnxWrpFmDev *)p_LnxWrpFmPortDev->h_LnxWrpFmDev);
 
-    	if (WARN_ON(lenp != sizeof(uint32_t)*2))
-            RETURN_ERROR(MINOR, E_INVALID_VALUE, NO_MSG);
+    	if (WARN_ON(lenp != sizeof(uint32_t)*2)) {
+            err = E_INVALID_VALUE;
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
 
         if ((p_LnxWrpFmPortDev->settings.param.portType == e_FM_PORT_TYPE_TX) ||
             (p_LnxWrpFmPortDev->settings.param.portType == e_FM_PORT_TYPE_TX_10G) ||
@@ -693,8 +728,10 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
         }
 
         if ((err = FM_PORT_VSPAlloc(p_LnxWrpFmPortDev->h_Dev,
-                                    &portVSPAllocParams)) != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+                                    &portVSPAllocParams)) != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
 
         /* We're initializing only the default VSP that are being used by the Linux-Ethernet-driver */
         if ((p_LnxWrpFmPortDev->settings.param.portType == e_FM_PORT_TYPE_OH_OFFLINE_PARSING) &&
@@ -702,12 +739,17 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
             goto put;
 
         p_LnxWrpFmPortDev->h_DfltVsp = FM_VSP_Config(&fmVspParams);
-        if (!p_LnxWrpFmPortDev->h_DfltVsp)
-            RETURN_ERROR(MAJOR, E_INVALID_HANDLE, ("default-VSP for port!"));
+        if (!p_LnxWrpFmPortDev->h_DfltVsp) {
+            err = E_INVALID_HANDLE;
+            REPORT_ERROR(MAJOR, err, ("default-VSP for port!"));
+            goto error;
+        }
 
         if ((err = FM_VSP_ConfigBufferPrefixContent(p_LnxWrpFmPortDev->h_DfltVsp,
-                                                    &p_LnxWrpFmPortDev->buffPrefixContent)) != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+                                                    &p_LnxWrpFmPortDev->buffPrefixContent)) != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
 
         /* A port with storage profiles stores what it receives by its
          * default profile, which takes the port's pools above and has to
@@ -715,18 +757,25 @@ static t_Error CheckNSetFmPortAdvArgs (t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)
         if ((p_LnxWrpFmPortDev->settings.param.portType != e_FM_PORT_TYPE_OH_OFFLINE_PARSING) &&
             p_LnxWrpFmPortDev->rxBufEndMargin &&
             (err = FM_VSP_ConfigBufEndMargin(p_LnxWrpFmPortDev->h_DfltVsp,
-                                             p_LnxWrpFmPortDev->rxBufEndMargin)) != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+                                             p_LnxWrpFmPortDev->rxBufEndMargin)) != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
 
-        if ((err = FM_VSP_Init(p_LnxWrpFmPortDev->h_DfltVsp)) != E_OK)
-            RETURN_ERROR(MINOR, err, NO_MSG);
+        if ((err = FM_VSP_Init(p_LnxWrpFmPortDev->h_DfltVsp)) != E_OK) {
+            REPORT_ERROR(MINOR, err, NO_MSG);
+            goto error;
+        }
     }
+    goto put;
 
+error:
+    err = ERROR_CODE(err);
 put:
     of_node_put(port_node);
     of_node_put(fm_node);
 
-    return E_OK;
+    return err;
 }
 
 static t_Error ConfigureFmPortDev(t_LnxWrpFmPortDev *p_LnxWrpFmPortDev)

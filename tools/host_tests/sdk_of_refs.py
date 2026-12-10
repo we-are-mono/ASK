@@ -78,3 +78,19 @@ def test_fman_readers_put_their_references(tmp_path):
         function(fm, "HasFmPcdOfNode") + function(fm, "ReadFmDevTreeNode")
         + function(port, "ReadFmPortDevTreeNode"),
         "FMan OF references")
+
+
+def test_fman_extended_args_put_their_nodes(tmp_path):
+    """The FMan's and each port's extended-args readers put the nodes they
+    hold on every exit: a property of the wrong length, a dma-aid-mode they
+    do not know or a configuration call refusing fails the reader, and
+    leaves no reference behind."""
+    wrapper = kernel_source() / FREESCALE / "sdk_fman/src/wrapper"
+    fm = (wrapper / "lnxwrp_fm.c").read_text()
+    port = (wrapper / "lnxwrp_fm_port.c").read_text()
+    compile_and_run(
+        tmp_path, "fman_adv_args",
+        function(fm, "GetFmAdvArgsDevTreeNode") + function(fm, "CheckNConfigFmAdvArgs")
+        + function(port, "GetFmPortAdvArgsDevTreeNode")
+        + function(port, "CheckNConfigFmPortAdvArgs") + function(port, "CheckNSetFmPortAdvArgs"),
+        "FMan extended args")
