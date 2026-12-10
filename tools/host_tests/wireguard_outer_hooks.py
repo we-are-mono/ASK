@@ -41,7 +41,7 @@ HEADER = ROOT / "cdx/cdx_wg.h"
 FUNCTIONS = ("cdx_wg_outer_same", "cdx_wg_outer_answer", "cdx_wg_outer_holds",
              "cdx_wg_outer_keep", "cdx_wg_outer_find",
              "cdx_wg_outer_ask", "cdx_wg_outer_judge_on",
-             "cdx_wg_outer_release", "cdx_wg_outer_xfrm_plain", "cdx_wg_outer_xfrm_oif", "cdx_wg_vrf", "cdx_wg_rx_handled",
+             "cdx_wg_outer_release", "cdx_wg_outer_xfrm_plain", "cdx_wg_outer_xfrm_oif", "cdx_wg_vrf", "cdx_wg_foreign", "cdx_wg_rx_handled",
              "cdx_wg_outer_plain",
              "cdx_wg_outer_store", "cdx_wg_outer_rejudge",
              "cdx_wg_outer_may", "cdx_wg_may_send", "cdx_wg_dev_open_rcu",
@@ -107,6 +107,12 @@ def test_the_seal_asks_and_a_registration_lets_go():
     assert re.search(r"o->seal\(\s*dev,\s*cdx_wg_can_tx,\s*cdx_wg_may_send,", source)
     release = function(source, "cdx_wg_dev_del")
     assert "cdx_wg_outers_drop(w->dev);" in release
+    # A table port registering anywhere, as a namespace move does, has the
+    # next frame held for a port outside init_net say so again; the first
+    # test proves it says so once.
+    assert re.search(r"if \(event == NETDEV_REGISTER && cdx_wg_port\(dev, NULL\)\)\s*"
+                     r"WRITE_ONCE\(cdx_wg_foreign_said, false\);",
+                     function(source, "cdx_wg_netdev_event"))
     assert "cdx_wg_outers_drop(NULL);" in function(source, "cdx_wg_exit")
     assert "seqcount_init(&cdx_wg_outers[i].seq);" in function(source, "cdx_wg_init")
     # The first decline may ask at once, as the first test starts it.

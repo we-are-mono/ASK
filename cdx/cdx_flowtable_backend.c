@@ -213,7 +213,11 @@ EXPORT_SYMBOL_NS_GPL(cdx_ft_observing, "ASK_CDX_FLOWTABLE");
  *
  * Held frames leave no trace per frame, so log once when the first VRF
  * appears and once when the last one goes, naming the VRF `vrf` whose event
- * did it; unloading replays no change of count, so says nothing. */
+ * did it; unloading replays no change of count, so says nothing. A VRF whose
+ * registration a later notifier refused is counted by its NETDEV_REGISTER,
+ * which lists it first, and uncounted by the NETDEV_UNREGISTER that unwinds
+ * it (register_netdevice()), so the two lines can come as a pair for a VRF
+ * that never stood: the fast path was held for as long as it was listed. */
 static int cdx_l3mdev_masters;
 
 static void cdx_l3mdev_count(const struct net_device *vrf)

@@ -747,7 +747,10 @@ have its peer's packets delivered on a master by a leaked route. cdx counts
 init_net's VRFs afresh under RTNL whenever one registers or unregisters
 (`cdx_net_l3mdev()`), and says any other namespace has one; frames and the
 tick read the count, so a VRF made or removed is seen by the next frame and
-tick. Every 6o4 and 4o6 tunnel is held while init_net has a VRF (below).
+tick. A port outside init_net is held the same way (`cdx_wg_foreign()`): a
+WireGuard device moved into init_net keeps its socket, and its outer packets,
+in the namespace it was made in, whose devices and routes cdx does not follow.
+Every 6o4 and 4o6 tunnel is held while init_net has a VRF (below).
 
 So is every steer while an upper device has registered a receive handler on
 the port (`cdx_wg_rx_handled()`): an ipvlan in any mode, a macvlan, a bridge or
@@ -783,10 +786,15 @@ device must be a DPAA port; for a 6o4 or 4o6 tunnel over one, the 802.1Q
 device takes its tagged frames before the port's handler is asked.
 
 The log says why a steer is held as it is held, and again when the reason
-changes -- the hooks, a policy, a VRF, a receive handler -- never once a tick.
-Held frames leave no trace per frame, so cdx's log says once that the seal,
-the steers and every tunnel stay in software, as the first VRF appears (at
-load, for one already there), and once as the last one goes.
+changes -- the hooks, a policy, a VRF, the port's namespace, a receive handler
+-- never once a tick. Held frames leave no trace per frame, so cdx's log says
+once that the seal, the steers and every tunnel stay in software, as the first
+VRF appears (at load, for one already there), and once as the last one goes; a
+VRF whose registration a later notifier refused is listed and unlisted in
+turn, so the two lines can come as a pair for a VRF that never stood. It says
+once, naming the port, that a port outside init_net keeps its seal and steers
+in software, as the first frame is held for one, and again after a port has
+moved since.
 
 No WireGuard queue is held active (`cdx_wg_fq_opts()`). A held queue is in no
 work queue while its portal holds an entry of it, and the portals' prioritized

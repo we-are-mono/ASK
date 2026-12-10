@@ -894,6 +894,29 @@ static bool cdx_wg_vrf(const struct net_device *port)
 	return cdx_net_l3mdev(dev_net(port));
 }
 
+/* Whether a frame was held for a port outside init_net since a table port
+ * last registered (cdx_wg_foreign()). */
+static bool cdx_wg_foreign_said;
+
+/* Whether `port` is outside init_net, the one namespace whose devices, routes
+ * and VRFs cdx follows (cdx_net_l3mdev() says any other has a VRF), which
+ * keeps every frame of its tunnels off the seal and the steers: a WireGuard
+ * device moved into init_net keeps its socket, and so its outer packets, in
+ * the namespace it was made in. A held frame leaves no trace of its own, so
+ * the first one held says so, naming the port, and the next only after a
+ * table port has registered again, as moving between namespaces does
+ * (cdx_wg_netdev_event()). A steer held for it says why as it is held
+ * (cdx_wg_steer_hooks()). Asked of every frame, before cdx_wg_vrf(). */
+static bool cdx_wg_foreign(const struct net_device *port)
+{
+	if (net_eq(dev_net(port), &init_net))
+		return false;
+	if (!READ_ONCE(cdx_wg_foreign_said) && !xchg(&cdx_wg_foreign_said, true))
+		pr_info("cdx: WireGuard port %s is not in init_net: its seal and steers stay in software\n",
+			netdev_name(port));
+	return true;
+}
+
 /* Whether `port` hands what it receives to a receive handler an upper device
  * registered on it: an ipvlan's or a macvlan's riding it, a bridge's or a
  * bond's it is a port of, a macsec device's. Linux offers every frame the port
@@ -919,8 +942,9 @@ static bool cdx_wg_rx_handled(const struct net_device *port)
 }
 
 /* Whether a frame with outer header `o` may go past the router's hooks now:
- * only while its port's namespace has no VRF (cdx_wg_vrf()), a peer's arrives
- * on a port with no receive handler (cdx_wg_rx_handled()), xfrm policy lets
+ * only while its port is in init_net (cdx_wg_foreign()) and that namespace has
+ * no VRF (cdx_wg_vrf()), a peer's arrives on a port with no receive handler
+ * (cdx_wg_rx_handled()), xfrm policy lets
  * its packets by untransformed (cdx_wg_outer_plain()), and an answer for it
  * clears it under the ruleset in force. A frame any of those holds
  * off goes the slow way whatever the hooks say, so it asks the adapter
@@ -938,7 +962,8 @@ static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie
 	struct cdx_wg_ruleset now;
 	int i = -1, r = CDX_WG_OUTER_OTHER;
 
-	if (cdx_wg_vrf(o->port) || (o->rx && cdx_wg_rx_handled(o->port)))
+	if (cdx_wg_foreign(o->port) || cdx_wg_vrf(o->port) ||
+	    (o->rx && cdx_wg_rx_handled(o->port)))
 		return false;
 	cdx_wg_ruleset_read(&now);
 	if (c && c <= CDX_WG_OUTERS) {
@@ -2463,8 +2488,8 @@ static bool cdx_wg_steer_owned(const struct cdx_wg_steer *s, struct cdx_wg_dev *
  * own receive (cdx_wg_may_receive()): the steer is held as for a hook that
  * could act, without asking the adapter, and *why says which held it. Looked
  * up afresh on every call, so a policy change is seen by the next pass. So is
- * a VRF in the port's namespace (cdx_wg_vrf()) and a receive handler on the
- * port (cdx_wg_rx_handled()), whose frames go there too.
+ * a port outside init_net, a VRF in init_net (cdx_wg_vrf()) and a receive
+ * handler on the port (cdx_wg_rx_handled()), whose frames go there too.
  *
  * Control mutex held, as for the slot's tuple; the judgement walks the
  * rulesets under RCU and does not sleep. */
@@ -2479,8 +2504,12 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 	bool plain;
 	u64 gen;
 
+	if (!net_eq(dev_net(o.port), &init_net)) {
+		*why = "the port is not in init_net, the one namespace whose devices and routes the fast path follows";
+		return CDX_WG_OUTER_HELD;
+	}
 	if (cdx_wg_vrf(o.port)) {
-		*why = "a VRF exists in the port's namespace; the fast path does not follow VRF hooks, socket lookup or local routes";
+		*why = "a VRF exists in init_net; the fast path does not follow VRF hooks, socket lookup or local routes";
 		return CDX_WG_OUTER_HELD;
 	}
 	if (cdx_wg_rx_handled(o.port)) {
@@ -3283,6 +3312,11 @@ static int cdx_wg_netdev_event(struct notifier_block *nb, unsigned long event,
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 	unsigned int i;
 
+	/* A table port registered in a namespace, as moving it out of init_net
+	 * or back does: the next frame held for a port outside init_net says
+	 * so again (cdx_wg_foreign()). */
+	if (event == NETDEV_REGISTER && cdx_wg_port(dev, NULL))
+		WRITE_ONCE(cdx_wg_foreign_said, false);
 	if (event != NETDEV_UNREGISTER)
 		return NOTIFY_DONE;
 	for (i = 0; i < CDX_WG_DEVS; i++) {

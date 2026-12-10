@@ -35,6 +35,7 @@ typedef uint16_t __be16;
 #define smp_store_release(p, v)	__atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define smp_wmb()		__atomic_thread_fence(__ATOMIC_RELEASE)
 #define cmpxchg(p, o, n)	__sync_val_compare_and_swap((p), (o), (n))
+#define xchg(p, v)		__atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
 typedef struct { int counter; } atomic_t;
 #define atomic_set(v, i)	__atomic_store_n(&(v)->counter, (i), __ATOMIC_RELAXED)
 #define rcu_access_pointer(p)	(p)
@@ -102,13 +103,16 @@ static void spin_lock_bh(spinlock_t *l) { assert(!l->held); bh_depth++; l->held 
 static void spin_unlock_bh(spinlock_t *l) { assert(l->held); l->held = false; bh_depth--; }
 #define lockdep_assert_held(m)	assert((m)->held)
 
-/* Logs: what the steers say. */
-static unsigned int warned, held_said;
+/* Logs: what the steers say, and how often a frame said its port has left
+ * init_net. */
+static unsigned int warned, held_said, foreign_said;
 static const char *held_why = "";
 static void pr_info(const char *fmt, ...)
 {
 	va_list ap;
 
+	if (strstr(fmt, "not in init_net"))
+		foreign_said++;
 	if (!strstr(fmt, " held: "))
 		return;
 	held_said++;
@@ -141,9 +145,11 @@ static struct net {
 	unsigned int xt_seq;
 } init_net;
 static unsigned int nf_xt_seq(const struct net *net) { return net->xt_seq; }
-/* A device, and the receive handler an upper device registers on it
+/* A device, the namespace it is in -- init_net while none is named -- and
+ * the receive handler an upper device registers on it
  * (netdev_rx_handler_register()): an ipvlan's or a macvlan's, a bridge's. */
-struct net_device { int ifindex; bool running; void *rx_handler; };
+struct net_device { int ifindex; bool running; void *rx_handler; struct net *net; };
+static struct net other_net;
 #include "wireguard_xfrm_policy.h"
 
 /* Work: the steers' worker, their tick -- armed a second on, or kicked at
@@ -184,7 +190,11 @@ static bool mod_delayed_work(int *wq, struct delayed_work *w, unsigned long dela
 /* Devices and registrations. */
 static bool netif_running(const struct net_device *dev) { return dev->running; }
 static const char *netdev_name(const struct net_device *dev) { return "dev"; }
-static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
+static inline struct net *dev_net(const struct net_device *dev)
+{
+	return dev->net ? dev->net : &init_net;
+}
+static bool net_eq(const struct net *a, const struct net *b) { return a == b; }
 
 enum { CDX_WG_FREE, CDX_WG_OPEN, CDX_WG_GONE };
 #define CDX_WG_DEVS 8
@@ -196,6 +206,9 @@ static struct cdx_wg_dev {
 	unsigned long steers_reclaimed;
 } cdx_wg_devs[CDX_WG_DEVS];
 static bool cdx_wg_stopping;
+/* Whether a frame said its port has left init_net, until a table port
+ * registers again. */
+static bool cdx_wg_foreign_said;
 static unsigned int wg_rx_spread = 1;
 
 /* QMan and the classifier, as far as a steer uses them. */
@@ -1088,6 +1101,36 @@ int main(void)
 			assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
 			assert(frame(q));
 		}
+	}
+
+	/* The port moved out of init_net, the one namespace whose devices,
+	 * routes and policy the fast path follows, and whose VRFs alone cdx
+	 * counts. The next frame takes the port's own receive, and the log
+	 * says once that the port is not in init_net -- a held frame leaves no
+	 * other trace -- and the tick holds the steer, saying why: the port's
+	 * namespace, not a VRF, none having been made. Nothing is asked or
+	 * looked up; moved back, the steer goes in again. */
+	{
+		const unsigned int said = held_said, was_asks = asks, was_judged = judged,
+				   was_foreign = foreign_said;
+		const unsigned int looked = xfrm_model.lookups[XFRM_POLICY_IN];
+
+		wan.net = &other_net;
+		assert(!frame(q) && !frame(q));
+		assert(foreign_said == was_foreign + 1);
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && !entries_live);
+		assert(held_said == said + 1 && strstr(held_why, "not in init_net") &&
+		       !strstr(held_why, "VRF"));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1 && !frame(q));
+		assert(foreign_said == was_foreign + 1);
+		assert(xfrm_model.lookups[XFRM_POLICY_IN] == looked && asks == was_asks &&
+		       judged == was_judged);
+		wan.net = NULL;
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
+		assert(frame(q));
 	}
 	cdx_ft_begin();
 	cdx_wg_steers_drop(NULL);

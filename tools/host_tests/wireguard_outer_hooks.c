@@ -32,6 +32,7 @@ typedef uint16_t __be16;
 static void published(const void *p);
 #define smp_store_release(p, v)	(__atomic_store_n((p), (v), __ATOMIC_RELEASE), published(p))
 #define cmpxchg(p, o, n)	__sync_val_compare_and_swap((p), (o), (n))
+#define xchg(p, v)		__atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
 #define rcu_access_pointer(p)	(p)
 #define __rcu
 #define EXPORT_SYMBOL_NS_GPL(sym, ns)
@@ -117,10 +118,25 @@ static unsigned int nf_xt_seq(const struct net *net)
 	return net->xt_seq;
 }
 
-/* A device, and the receive handler an upper device registers on it
+/* A device, the namespace it is in -- init_net while none is named -- and the
+ * receive handler an upper device registers on it
  * (netdev_rx_handler_register()). */
-struct net_device { int ifindex; void *rx_handler; };
-static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
+struct net_device { int ifindex; void *rx_handler; struct net *net; };
+static struct net other_net;
+static inline struct net *dev_net(const struct net_device *dev)
+{
+	return dev->net ? dev->net : &init_net;
+}
+static bool net_eq(const struct net *a, const struct net *b) { return a == b; }
+static const char *netdev_name(const struct net_device *dev) { return "dev"; }
+
+/* The log: how often a frame said its port has left init_net. */
+static unsigned int foreign_said;
+static void pr_info(const char *fmt, ...)
+{
+	if (strstr(fmt, "not in init_net"))
+		foreign_said++;
+}
 
 #include "wireguard_xfrm_policy.h"
 
@@ -132,6 +148,9 @@ static struct cdx_wg_dev {
 	unsigned int state;
 } cdx_wg_devs[CDX_WG_DEVS];
 static bool cdx_wg_stopping;
+/* Whether a frame said its port has left init_net, until a table port
+ * registers again (cdx_wg_netdev_event(), proven by its source). */
+static bool cdx_wg_foreign_said;
 
 /* struct wg_fastpath_outer from patch 180; CDX_WG_OUTERS, struct
  * cdx_wg_outer, struct cdx_wg_ruleset and its read and compare from
@@ -587,6 +606,25 @@ int main(void)
 		       asks == was_asks && seal_judged == was_judged);
 		l3mdev_masters = 0;
 		assert(seal(&peer, &cookie));
+	}
+	/* The port moved out of init_net, the one namespace whose devices,
+	 * routes and VRFs cdx follows: the seal declines, looking nothing up
+	 * and asking nothing, and says so once -- a held frame leaves no other
+	 * trace -- until a table port registers again, as moving does; moved
+	 * back, it seals again. */
+	{
+		const unsigned int was_asks = asks, was_judged = seal_judged,
+				   looked = xfrm_model.lookups[XFRM_POLICY_OUT];
+
+		foreign_said = 0;
+		wan.net = &other_net;
+		assert(!seal(&peer, &cookie) && !seal(&peer, &cookie2) && foreign_said == 1);
+		cdx_wg_foreign_said = false;
+		assert(!seal(&peer, &cookie) && foreign_said == 2);
+		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked &&
+		       asks == was_asks && seal_judged == was_judged);
+		wan.net = NULL;
+		assert(seal(&peer, &cookie) && foreign_said == 2);
 	}
 	/* An upper device's receive handler on the port -- an ipvlan's, a
 	 * macvlan's -- changes only what the port receives: the seal sends as

@@ -129,13 +129,13 @@ static bool xfrm_flowtable_in_plain(struct net *net, const struct flowi *fl, u16
 	return xfrm_model_plain(net, fl, family, XFRM_POLICY_IN);
 }
 
-/* The l3mdev (VRF) masters in the namespace, as cdx's notifier counts them
- * for cdx_net_l3mdev(), which cdx_wg_vrf() asks: a case makes or removes
- * VRFs by setting this, whichever device, if any, it enslaves. */
+/* The l3mdev (VRF) masters in init_net, as cdx's notifier counts them for
+ * cdx_net_l3mdev(), which cdx_wg_vrf() asks: a case makes or removes VRFs by
+ * setting this, whichever device, if any, it enslaves. Any other namespace,
+ * whose devices are not counted, is said to have one. */
 static int l3mdev_masters;
 
 static bool cdx_net_l3mdev(const struct net *net)
 {
-	assert(net == &init_net);
-	return l3mdev_masters != 0;
+	return net != &init_net || l3mdev_masters != 0;
 }
