@@ -747,20 +747,46 @@ have its peer's packets delivered on a master by a leaked route. cdx counts
 init_net's VRFs afresh under RTNL whenever one registers or unregisters
 (`cdx_net_l3mdev()`), and says any other namespace has one; frames and the
 tick read the count, so a VRF made or removed is seen by the next frame and
-tick. Every 6o4 and 4o6 tunnel is held the same way (below). An ipvlan in l3s
-mode on the port is no VRF master -- it carries `IFF_L3MDEV_RX_HANDLER` -- but
-Linux routes what the port receives as the slave holding its destination
-would, and input sees it on the slave (`ipvlan_l3_rcv()`,
-`ipvlan_nf_input()`), so the socket, its policy check and the rules that take
-the peer's packets are the slave's: the steers hold while the port carries the
-flag (`cdx_wg_l3s()`), read off the port per frame and at the tick, as ipvlan
-sets and clears it with no event on the port. The seal is not held for it:
-sent packets route as any other. The log says why
-a steer is held as it is held, and again when the reason changes -- the hooks,
-a policy, a VRF, an ipvlan -- never once a tick. Held frames leave no trace
-per frame, so cdx's log says once that the seal, the steers and every tunnel
-stay in software, as the first VRF appears (at load, for one already there),
-and once as the last one goes.
+tick. Every 6o4 and 4o6 tunnel is held while init_net has a VRF (below).
+
+So is every steer while an upper device has registered a receive handler on
+the port (`cdx_wg_rx_handled()`): an ipvlan in any mode, a macvlan, a bridge or
+bond the port is a port of. Linux offers every frame the port receives to that
+handler before IP sees it (`__netif_receive_skb_core()`), and the handler may
+keep it, hand it on as another device's or pass it with copies made. An ipvlan
+in l2 or l3 mode takes what is addressed to a slave's address
+(`ipvlan_handle_mode_l3()`), and one in l3s mode routes it as that slave and
+has input see it there (`ipvlan_l3_rcv()`, `ipvlan_nf_input()`); a macvlan
+takes what is addressed to its MAC, all of it in passthru mode
+(`macvlan_handle_frame()`), and ARP, answering for every local address by
+default, may have given out a macvlan's MAC for the router's own. The socket,
+its policy check and the rules that take the peer's packets are then another
+device's, and only the handler knows which frames it keeps: a handler holds
+every steer on the port, whatever address its slaves hold. The handler is read
+off the port per frame and at the tick, as it comes and goes with no event the
+steers hear and an ipvlan changes mode with none at all. The seal is not held
+for it: sent packets meet no receive handler. Tunnels are held for one on
+their outer path the same way (below).
+
+What this keeps in software, in practice, is a WAN port something else rides:
+a macvlan for an IPTV or VoIP service with its own MAC and DHCP lease, a
+container runtime's macvlan or ipvlan network on the WAN port (Docker's
+`macvlan` and `ipvlan` drivers), a second WAN address through a macvlan.
+Each of those can be handed a frame addressed to the router -- ARP may answer
+for the router's address with the macvlan's MAC, an ipvlan slave may hold an
+address the steer's tuple names -- and only the handler knows which frames it
+keeps, so the download of every tunnel on that port takes Linux's receive
+while one is there. A bridge on the LAN is not such a case: the steer's port is
+the one the router's own address routes out of, which is no bridge port. A
+WireGuard tunnel over a VLAN WAN has no fast path to hold, since the route's
+device must be a DPAA port; for a 6o4 or 4o6 tunnel over one, the 802.1Q
+device takes its tagged frames before the port's handler is asked.
+
+The log says why a steer is held as it is held, and again when the reason
+changes -- the hooks, a policy, a VRF, a receive handler -- never once a tick.
+Held frames leave no trace per frame, so cdx's log says once that the seal,
+the steers and every tunnel stay in software, as the first VRF appears (at
+load, for one already there), and once as the last one goes.
 
 No WireGuard queue is held active (`cdx_wg_fq_opts()`). A held queue is in no
 work queue while its portal holds an entry of it, and the portals' prioritized
@@ -840,6 +866,22 @@ retirement worker's next walk retire them as well, and once the last is gone
 the next offer takes both in. Without a VRF a 6o4 strip asks no inbound
 policy: Linux checks none on its outer packet (`tunnel64_protocol` has
 `no_policy`, and `ipip6_rcv()` checks none).
+
+A receive handler on the outer path holds a tunnel the same way, for the
+reason it holds a WireGuard steer (above): an ipvlan or a macvlan on the port,
+on a VLAN device below the tunnel, on the bridge below it or on the device
+below a session may hand the outer packet on to another device -- a slave
+holding the tunnel's local address, a macvlan whose MAC ARP gave out for it --
+before IP sees it, where the strip would forward what it carries regardless.
+While any device the outer packets cross between the port and the tunnel
+carries one, both directions are refused at admission and retired by the
+recheck (`ft_tunnel_rx_handled()`); the upper's linking retires an installed
+direction as any upper change does (`NETDEV_CHANGEUPPER`), and the next offer
+after the upper goes takes both in. A bridge port's handler is the bridge's
+own, which the walk crossed, and holds nothing; nor does the port's when an
+802.1Q device on it carries the tunnel, which takes its tagged frames before
+the port's handler is asked (`vlan_do_receive()`). A refusal leaves no line in
+the log; `rx_handler_refused` counts them.
 
 What remains:
 

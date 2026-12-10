@@ -117,7 +117,9 @@ static unsigned int nf_xt_seq(const struct net *net)
 	return net->xt_seq;
 }
 
-struct net_device { int ifindex; };
+/* A device, and the receive handler an upper device registers on it
+ * (netdev_rx_handler_register()). */
+struct net_device { int ifindex; void *rx_handler; };
 static inline struct net *dev_net(const struct net_device *dev) { return &init_net; }
 
 #include "wireguard_xfrm_policy.h"
@@ -586,11 +588,16 @@ int main(void)
 		l3mdev_masters = 0;
 		assert(seal(&peer, &cookie));
 	}
-	/* An ipvlan in l3s mode on the port changes only what it receives: the
-	 * seal sends as before. */
-	l3s_lower_ifindex = wan.ifindex;
-	assert(seal(&peer, &cookie));
-	l3s_lower_ifindex = 0;
+	/* An upper device's receive handler on the port -- an ipvlan's, a
+	 * macvlan's -- changes only what the port receives: the seal sends as
+	 * before. */
+	{
+		static int handler;
+
+		wan.rx_handler = &handler;
+		assert(seal(&peer, &cookie));
+		wan.rx_handler = NULL;
+	}
 
 	/* An nftables commit -- a drop rule added at output, say -- declines
 	 * the very next packet; the adapter judges again under the new ruleset.

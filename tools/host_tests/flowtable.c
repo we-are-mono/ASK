@@ -347,8 +347,11 @@ struct net_device_ops {
     int (*ndo_fill_forward_path)(struct net_device_path_ctx *ctx, struct net_device_path *path);
 };
 /* The MTU unsigned, as the kernel's is; the IPv6 one as inet6_dev keeps it. */
+/* rx_handler: what an upper device registers to see every frame the device
+ * receives first (netdev_rx_handler_register()) -- a bridge's on its port, an
+ * ipvlan's or a macvlan's on the device below it. */
 struct net_device { int ifindex, refs; unsigned int mtu; int ip6_mtu; u8 dev_addr[6]; struct net *net;
-                    bool carrier_lost, down;
+                    bool carrier_lost, down; void *rx_handler;
                     unsigned short type; unsigned char addr_len; void *priv;
                     const struct net_device_ops *netdev_ops;
                     const struct rtnl_link_ops *rtnl_link_ops;
@@ -1062,6 +1065,7 @@ static u64 ft_stats_passes, ft_stats_requests;
 static u64 ft_neigh_invalidations, ft_route_invalidations, ft_mtu_invalidations, ft_link_invalidations, ft_mac_invalidations, ft_fdb_invalidations, ft_stp_invalidations, ft_qos_invalidations, ft_admission_invalidations, ft_destroy_deferrals;
 static u64 ft_tc_refused, ft_tc_invalidations;
 static u64 ft_outer_refused, ft_outer_invalidations;
+static u64 ft_rx_handler_refused;
 static void atomic64_inc(u64 *v) { (*v)++; }
 static void atomic64_add(u64 n, u64 *v) { *v += n; }
 static u64 atomic64_inc_return(u64 *v) { return ++*v; }
@@ -1656,6 +1660,12 @@ static bool ft_ipsec_handle(const struct flow_cls_offload *cls, struct cdx_ft_ru
  * declarations, which the production decoder is included ahead of. Takes no
  * reference, exactly as the kernel's does under RTNL. */
 static struct net_device *__dev_get_by_index(struct net *net, int ifindex);
+/* The same under RCU, which the recheck reads the tunnel's devices under. */
+static struct net_device *dev_get_by_index_rcu(struct net *net, int ifindex)
+{
+    return __dev_get_by_index(net, ifindex);
+}
+#define rcu_access_pointer(p) (p)
 typedef int atomic_t;
 #define ATOMIC_INIT(n) (n)
 #define ATOMIC64_INIT(n) (n)
@@ -8147,6 +8157,107 @@ static void test_tunnel_vrf(void)
     }
 }
 
+/* An upper device's receive handler on a device a tunnel's outer packets
+ * cross on their way in: an ipvlan or a macvlan on the port, on a VLAN device
+ * below the tunnel or on a bridge below it. Linux offers every frame a device
+ * receives to that handler before IP sees it, and the handler may hand the
+ * outer packet on as another device's -- an ipvlan slave's that holds the
+ * tunnel's local address, a macvlan's whose MAC ARP gave out for it -- which
+ * the hardware's strip skips. So both directions of the tunnel are held while
+ * one stands: refused at admission, and an installed one retired by its next
+ * offer or the counter pass (the upper's linking retires it as any upper
+ * change does). A port's handler that is the bridge's the path crosses is the
+ * walk's own and holds nothing; nor does a handler on the side of a direction
+ * that carries no tunnel. */
+static void test_tunnel_rx_handler(void)
+{
+    static void (*const tunnels[])(void) = {
+        ip6tnl_in_fixture, ip6tnl_out_fixture, sit_in_fixture, sit_out_fixture,
+    };
+    static int ipvlan, bridge_port;
+    const u16 push_one[] = { 100 };
+    struct cdx_ft_rule decoded;
+    u64 links;
+
+    for (unsigned t = 0; t < 4; t++) {
+        /* The device below each tunnel is the port its side arrives on. */
+        struct net_device *below = t & 1 ? &out : &in, *other = t & 1 ? &in : &out;
+        u64 refused = ft_rx_handler_refused;
+
+        tunnels[t]();
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+        /* Refused, and counted as such: the log says nothing of it. */
+        below->rx_handler = &ipvlan;
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+        assert(ft_rx_handler_refused == refused + 1);
+        below->rx_handler = NULL;
+        other->rx_handler = &ipvlan;
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+        assert(ft_rx_handler_refused == refused + 1);
+        other->rx_handler = NULL;
+    }
+
+    /* Below the tunnel, a VLAN device: its handler holds. The port's under
+     * it does not: the 802.1Q device takes its tagged frames
+     * (vlan_do_receive()) before the port's handler is asked. */
+    ip6tnl_out_fixture();
+    egress_tunnel.lower_ifindex = out_tag.ifindex;
+    outer_neighbour(&out_tag, AF_INET6);
+    encap_actions(0, push_one, ARRAY_SIZE(push_one));
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.out_vlans == 1);
+    out_tag.rx_handler = &ipvlan;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    out_tag.rx_handler = NULL;
+    out.rx_handler = &ipvlan;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    out.rx_handler = NULL;
+
+    /* Below the tunnel, a bridge: its port's handler is the bridge's own,
+     * which the walk crossed, and holds nothing; one on the bridge -- a
+     * macvlan on it -- holds. */
+    bridge_fixture();
+    tcp_flow();
+    tunnel_devices();
+    route.dst.dev = &ip6tnl;
+    cls.nf_mtu = ip6tnl.mtu;
+    tnl6_hop(&egress_tunnel, br.ifindex);
+    tunnel_ethernet_dest(&ip6tnl);
+    outer_neighbour(&br, AF_INET6);
+    out.rx_handler = &bridge_port;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0 && decoded.out_bridge == &br);
+    br.rx_handler = &ipvlan;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    br.rx_handler = NULL;
+    out.rx_handler = NULL;
+
+    /* Installed, then the handler comes: retired by the direction's next
+     * offer, or by the counter pass. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        for (unsigned t = 0; t < 4; t++) {
+            struct net_device *below = t & 1 ? &out : &in;
+
+            tunnels[t]();
+            cls.command = FLOW_CLS_REPLACE;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+            links = ft_link_invalidations;
+            below->rx_handler = &ipvlan;
+            if (pass == 0) {
+                assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+            } else {
+                cdx_ft_begin();
+                ft_stats_report(ft_find(&binding, cls.cookie));
+                cdx_ft_end();
+            }
+            assert(handle.invalid && ft_link_invalidations == links + 1);
+            ft_retire_workfn(NULL);
+            assert(!ft_count);
+            drop_dev_records();
+            assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+            below->rx_handler = NULL;
+        }
+    }
+}
+
 /* Devices a direction crosses without the rule naming them: held while it is
  * installed, and retiring it on a change exactly as a named device does. */
 static void test_crossed_devices(void)
@@ -13979,6 +14090,7 @@ int main(void)
     test_tunnel_outer_hooks();
     test_tunnel_received_hooks();
     test_tunnel_vrf();
+    test_tunnel_rx_handler();
     test_software_tc();
     test_software_tc_arrival();
     test_software_tc_loosened();

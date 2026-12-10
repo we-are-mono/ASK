@@ -1324,6 +1324,7 @@ void ft_tc_exit(void);
  * asks for after an answer let go of something. */
 extern u64 ft_tc_refused;
 extern atomic64_t ft_tc_invalidations;
+extern u64 ft_rx_handler_refused;
 bool ft_rule_tc_soft(const struct cdx_ft_rule *rule);
 void ft_tc_loosened(const struct ft_tc_sample *was, const struct ft_tc_sample *now);
 /* ask_flowtable_l2.c, for that sample's worker. */

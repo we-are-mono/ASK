@@ -841,6 +841,10 @@ static int ft_stats_show(struct seq_file *seq, void *v)
 	 * insert held with its tunnel's strip (ask_flowtable_outer.c). */
 	ft_kv(seq, "outer_refused", READ_ONCE(ft_outer_refused));
 	ft_kv(seq, "outer_invalidations", atomic64_read(&ft_outer_invalidations));
+	/* Tunnel directions refused because a device their outer packets cross
+	 * has a receive handler -- an ipvlan's, a macvlan's -- which nothing
+	 * else reports (ft_tunnel_rx_handled()). */
+	ft_kv(seq, "rx_handler_refused", READ_ONCE(ft_rx_handler_refused));
 	/* Frames the software path forwarded unchanged because their header
 	 * could not be made writable for the remark their class asks for, and
 	 * control frames sent as unclassified traffic because their port's

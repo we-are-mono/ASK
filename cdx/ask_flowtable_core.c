@@ -88,6 +88,11 @@ atomic64_t ft_ipsec_policy_invalidations = ATOMIC64_INIT(0);
  * backend transaction, which every offer is answered in. */
 atomic64_t ft_tc_invalidations = ATOMIC64_INIT(0);
 u64 ft_tc_refused;
+/* Tunnel directions refused because a device their outer packets cross hands
+ * what it receives to a receive handler (ft_tunnel_rx_handled()), which says
+ * nothing else of it: answered under the backend transaction, as every offer
+ * is. Installed ones it retires count as link invalidations. */
+u64 ft_rx_handler_refused;
 u64 ft_installs, ft_deletes, ft_rejects, ft_errors, ft_validated, ft_busy;
 u64 ft_rearms;
 /* The non-empty last deltas reported as directions left the hardware.
@@ -2558,6 +2563,77 @@ static bool ft_tunnel_vrf_held(const struct cdx_ft_rule *rule)
 	return ft_rule_tunnel(rule) && cdx_net_l3mdev(&init_net);
 }
 
+/* Whether `dev`, a device a tunnel's outer packets cross on their way in,
+ * hands what it receives to a receive handler (ft_tunnel_rx_handled()), other
+ * than a port's of `bridge`, the bridge the path crosses: that one is the
+ * bridge's own, which the walk followed (ft_path_stack()). A device gone
+ * holds too. Under RCU: the handler is only tested. */
+static bool ft_rx_handled(struct net_device *dev, const struct net_device *bridge)
+{
+	if (!dev)
+		return true;
+	if (!rcu_access_pointer(dev->rx_handler))
+		return false;
+	return !bridge || !netif_is_bridge_port(dev) ||
+	       netdev_master_upper_dev_get_rcu(dev) != bridge;
+}
+
+/* ft_tunnel_rx_handled() for one side of a direction: the tunnel it strips or
+ * inserts there, and every device its outer packets cross between the tunnel
+ * and `port` -- the device below the tunnel, the one below a session, the
+ * bridge and its tag devices. The port itself only while they arrive on it
+ * untagged or tagged by a bridge: an 802.1Q device on it, the outermost of the
+ * stack (`vlan[0]`), takes its tagged frames (vlan_do_receive()) before the
+ * port's handler is asked. */
+static bool ft_tunnel_side_rx_handled(const struct cdx_ft_tunnel *tunnel,
+				      const struct cdx_ft_session *session,
+				      const struct cdx_ft_vlan *vlan, unsigned int vlans,
+				      struct net_device *port, struct net_device *bridge)
+{
+	unsigned int i;
+	bool held;
+
+	if (!tunnel->present)
+		return false;
+	rcu_read_lock();
+	held = (!(vlans && vlan[0].ifindex) && ft_rx_handled(port, bridge)) ||
+	       (bridge && ft_rx_handled(bridge, NULL)) ||
+	       ft_rx_handled(dev_get_by_index_rcu(&init_net, tunnel->lower_ifindex), bridge) ||
+	       (session->present &&
+		ft_rx_handled(dev_get_by_index_rcu(&init_net, session->lower_ifindex), bridge));
+	for (i = 0; !held && i < vlans; i++)
+		held = vlan[i].ifindex &&
+		       ft_rx_handled(dev_get_by_index_rcu(&init_net, vlan[i].ifindex), bridge);
+	rcu_read_unlock();
+	return held;
+}
+
+/* Whether a receive handler on a tunnel's outer path holds the direction in
+ * software. Linux offers every frame a device receives to the handler an
+ * upper device registered on it before IP sees the frame
+ * (__netif_receive_skb_core()), and the handler may keep it, hand it on as
+ * another device's, or pass it with copies made: an ipvlan in l2 or l3 mode
+ * takes what is addressed to a slave's address (ipvlan_handle_mode_l3()), one
+ * in l3s mode routes it as that slave and has input see it there
+ * (ipvlan_l3_rcv(), ipvlan_nf_input()), a macvlan takes what is addressed to
+ * its MAC, all of it in passthru mode (macvlan_handle_frame()) -- and ARP,
+ * answering for every local address by default, may have given out a
+ * macvlan's MAC for the tunnel's local address. The outer packet then reaches
+ * another device, another namespace's stack or no tunnel at all, while the
+ * strip forwards what it carries; nothing short of the handler tells which
+ * packets it keeps. A bridge port's handler is the bridge's, which the walk
+ * crossed. Both directions are held, as for a VRF (ft_tunnel_vrf_held()):
+ * nothing offers a strip again but its insert's software traffic. Asked at
+ * admission and by the recheck (ft_entry_bounded()); the upper's linking
+ * retires an installed direction (NETDEV_CHANGEUPPER, ft_netdev_event()). */
+static bool ft_tunnel_rx_handled(const struct cdx_ft_rule *rule)
+{
+	return ft_tunnel_side_rx_handled(&rule->in_tunnel, &rule->in_session, rule->in_vlan,
+					 rule->in_vlans, rule->in, rule->in_bridge) ||
+	       ft_tunnel_side_rx_handled(&rule->out_tunnel, &rule->out_session, rule->out_vlan,
+					 rule->out_vlans, rule->out, rule->out_bridge);
+}
+
 static bool ft_tunnel_inbound_allowed(const struct cdx_ft_tunnel *tunnel)
 {
 	struct flowi flow = {};
@@ -2780,6 +2856,10 @@ static int ft_parse(struct cdx_ft_binding *binding,
 	if (ft_bridge_egress_filtered(out) || ft_tunnel_vrf_held(out) ||
 	    !ft_tunnel_inbound_allowed(&out->in_tunnel))
 		return ask_refuse(-EOPNOTSUPP);
+	if (ft_tunnel_rx_handled(out)) {
+		ft_rx_handler_refused++;
+		return ask_refuse(-EOPNOTSUPP);
+	}
 	/* A tunnel carries one family inside the other, and the mode the device
 	 * decided has to be the one the flow's family asks for: a sit device
 	 * with an IPv4 flow through it is IPv4 in IPv4, which the hardware does
@@ -3539,8 +3619,10 @@ static bool ft_entry_bounded(struct cdx_ft_entry *entry)
 	}
 	/* A VRF that came to be after its admission -- one registered while
 	 * the direction was on its way to the table, past the walk the
-	 * registration asked for (ft_changes_cover()). */
-	if (ft_tunnel_vrf_held(&entry->rule)) {
+	 * registration asked for (ft_changes_cover()) -- or a receive handler
+	 * on its tunnel's outer path, linked after the walk its upper's link
+	 * asked for (ft_netdev_event()), or registered with no upper linked. */
+	if (ft_tunnel_vrf_held(&entry->rule) || ft_tunnel_rx_handled(&entry->rule)) {
 		ft_owner_invalidate(entry->owner, &ft_link_invalidations);
 		return false;
 	}

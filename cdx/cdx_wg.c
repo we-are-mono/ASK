@@ -894,28 +894,35 @@ static bool cdx_wg_vrf(const struct net_device *port)
 	return cdx_net_l3mdev(dev_net(port));
 }
 
-/* Whether `port` hands what it receives to an l3mdev receive handler that is
- * no VRF master: the lower device of an ipvlan in l3s mode, which carries
- * IFF_L3MDEV_RX_HANDLER, not IFF_L3MDEV_MASTER, so cdx_net_l3mdev() does not
- * count it. Linux routes every packet arriving there as the ipvlan slave
- * holding its destination would (ipvlan_l3_rcv(), in the slave's namespace)
- * and has input see it on the slave (ipvlan_nf_input()), so the socket that
- * takes it, its inbound policy check and a rule on `iifname <slave>` are the
- * slave's; neither steer admission nor the owner check (wg_fastpath_owns())
- * looks. Only what the port receives: sent packets route as any other. The
- * flag is set and cleared with no event on the port itself
- * (ipvlan_l3s_register()), so it is read off the port, on every steered
- * frame and at the steers' tick. */
-static bool cdx_wg_l3s(const struct net_device *port)
+/* Whether `port` hands what it receives to a receive handler an upper device
+ * registered on it: an ipvlan's or a macvlan's riding it, a bridge's or a
+ * bond's it is a port of, a macsec device's. Linux offers every frame the port
+ * receives to that handler before IP sees it (__netif_receive_skb_core()), and
+ * the handler may keep it, hand it on as another device's or pass it with
+ * copies made: an ipvlan in l2 or l3 mode takes what is addressed to a slave's
+ * address (ipvlan_handle_mode_l3()), one in l3s mode routes it as that slave,
+ * in the slave's namespace, and has input see it there (ipvlan_l3_rcv(),
+ * ipvlan_nf_input()); a macvlan takes what is addressed to its MAC, all of it
+ * in passthru mode (macvlan_handle_frame()) -- and ARP, answering for every
+ * local address by default, may have given out a macvlan's MAC for the
+ * router's own. The socket that takes the peer's packets, its inbound policy
+ * check and the rules that see them are then another device's, which neither
+ * steer admission nor the owner check (wg_fastpath_owns()) follows, and
+ * nothing short of the handler tells which frames it keeps. Only what the
+ * port receives: sent packets meet no receive handler. Registered with no
+ * event the steers hear, and an ipvlan's mode changed with none at all, so
+ * read off the port on every steered frame and at the steers' tick; the
+ * pointer is only tested. */
+static bool cdx_wg_rx_handled(const struct net_device *port)
 {
-	return netif_has_l3_rx_handler(port);
+	return rcu_access_pointer(port->rx_handler) != NULL;
 }
 
 /* Whether a frame with outer header `o` may go past the router's hooks now:
  * only while its port's namespace has no VRF (cdx_wg_vrf()), a peer's arrives
- * on a port no ipvlan l3s rides (cdx_wg_l3s()), xfrm policy lets
+ * on a port with no receive handler (cdx_wg_rx_handled()), xfrm policy lets
  * its packets by untransformed (cdx_wg_outer_plain()), and an answer for it
- * clears it under the ruleset in force. A frame a VRF or that policy holds
+ * clears it under the ruleset in force. A frame any of those holds
  * off goes the slow way whatever the hooks say, so it asks the adapter
  * nothing, claims no slot for a header that has none, and does not count as
  * use of a slot that has one: an idle slot is freed, and no pass judges a
@@ -931,7 +938,7 @@ static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie
 	struct cdx_wg_ruleset now;
 	int i = -1, r = CDX_WG_OUTER_OTHER;
 
-	if (cdx_wg_vrf(o->port) || (o->rx && cdx_wg_l3s(o->port)))
+	if (cdx_wg_vrf(o->port) || (o->rx && cdx_wg_rx_handled(o->port)))
 		return false;
 	cdx_wg_ruleset_read(&now);
 	if (c && c <= CDX_WG_OUTERS) {
@@ -2456,7 +2463,8 @@ static bool cdx_wg_steer_owned(const struct cdx_wg_steer *s, struct cdx_wg_dev *
  * own receive (cdx_wg_may_receive()): the steer is held as for a hook that
  * could act, without asking the adapter, and *why says which held it. Looked
  * up afresh on every call, so a policy change is seen by the next pass. So is
- * a VRF in the port's namespace (cdx_wg_vrf()), whose frames go there too.
+ * a VRF in the port's namespace (cdx_wg_vrf()) and a receive handler on the
+ * port (cdx_wg_rx_handled()), whose frames go there too.
  *
  * Control mutex held, as for the slot's tuple; the judgement walks the
  * rulesets under RCU and does not sleep. */
@@ -2475,8 +2483,8 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 		*why = "a VRF exists in the port's namespace; the fast path does not follow VRF hooks, socket lookup or local routes";
 		return CDX_WG_OUTER_HELD;
 	}
-	if (cdx_wg_l3s(o.port)) {
-		*why = "the port is an ipvlan l3s lower device; the fast path does not follow the slave's routing, hooks or socket lookup";
+	if (cdx_wg_rx_handled(o.port)) {
+		*why = "the port hands what it receives to a receive handler (an ipvlan, macvlan, bridge or other upper device), whose device the fast path does not follow";
 		return CDX_WG_OUTER_HELD;
 	}
 	rcu_read_lock();

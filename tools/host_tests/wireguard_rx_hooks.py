@@ -41,7 +41,7 @@ OUTER_FUNCTIONS = ("cdx_wg_outer_same", "cdx_wg_outer_answer", "cdx_wg_outer_hol
                    "cdx_wg_outer_keep", "cdx_wg_outer_find",
                    "cdx_wg_outer_ask", "cdx_wg_outer_judge_on",
                    "cdx_wg_outer_release", "cdx_wg_outer_xfrm_plain", "cdx_wg_outer_xfrm_oif",
-                   "cdx_wg_vrf", "cdx_wg_l3s",
+                   "cdx_wg_vrf", "cdx_wg_rx_handled",
                    "cdx_wg_outer_plain",
                    "cdx_wg_outer_store", "cdx_wg_outer_rejudge",
                    "cdx_wg_outer_may", "cdx_wg_dev_open_rcu", "cdx_wg_outer_get",

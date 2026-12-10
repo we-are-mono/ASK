@@ -117,6 +117,20 @@ chain, forward policy, postrouting, then prerouting and input with the
 master) before the tunnel takes it. The hardware skips all of that, and the
 outer hooks' judge probes only the lower device.
 
+Both directions also stay in Linux while an upper device has registered a
+receive handler on a device the outer packets cross between the port and the
+tunnel -- the port, a VLAN device, the bridge or the device below a session:
+an ipvlan in any mode, a macvlan. Linux offers every received frame to that
+handler before IP sees it, and it may hand the outer packet on to a slave
+holding the tunnel's local address, or to a macvlan whose MAC ARP gave out for
+it, which the strip would skip. A bridge port's handler is the bridge's own,
+which the path crosses, and holds nothing; nor does the port's when an 802.1Q
+device on it carries the tunnel, which takes its tagged frames first
+(`vlan_do_receive()`). In practice this keeps a tunnel in software while its
+WAN port carries a macvlan for an IPTV or VoIP service, or a container
+runtime's macvlan or ipvlan network; `rx_handler_refused` in
+`/proc/ask_flowtable/stats` counts the directions it refused.
+
 The outer packets meet the router's own netfilter hooks in software, too:
 those a direction inserts are the router's, and cross output and postrouting
 on their way out; those it strips are the remote's to the router, and cross
@@ -390,6 +404,10 @@ Beyond the rules a routed flow already satisfies:
 - A 4o6 outer receive packet must be allowed by inbound XFRM policy without a
   transform (Linux checks none for 6o4).
 - No VRF may exist in init_net, for either mode.
+- No device the outer packets cross between the port and the tunnel may carry
+  an upper device's receive handler (an ipvlan, a macvlan) other than its
+  bridge's; the port's own counts only while no 802.1Q device on it carries
+  the tunnel.
 - The outer packets must pass the router's own hooks untouched: output and
   postrouting for those inserted, prerouting and input for those stripped.
 - A tunnel the kernel's walk crossed but the adapter's did not reach is refused

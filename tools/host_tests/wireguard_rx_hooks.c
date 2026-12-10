@@ -141,7 +141,9 @@ static struct net {
 	unsigned int xt_seq;
 } init_net;
 static unsigned int nf_xt_seq(const struct net *net) { return net->xt_seq; }
-struct net_device { int ifindex; bool running; };
+/* A device, and the receive handler an upper device registers on it
+ * (netdev_rx_handler_register()): an ipvlan's or a macvlan's, a bridge's. */
+struct net_device { int ifindex; bool running; void *rx_handler; };
 #include "wireguard_xfrm_policy.h"
 
 /* Work: the steers' worker, their tick -- armed a second on, or kicked at
@@ -1053,29 +1055,39 @@ int main(void)
 		assert(frame(q));
 	}
 
-	/* An ipvlan in l3s mode on the port, no VRF anywhere: Linux routes
-	 * what the port receives as the slave holding its destination would,
-	 * and input sees it on the slave, whose socket, policy and rules take
-	 * it. The next frame takes the port's own receive and the tick holds
-	 * the steer, saying why once, asking nothing; with the ipvlan gone the
-	 * steer goes in again. */
+	/* An upper device riding the port with a receive handler, no VRF
+	 * anywhere: an ipvlan in any mode, a macvlan, a bridge the port is a
+	 * port of. Linux offers every frame the port receives to the handler
+	 * before IP sees it, and the handler may hand it on as another
+	 * device's -- an ipvlan what is addressed to a slave's address, routed
+	 * as the slave in l3s mode; a macvlan what is addressed to its MAC,
+	 * which ARP may have given out for the router's own address -- whose
+	 * socket, policy and rules then take it. The next frame takes the
+	 * port's own receive and the tick holds the steer, saying why once,
+	 * asking nothing; with the upper gone the steer goes in again. One
+	 * kind after another, a handler of each. */
 	{
-		const unsigned int said = held_said, was_asks = asks, was_judged = judged;
-		const unsigned int looked = xfrm_model.lookups[XFRM_POLICY_IN];
+		static int ipvlan, macvlan, bridge;
+		void *const handlers[] = { &ipvlan, &macvlan, &bridge };
 
-		l3s_lower_ifindex = wan.ifindex;
-		assert(!frame(q) && !frame(q));
-		tick();
-		assert(s->state == CDX_WG_STEER_HELD && !entries_live);
-		assert(held_said == said + 1 && strstr(held_why, "ipvlan"));
-		tick();
-		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1 && !frame(q));
-		assert(xfrm_model.lookups[XFRM_POLICY_IN] == looked && asks == was_asks &&
-		       judged == was_judged);
-		l3s_lower_ifindex = 0;
-		tick();
-		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
-		assert(frame(q));
+		for (i = 0; i < 3; i++) {
+			const unsigned int said = held_said, was_asks = asks, was_judged = judged;
+			const unsigned int looked = xfrm_model.lookups[XFRM_POLICY_IN];
+
+			wan.rx_handler = handlers[i];
+			assert(!frame(q) && !frame(q));
+			tick();
+			assert(s->state == CDX_WG_STEER_HELD && !entries_live);
+			assert(held_said == said + 1 && strstr(held_why, "receive handler"));
+			tick();
+			assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1 && !frame(q));
+			assert(xfrm_model.lookups[XFRM_POLICY_IN] == looked && asks == was_asks &&
+			       judged == was_judged);
+			wan.rx_handler = NULL;
+			tick();
+			assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
+			assert(frame(q));
+		}
 	}
 	cdx_ft_begin();
 	cdx_wg_steers_drop(NULL);

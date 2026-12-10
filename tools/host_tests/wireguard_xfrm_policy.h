@@ -139,13 +139,3 @@ static bool cdx_net_l3mdev(const struct net *net)
 	assert(net == &init_net);
 	return l3mdev_masters != 0;
 }
-
-/* The device, by index, an ipvlan in l3s mode rides, which carries
- * IFF_L3MDEV_RX_HANDLER, as cdx_wg_l3s() asks it; 0 for none. The includer
- * has defined struct net_device, with its ifindex. */
-static int l3s_lower_ifindex;
-
-static bool netif_has_l3_rx_handler(const struct net_device *dev)
-{
-	return l3s_lower_ifindex && dev->ifindex == l3s_lower_ifindex;
-}
