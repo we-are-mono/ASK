@@ -35,6 +35,11 @@ CONF = "/etc/ask/offload.conf"
 
 FAULT_DIR = "/tmp/ask-flowtable-service-fault"
 
+# The PATH the supervisor sets for itself, its controller and their nft
+# (runtime.h): the nft it names is the one the fault wrapper stands in for.
+SUPERVISOR_PATH = re.search(r'#define FT_SUPERVISOR_PATH "([^"]+)"',
+                            (Path(__file__).resolve().parents[2] / "flowtable/src/runtime.h").read_text())[1]
+
 FIRST = SPORT + 512
 
 OBSERVE_TABLE = "ask_recovery_observe"
@@ -101,6 +106,7 @@ async def managed_service(r, addresses=None, *, extra_paths=(), devices=(TARGET_
     with Console.target(log_path=str(artifact_dir() / "service-uart.log")) as con:
         await asyncio.to_thread(con.login, "root", None)
         r.service_console = con
+        nft = namespace = None
         try:
             tables = json.loads((await command(r.target, r.session, "nft", "-j", "list", "tables"))["stdout"])
             assert not any(item.get("table", {}).get("name") == OBSERVE_TABLE for item in tables["nftables"]), tables
@@ -143,30 +149,68 @@ async def managed_service(r, addresses=None, *, extra_paths=(), devices=(TARGET_
                 policy += (f"scope {selector}sport {FIRST}-{FIRST + 2} dport {DPORT}\n")
             result = await r.target.fs_write(r.session, CONF, policy)
             assert result["errno"] == 0, result
-            # Resolve the real executable before adding the fault wrapper to
-            # PATH. The wrapper is confined to this daemon's environment.
+            # The supervisor runs nft by name through a PATH it sets itself,
+            # so the fault wrapper takes the place of the nft that PATH finds:
+            # it is bound over it in a mount namespace made for the daemon.
+            # The daemon, its controller and their nft see the wrapper; the
+            # rest of the system, this harness's own nft commands included,
+            # keeps the real binary. The wrapper runs a copy of that binary,
+            # which the bind does not cover. A service a test starts again
+            # later runs in the system's namespace, with the real nft.
             wrapper = Path(__file__).with_name("_flowtable_service_nft.py").read_text()
             wrapper = wrapper.replace("__FAULT_ROOT__", repr(FAULT_DIR))
-            await console_python(con, f'''
+            staged = await console_python(con, f'''
+import json
 from pathlib import Path
 import shutil
 root = Path({FAULT_DIR!r})
 assert not root.exists(), root
 root.mkdir()
-real = shutil.which('nft')
-assert real
-script = {wrapper!r}.replace('__REAL_NFT__', repr(real))
+nft = shutil.which('nft', path={SUPERVISOR_PATH!r})
+assert nft
+shutil.copy2(nft, root / 'nft.real')
+script = {wrapper!r}.replace('__REAL_NFT__', repr(str(root / 'nft.real')))
 compile(script, str(root / 'nft'), 'exec')
 (root / 'nft').write_text(script)
 (root / 'nft').chmod(0o755)
+print(json.dumps(nft))
 ''')
+            nft = console_json(staged["stdout"])
             await console_command(con, DAEMON, "resume")
-            await console_command(con, "sh", "-c", f'PATH={FAULT_DIR}:"$PATH" {INIT} start')
+            # The image has no unshare(1): Python makes the namespace and
+            # BusyBox mount does the rest. Slave, not private: the system's
+            # later mounts and unmounts still reach the copy, so it pins no
+            # network namespace an `ip netns del` releases, and nothing
+            # mounted in it reaches the system. The start is exec'd, so the
+            # daemon it launches inherits the namespace.
+            await console_python(con, f'''
+import os
+import subprocess
+os.unshare(os.CLONE_NEWNS)
+subprocess.run(['mount', '--make-rslave', '/'], check=True)
+subprocess.run(['mount', '--bind', {FAULT_DIR + "/nft"!r}, {nft!r}], check=True)
+os.execv({INIT!r}, [{INIT!r}, 'start'])
+''')
             await wait_service(r)
             r.service_boot = (await read(r.target, r.session, "/proc/sys/kernel/random/boot_id")).strip()
             r.service_pid = (await read(r.target, r.session, "/run/ask-flowtable/worker.pid")).strip()
             r.service_hash = (await service_status(r))["policy_hash"]
             r.supervisor_pid = (await read(r.target, r.session, "/run/ask-flowtable/supervisor.pid")).strip()
+            # A wrapper the controller cannot see shows only much later, as
+            # a fault that never fires: check the placement from both sides.
+            placed = await console_python(con, f'''
+import json
+import os
+from pathlib import Path
+worker = '/proc/' + {r.service_pid!r}
+wrapper = Path({FAULT_DIR!r}, 'nft').read_bytes()
+assert Path(worker + '/root' + {nft!r}).read_bytes() == wrapper, 'the controller runs the real nft'
+assert Path({nft!r}).read_bytes() != wrapper, 'the system runs the fault wrapper'
+namespace = os.readlink(worker + '/ns/mnt')
+assert namespace != os.readlink('/proc/1/ns/mnt'), namespace
+print(json.dumps(namespace))
+''')
+            namespace = console_json(placed["stdout"])
             yield r
         finally:
             # Teardown occurs only after the recovery assertions (or failure
@@ -187,6 +231,23 @@ compile(script, str(root / 'nft'), 'exec')
             if drained and (any(drained[k] for k in ("bindings", "entries", "handle_refs", "neighbour_refs", "quarantine", "fatal"))
                             or drained["installs"] != drained["deletes"] or drained["errors"] != initial_errors):
                 failures.append({"unbalanced": drained})
+            # The daemon's mount namespace ends with the last process in it,
+            # and no mount of the wrapper ever reached the system's.
+            if nft:
+                await attempt(console_python(con, f'''
+import os
+left = []
+for pid in filter(str.isdigit, os.listdir('/proc')):
+    try:
+        if os.readlink('/proc/' + pid + '/ns/mnt') == {namespace!r}:
+            left.append(pid)
+    except OSError:
+        pass
+assert not left, ('the fault namespace outlived the service', left)
+with open('/proc/1/mountinfo') as mounts:
+    stray = [mount for mount in mounts if {FAULT_DIR!r} in mount or mount.split()[4] == {nft!r}]
+assert not stray, stray
+'''))
             # UART restoration stays available even if the management agent
             # is one of the things a failed recovery left unreachable.
             await attempt(console_python(con, f"from pathlib import Path\nPath({CONF!r}).write_text({old!r})\n"))

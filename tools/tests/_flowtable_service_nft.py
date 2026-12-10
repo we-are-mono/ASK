@@ -1,5 +1,8 @@
 #!/usr/bin/python3
-"""DUT-only nft fault wrapper, staged with executable/root placeholders replaced."""
+"""DUT-only nft fault wrapper, staged with executable/root placeholders replaced.
+
+It sits at nft's own path in the daemon's mount namespace, so the executable
+it runs is a copy of the real nft that the bind over that path does not hide."""
 import json
 import os
 from pathlib import Path

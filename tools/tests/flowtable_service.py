@@ -4,7 +4,9 @@ The base rig supplies endpoints and routing. This fixture then starts the real
 boot service against its actual configuration file. Only setup/teardown and the
 explicit maintenance test issue control commands; fault recovery must come from
 the running daemon. The nft wrapper injects failed or hung operations and
-otherwise execs the real nft with the inherited transaction lease intact.
+otherwise execs the real nft with the inherited transaction lease intact. The
+fixture binds it over nft in a mount namespace of the daemon's own; nothing
+else on the DUT runs it.
 """
 from __future__ import annotations
 
