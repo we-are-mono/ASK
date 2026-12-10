@@ -757,7 +757,10 @@ flag (`cdx_wg_l3s()`), read off the port per frame and at the tick, as ipvlan
 sets and clears it with no event on the port. The seal is not held for it:
 sent packets route as any other. The log says why
 a steer is held as it is held, and again when the reason changes -- the hooks,
-a policy, a VRF, an ipvlan -- never once a tick.
+a policy, a VRF, an ipvlan -- never once a tick. Held frames leave no trace
+per frame, so cdx's log says once that the seal, the steers and every tunnel
+stay in software, as the first VRF appears (at load, for one already there),
+and once as the last one goes.
 
 No WireGuard queue is held active (`cdx_wg_fq_opts()`). A held queue is in no
 work queue while its portal holds an entry of it, and the portals' prioritized
