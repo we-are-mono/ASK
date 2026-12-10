@@ -107,6 +107,16 @@ checked: Linux applies no inbound policy to it (`tunnel64_protocol` is
 registered with `no_policy`, and `ipip6_rcv()` checks none), so no policy
 holds its strip either.
 
+While init_net has any VRF, both directions of every tunnel, 6o4 and 4o6,
+stay in Linux, and a VRF's registration retires those installed. The reason
+is the VRF's own path, not inbound policy alone: a lower device enslaved to a
+VRF has the outer packets cross the master's prerouting and input, or output
+and postrouting; and with the tunnel's local address in a VRF reached by a
+leaked route, a received outer packet is forwarded to the master (forward
+chain, forward policy, postrouting, then prerouting and input with the
+master) before the tunnel takes it. The hardware skips all of that, and the
+outer hooks' judge probes only the lower device.
+
 The outer packets meet the router's own netfilter hooks in software, too:
 those a direction inserts are the router's, and cross output and postrouting
 on their way out; those it strips are the remote's to the router, and cross
@@ -379,6 +389,7 @@ Beyond the rules a routed flow already satisfies:
 - A tunnel and an IPsec transform may not appear on the same flow.
 - A 4o6 outer receive packet must be allowed by inbound XFRM policy without a
   transform (Linux checks none for 6o4).
+- No VRF may exist in init_net, for either mode.
 - The outer packets must pass the router's own hooks untouched: output and
   postrouting for those inserted, prerouting and input for those stripped.
 - A tunnel the kernel's walk crossed but the adapter's did not reach is refused

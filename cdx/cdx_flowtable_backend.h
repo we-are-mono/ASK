@@ -10,38 +10,23 @@
 #include <linux/netfilter.h>
 #include <net/rtnetlink.h>
 #include <net/flow.h>
-#include <net/l3mdev.h>
-#include <net/ip6_route.h>
 
 struct net_device;
 struct cdx_ft_hw;
 
-/* The device, by index, Linux's inbound xfrm check matches a policy's `dev`
- * selector against for a packet arriving on `dev` and delivered locally to
- * `daddr` of `family`: the device of the local route that delivers it, which
- * the check takes from the packet's route (__xfrm_decode_session()). Linux
- * makes that the l3mdev (VRF) master of the device holding the address -- for
- * IPv4 always (ip_rt_get_dev()), for IPv6 unless the address is link-local,
- * multicast or loopback (ip6_rt_get_dev_rcu()) -- and loopback otherwise.
- *
- * Taken as the arriving device's master, assuming the address sits in that
- * device's VRF. Both ways that can be wrong need routes leaked across VRFs:
- * an address held outside the arriving device's VRF is delivered on loopback,
- * so a `dev <vrf>` policy is matched here for nothing and holds -- the safe
- * way to err; and a port in no VRF delivering to an address held in one would
- * be delivered on that master, so a `dev <vrf>` policy is missed here. An
- * IPv6 link-local address held on the master itself is delivered on the
- * master, where this answers loopback.
- *
- * The WireGuard steers' and a tunnel strip's checks both ask it. Under RCU;
- * never sleeps. */
-static inline int cdx_local_in_oif(const struct net_device *dev, int family,
-				   const void *daddr)
-{
-	if (family == AF_INET6 && rt6_need_strict(daddr))
-		return LOOPBACK_IFINDEX;
-	return l3mdev_master_ifindex_rcu(dev) ?: LOOPBACK_IFINDEX;
-}
+/* Whether namespace `net` has an l3mdev (VRF) master device: one or more in
+ * init_net, counted from their registrations (cdx_flowtable_backend.c), and
+ * always for any other namespace, whose devices are not counted. A VRF runs
+ * an enslaved device's packets past its master's hooks, and moves the local
+ * route of an address it holds onto its master -- so the device Linux's
+ * inbound xfrm check matches a policy's `dev` against for a packet delivered
+ * to it, loopback with no VRF (ip_rt_get_dev(), ip6_rt_get_dev_rcu()) -- and
+ * a route leaked across VRFs can take a packet arriving on a port in none to
+ * an address held in one, past the forward path. The fast path follows none
+ * of it: the WireGuard seal and steers and every tunnel are held off while
+ * this says so. Read per frame, without a lock: a VRF registered or gone is
+ * seen by the next one. */
+bool cdx_net_l3mdev(const struct net *net);
 
 /* Netfilter describes at most NF_FLOW_TABLE_ENCAP_MAX encapsulations per
  * direction. ask_flowtable_internal.h asserts that the two bounds agree. */

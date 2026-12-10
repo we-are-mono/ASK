@@ -201,6 +201,34 @@ bool cdx_ft_observing(void)
 }
 EXPORT_SYMBOL_NS_GPL(cdx_ft_observing, "ASK_CDX_FLOWTABLE");
 
+/* The l3mdev (VRF) master devices in init_net (cdx_net_l3mdev()), counted
+ * afresh under RTNL each time one registers or unregisters, never stepped:
+ * the core raises NETDEV_UNREGISTER again for a device whose references are
+ * slow to go (netdev_wait_allrefs_any()), and for one whose registration a
+ * later notifier refused, which this one may never have seen registered. The
+ * device is listed by its NETDEV_REGISTER and unlisted by its
+ * NETDEV_UNREGISTER, a namespace move raising both; and registering the
+ * notifier replays NETDEV_REGISTER for every device there is, so VRFs made
+ * before cdx loaded are counted from the start. */
+static int cdx_l3mdev_masters;
+
+static void cdx_l3mdev_count(void)
+{
+	struct net_device *dev;
+	int n = 0;
+
+	ASSERT_RTNL();
+	for_each_netdev(&init_net, dev)
+		n += netif_is_l3_master(dev);
+	WRITE_ONCE(cdx_l3mdev_masters, n);
+}
+
+bool cdx_net_l3mdev(const struct net *net)
+{
+	return !net_eq(net, &init_net) || READ_ONCE(cdx_l3mdev_masters);
+}
+EXPORT_SYMBOL_NS_GPL(cdx_net_l3mdev, "ASK_CDX_FLOWTABLE");
+
 /* The SDK's normal ndo_open enables FMAN ports. A failed hardware unlink
  * belongs to the provider even after adapter detach, so guard that open here
  * while the restart has the ports stopped -- before it has sent them past the
@@ -215,6 +243,12 @@ static int cdx_ft_netdev_event(struct notifier_block *nb, unsigned long event,
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 
+	/* A VRF, for cdx_net_l3mdev(). */
+	if ((event == NETDEV_REGISTER || event == NETDEV_UNREGISTER) &&
+	    netif_is_l3_master(dev)) {
+		cdx_l3mdev_count();
+		return NOTIFY_DONE;
+	}
 	/* A speed change passes through the carrier, so it arrives here too.
 	 * An MTU change resizes the port's egress bounds, which count frames
 	 * of the largest size the MTU admits, carrier or not -- and a hardware

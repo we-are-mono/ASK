@@ -1008,14 +1008,18 @@ int main(void)
 		assert(s->state == CDX_WG_STEER_INSTALLED && held_said == said + 3);
 	}
 
-	/* A port enslaved to a VRF: Linux runs the peer's packets past hooks
-	 * with the master as their device and delivers them to a socket only
-	 * as the VRF allows, none of which the fast path follows. A policy
-	 * for the VRF's device leaves a port outside it alone; once the port
-	 * is enslaved, with nothing else changed, the next frame takes the
-	 * port's own receive and the tick holds the steer, saying why once,
-	 * neither asking the adapter nor looking policy up; released, the
-	 * steer goes in again and the frames go past. */
+	/* A VRF in the port's namespace. Linux runs an enslaved port's packets
+	 * past hooks with the master as their device and delivers them to a
+	 * socket only as the VRF allows, none of which the fast path follows;
+	 * and with the router's address in a VRF -- a route leaked into it --
+	 * a port in none has its peer's packets delivered on that master,
+	 * which inbound policy is then matched against. With no VRF, a policy
+	 * for a VRF's device is no policy for the peer's packets; once one is
+	 * made, the port enslaved to nothing and nothing else changed, the
+	 * next frame takes the port's own receive and the tick holds the
+	 * steer, saying why once -- a second VRF, or one of two gone, says
+	 * nothing more -- neither asking the adapter nor looking policy up;
+	 * with the last gone, the steer goes in again and the frames go past. */
 	{
 		const unsigned int said = held_said, was_asks = asks, was_judged = judged,
 				   was_frame_judged = frame_judged;
@@ -1028,18 +1032,47 @@ int main(void)
 		assert(frame(q) && f->flowi4_oif == LOOPBACK_IFINDEX);
 		tick();
 		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1);
-		xfrm_model_del(vrf_block);
-		l3mdev_master_of[wan.ifindex] = VRF_WAN;
 		looked = xfrm_model.lookups[XFRM_POLICY_IN];
+		l3mdev_masters = 1;
 		assert(!frame(q) && !frame(q));
 		tick();
 		assert(s->state == CDX_WG_STEER_HELD && !entries_live);
 		assert(held_said == said + 1 && strstr(held_why, "VRF"));
+		l3mdev_masters = 2;
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1 && !frame(q));
+		l3mdev_masters = 1;
 		tick();
 		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1 && !frame(q));
 		assert(xfrm_model.lookups[XFRM_POLICY_IN] == looked && asks == was_asks &&
 		       judged == was_judged && frame_judged == was_frame_judged);
-		l3mdev_master_of[wan.ifindex] = 0;
+		xfrm_model_del(vrf_block);
+		l3mdev_masters = 0;
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
+		assert(frame(q));
+	}
+
+	/* An ipvlan in l3s mode on the port, no VRF anywhere: Linux routes
+	 * what the port receives as the slave holding its destination would,
+	 * and input sees it on the slave, whose socket, policy and rules take
+	 * it. The next frame takes the port's own receive and the tick holds
+	 * the steer, saying why once, asking nothing; with the ipvlan gone the
+	 * steer goes in again. */
+	{
+		const unsigned int said = held_said, was_asks = asks, was_judged = judged;
+		const unsigned int looked = xfrm_model.lookups[XFRM_POLICY_IN];
+
+		l3s_lower_ifindex = wan.ifindex;
+		assert(!frame(q) && !frame(q));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && !entries_live);
+		assert(held_said == said + 1 && strstr(held_why, "ipvlan"));
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 1 && !frame(q));
+		assert(xfrm_model.lookups[XFRM_POLICY_IN] == looked && asks == was_asks &&
+		       judged == was_judged);
+		l3s_lower_ifindex = 0;
 		tick();
 		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
 		assert(frame(q));
