@@ -7550,16 +7550,26 @@ static void test_bucket_full_reoffer(void)
     assert(ft_fulls == FT_FULL_HELD - 1 && !ft_full_find(&many[1], 0));
     remove_all();
     /* A held direction whose borrowed route has moved on is not answered
-     * from the hold: its generation is retired, as an installed one's is. */
-    fixture(); cls.command = FLOW_CLS_REPLACE;
-    hardware_alloc_error = -ENOSPC;
-    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC && ft_fulls == 1);
-    hardware_alloc_error = 0;
-    u64 routes = ft_route_invalidations;
-    route.dst.valid = false;
-    (void)ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding);
-    assert(handle.invalid && ft_route_invalidations == routes + 1 && !ft_count);
-    remove_all();
+     * from the hold: its generation is retired, as an installed one's is,
+     * and the offer refused there and then -- never taken to admission, so
+     * neither RTNL nor the walk, and never busy where RTNL is contended. */
+    for (unsigned contended = 0; contended < 2; contended++) {
+        fixture(); cls.command = FLOW_CLS_REPLACE;
+        hardware_alloc_error = -ENOSPC;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -ENOSPC && ft_fulls == 1);
+        hardware_alloc_error = 0;
+        u64 routes = ft_route_invalidations, busy = ft_busy;
+        validated = ft_validated;
+        trylocks = rtnl_trylocks;
+        route.dst.valid = false;
+        rtnl_busy = contended;
+        int rc = ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding);
+        rtnl_busy = false;
+        assert(rc == -EOPNOTSUPP);
+        assert(rtnl_trylocks == trylocks && ft_busy == busy && ft_validated == validated);
+        assert(handle.invalid && ft_route_invalidations == routes + 1 && !ft_count);
+        remove_all();
+    }
 }
 
 /* A direction already in hardware offered again, which Linux does about once

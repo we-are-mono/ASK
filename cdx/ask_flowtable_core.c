@@ -4042,16 +4042,20 @@ static int ft_rule_callback(enum tc_setup_type type, void *data, void *priv)
 			 * live generation holds retires it before capacity
 			 * refuses it. */
 			rc = ask_refuse(-ENOSPC);
-		} else if (!entry && ft_software_reoffers(cls) && ft_full_held(cls) &&
-			   ft_offer_routes_current(cls)) {
+		} else if (!entry && ft_software_reoffers(cls) && ft_full_held(cls)) {
 			/* Its key's bucket was full and has lost no key since:
 			 * refused again as it was then, without RTNL or the
 			 * walk (ft_full_note()) -- while its borrowed routes are
 			 * current, as an installed direction is held to them.
-			 * What only the walk finds, such as a PPPoE redial that
-			 * keeps the unit's routes (ft_session_current()), waits
-			 * for the hold to run out, FT_FULL_HOLD at most. */
-			rc = ask_refuse(-ENOSPC);
+			 * Once they are not, the generation is retired, and the
+			 * offer refused here as an installed direction's is:
+			 * admission would only take RTNL for ft_parse() to
+			 * refuse the retired handle. What only the walk finds,
+			 * such as a PPPoE redial that keeps the unit's routes
+			 * (ft_session_current()), waits for the hold to run
+			 * out, FT_FULL_HOLD at most. */
+			rc = ft_offer_routes_current(cls) ? ask_refuse(-ENOSPC) :
+			     ask_refuse(-EOPNOTSUPP);
 		} else if (binding->parked) {
 			/* Declined without touching the flow: its handle stays
 			 * valid, so Netfilter offers it again -- on its next
