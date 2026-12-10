@@ -110,6 +110,13 @@ macdev2enetinterface(const struct mac_device *mac_dev)
 					     e_ENET_SPEED_10000);
 		return mode;
 	case SPEED_2500:
+		/* Unlike 1G above, a 10G MAC at 2.5G keeps the mode's own
+		 * speed, below 10000, so memac files it as a 1G MAC and it
+		 * takes MAC1's or MAC2's interrupt and frame-limit slots. The
+		 * 1G rewrite cannot apply: SetupSgmiiInternalPhy() disables
+		 * autonegotiation by matching e_ENET_MODE_SGMII_2500 exactly.
+		 * No RCW this board ships runs a 10G MAC at 2.5G; one that
+		 * does must pass 2.5G to memac apart from the mode's speed. */
 		return e_ENET_MODE_SGMII_2500;
 	case SPEED_10000:
 		return e_ENET_MODE_XGMII_10000;
