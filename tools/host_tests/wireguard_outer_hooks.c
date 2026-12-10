@@ -511,6 +511,60 @@ int main(void)
 		assert(slot_of(&fresh) < 0);
 	}
 
+	/* A packet with no cookie for a header that has a slot -- a template
+	 * rebuilt -- looks policy up before it finds the slot. The slot's
+	 * answer was looked up under a generation a change has moved past
+	 * since, so the slot takes the one just looked up, as a claimed slot
+	 * does: one lookup, and none for the packets after it. */
+	{
+		unsigned long fresh_cookie = 0;
+		unsigned int looked;
+		int other_site;
+
+		s = slot_of(&peer);
+		other_site = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_OUT, .daddr = 0x0a0a0a0a, .transform = true });
+		looked = xfrm_model.lookups[XFRM_POLICY_OUT];
+		assert(seal(&peer, &fresh_cookie) && fresh_cookie == (unsigned long)s + 1);
+		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked + 1);
+		assert(cdx_wg_outers[s].xfrm_gen == xfrm_model.genid + 1 &&
+		       cdx_wg_outers[s].xfrm_plain);
+		assert(seal(&peer, &cookie) && seal(&peer, &fresh_cookie));
+		assert(xfrm_model.lookups[XFRM_POLICY_OUT] == looked + 1);
+		/* Found under the generation it keeps: nothing is written. */
+		{
+			const unsigned int sequence = cdx_wg_outers[s].seq.sequence;
+
+			fresh_cookie = 0;
+			assert(seal(&peer, &fresh_cookie) &&
+			       xfrm_model.lookups[XFRM_POLICY_OUT] == looked + 2);
+			assert(cdx_wg_outers[s].seq.sequence == sequence);
+		}
+		xfrm_model_del(other_site);
+		assert(seal(&peer, &cookie));
+	}
+
+	/* A store from a lookup under an older generation than the slot keeps
+	 * -- a frame that read the generation, then finished its lookup after
+	 * another frame had looked up under a policy change since -- leaves
+	 * the fresher answer, which the next packet goes by with no lookup. */
+	{
+		struct cdx_wg_outer_slot *kept;
+		struct cdx_wg_outer h;
+		unsigned int looked;
+		u64 fresh;
+
+		s = slot_of(&peer);
+		kept = &cdx_wg_outers[s];
+		h = kept->outer;
+		fresh = kept->xfrm_gen;
+		assert(fresh == xfrm_model.genid + 1 && fresh > 1 && kept->xfrm_plain);
+		cdx_wg_outer_keep(kept, &h, fresh - 1, kept->xfrm_oif, false);
+		assert(kept->xfrm_gen == fresh && kept->xfrm_plain);
+		looked = xfrm_model.lookups[XFRM_POLICY_OUT];
+		assert(seal(&peer, &cookie) && xfrm_model.lookups[XFRM_POLICY_OUT] == looked);
+	}
+
 	/* A VRF in the port's namespace, the port enslaved to none or to one:
 	 * an enslaved port's packets leave output with the master as their
 	 * device, which the adapter's judge does not probe, and a route leaked
@@ -742,7 +796,9 @@ int main(void)
 		jiffies += 5;
 		cdx_wg_ruleset_read(&now);
 		local_bh_disable();
-		assert(cdx_wg_outer_find(&rx, &now, &answer, &used, 0, 0) == r &&
+		assert(cdx_wg_outer_find(&rx, &now, &answer, &used,
+					 xfrm_flowtable_genid(&init_net) + 1,
+					 LOOPBACK_IFINDEX) == r &&
 		       answer == CDX_WG_OUTER_HELD && used == cdx_wg_outers[r].judged);
 		local_bh_enable();
 		assert(cdx_wg_outers[r].used == before);

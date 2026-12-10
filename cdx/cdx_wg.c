@@ -692,19 +692,54 @@ static int cdx_wg_outer_answer(struct cdx_wg_outer_slot *s,
 	return clear ? CDX_WG_OUTER_CLEAR : CDX_WG_OUTER_HELD;
 }
 
+/* Whether slot `s` still holds header `o`. cdx_wg_outer_lock held, which
+ * keeps a noted slot's fields still: only a claimer writes any other. */
+static bool cdx_wg_outer_holds(struct cdx_wg_outer_slot *s,
+			       const struct cdx_wg_outer *o)
+{
+	lockdep_assert_held(&cdx_wg_outer_lock);
+	return smp_load_acquire(&s->state) == CDX_WG_OUTER_NOTED &&
+	       cdx_wg_outer_same(&s->outer, o);
+}
+
+/* Slot `s` keeps `plain`, whether xfrm policy lets header `o` by, as looked up
+ * for device `oif` under the namespace's policy generation `gen` (plus one,
+ * read before the lookup), if it still holds `o` (cdx_wg_outer_plain()) and
+ * keeps no answer from a later generation: the generation only grows, so a
+ * lookup that finished after another frame's, made since a policy change,
+ * is the staler of the two. A frame, sealed or steered, in softirq; or a
+ * steer's worker with bottom halves off. */
+static void cdx_wg_outer_keep(struct cdx_wg_outer_slot *s,
+			      const struct cdx_wg_outer *o, u64 gen, int oif,
+			      bool plain)
+{
+	spin_lock_bh(&cdx_wg_outer_lock);
+	if (cdx_wg_outer_holds(s, o) && s->xfrm_gen <= gen) {
+		write_seqcount_begin(&s->seq);
+		s->xfrm_gen = gen;
+		s->xfrm_oif = oif;
+		s->xfrm_plain = plain;
+		write_seqcount_end(&s->seq);
+	}
+	spin_unlock_bh(&cdx_wg_outer_lock);
+}
+
 /* The slot holding `o`, or one claimed for it, with its answer in *answer and
  * when that was judged in *judged: a claimed one has none yet. -1 with every
  * slot taken, or past exit. As cdx_wg_outer_answer() is called. Asked only
  * once xfrm policy let the header by, looked up for device `xfrm_oif` under
  * the namespace's policy generation `xfrm_gen` (plus one, read before the
- * lookup): a claimed slot keeps that answer (cdx_wg_outer_plain()), so the
- * claiming frame does not look it up again. */
+ * lookup): a claimed slot keeps that answer (cdx_wg_outer_plain()), and so
+ * does a found one keeping another generation's, so that the asking frame
+ * does not look it up again. */
 static int cdx_wg_outer_find(const struct cdx_wg_outer *o,
 			     const struct cdx_wg_ruleset *now, int *answer,
 			     unsigned long *judged, u64 xfrm_gen, int xfrm_oif)
 {
 	struct cdx_wg_outer_slot *s;
+	unsigned int seq;
 	int i, slot = -1, r;
+	bool kept;
 
 	*answer = CDX_WG_OUTER_UNJUDGED;
 	*judged = 0;
@@ -717,11 +752,17 @@ static int cdx_wg_outer_find(const struct cdx_wg_outer *o,
 			break;
 		case CDX_WG_OUTER_NOTED:
 			r = cdx_wg_outer_answer(s, o, now, judged);
-			if (r != CDX_WG_OUTER_OTHER) {
-				*answer = r;
-				return i;
-			}
-			break;
+			if (r == CDX_WG_OUTER_OTHER)
+				break;
+			*answer = r;
+			do {
+				seq = read_seqcount_begin(&s->seq);
+				kept = s->xfrm_gen == xfrm_gen &&
+				       s->xfrm_oif == xfrm_oif && s->xfrm_plain;
+			} while (read_seqcount_retry(&s->seq, seq));
+			if (!kept)
+				cdx_wg_outer_keep(s, o, xfrm_gen, xfrm_oif, true);
+			return i;
 		}
 	}
 	if (slot < 0 || READ_ONCE(cdx_wg_stopping))
@@ -984,16 +1025,6 @@ int cdx_wg_outer_get(unsigned int i, struct cdx_wg_outer *outer,
 }
 EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_get, "ASK_CDX_FLOWTABLE");
 
-/* Whether slot `s` still holds header `o`. cdx_wg_outer_lock held, which
- * keeps a noted slot's fields still: only a claimer writes any other. */
-static bool cdx_wg_outer_holds(struct cdx_wg_outer_slot *s,
-			       const struct cdx_wg_outer *o)
-{
-	lockdep_assert_held(&cdx_wg_outer_lock);
-	return smp_load_acquire(&s->state) == CDX_WG_OUTER_NOTED &&
-	       cdx_wg_outer_same(&s->outer, o);
-}
-
 /* Slot `s` free: its header, ruleset and answer cleared, and xfrm_gen, which
  * gates xfrm_oif and xfrm_plain, so those two are left as they are; `used`
  * and `tried` are set again by the next claim. EMPTY lets a claimer in, which
@@ -1087,15 +1118,7 @@ static bool cdx_wg_outer_plain(unsigned int i, const struct cdx_wg_outer *o)
 	if (same && kept == gen && kept_oif == oif)
 		return plain;
 	plain = cdx_wg_outer_xfrm_plain(o, oif);
-	spin_lock_bh(&cdx_wg_outer_lock);
-	if (cdx_wg_outer_holds(s, o)) {
-		write_seqcount_begin(&s->seq);
-		s->xfrm_gen = gen;
-		s->xfrm_oif = oif;
-		s->xfrm_plain = plain;
-		write_seqcount_end(&s->seq);
-	}
-	spin_unlock_bh(&cdx_wg_outer_lock);
+	cdx_wg_outer_keep(s, o, gen, oif, plain);
 	return plain;
 }
 
