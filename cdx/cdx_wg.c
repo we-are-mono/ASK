@@ -694,10 +694,14 @@ static int cdx_wg_outer_answer(struct cdx_wg_outer_slot *s,
 
 /* The slot holding `o`, or one claimed for it, with its answer in *answer and
  * when that was judged in *judged: a claimed one has none yet. -1 with every
- * slot taken, or past exit. As cdx_wg_outer_answer() is called. */
+ * slot taken, or past exit. As cdx_wg_outer_answer() is called. Asked only
+ * once xfrm policy let the header by, looked up for device `xfrm_oif` under
+ * the namespace's policy generation `xfrm_gen` (plus one, read before the
+ * lookup): a claimed slot keeps that answer (cdx_wg_outer_plain()), so the
+ * claiming frame does not look it up again. */
 static int cdx_wg_outer_find(const struct cdx_wg_outer *o,
 			     const struct cdx_wg_ruleset *now, int *answer,
-			     unsigned long *judged)
+			     unsigned long *judged, u64 xfrm_gen, int xfrm_oif)
 {
 	struct cdx_wg_outer_slot *s;
 	int i, slot = -1, r;
@@ -733,7 +737,9 @@ static int cdx_wg_outer_find(const struct cdx_wg_outer *o,
 	s->judged = 0;
 	s->answered = false;
 	s->clear = false;
-	s->xfrm_gen = 0;
+	s->xfrm_gen = xfrm_gen;
+	s->xfrm_oif = xfrm_oif;
+	s->xfrm_plain = true;
 	WRITE_ONCE(s->used, jiffies);
 	/* The claiming frame may judge the header at once. */
 	WRITE_ONCE(s->tried, jiffies - CDX_WG_OUTER_ASK_GAP);
@@ -889,13 +895,17 @@ static bool cdx_wg_outer_may(const struct cdx_wg_outer *o, unsigned long *cookie
 		r = cdx_wg_outer_answer(&cdx_wg_outers[i], o, &now, &judged);
 	}
 	if (r == CDX_WG_OUTER_OTHER) {
+		u64 gen = xfrm_flowtable_genid(dev_net(o->port)) + 1;
+		int oif = cdx_wg_outer_xfrm_oif(o);
+
 		/* Looked up on each such frame until one is let by: the slow
-		 * way it takes makes the same lookup. */
-		if (!cdx_wg_outer_xfrm_plain(o, cdx_wg_outer_xfrm_oif(o)))
+		 * way it takes makes the same lookup. A slot claimed now keeps
+		 * the answer. */
+		if (!cdx_wg_outer_xfrm_plain(o, oif))
 			return false;
 		/* Every slot taken waits for the adapter to free one: an idle
 		 * header, FT_WG_OUTER_IDLE on. */
-		i = cdx_wg_outer_find(o, &now, &r, &judged);
+		i = cdx_wg_outer_find(o, &now, &r, &judged, gen, oif);
 		if (i < 0)
 			return false;
 		WRITE_ONCE(*cookie, i + 1);
@@ -2425,8 +2435,9 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 	const struct cdx_wg_outer o = cdx_wg_steer_outer(s);
 	struct cdx_wg_ruleset now, rs;
 	unsigned long judged, walked;
-	int i, r, rc = 0;
+	int i, r, oif, rc = 0;
 	bool plain;
+	u64 gen;
 
 	if (cdx_wg_vrf(o.port)) {
 		*why = "a VRF exists in the port's namespace; the fast path does not follow VRF hooks, socket lookup or local routes";
@@ -2437,7 +2448,9 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 		return CDX_WG_OUTER_HELD;
 	}
 	rcu_read_lock();
-	plain = cdx_wg_outer_xfrm_plain(&o, cdx_wg_outer_xfrm_oif(&o));
+	gen = xfrm_flowtable_genid(dev_net(o.port)) + 1;
+	oif = cdx_wg_outer_xfrm_oif(&o);
+	plain = cdx_wg_outer_xfrm_plain(&o, oif);
 	rcu_read_unlock();
 	if (!plain) {
 		*why = "an xfrm policy covering the tunnel's outer addresses, or a blocking default, is set";
@@ -2447,7 +2460,7 @@ static int cdx_wg_steer_hooks(const struct cdx_wg_steer *s, const char **why)
 	cdx_wg_ruleset_read(&now);
 	/* A claim writes the slot, as a frame's does in softirq. */
 	local_bh_disable();
-	i = cdx_wg_outer_find(&o, &now, &r, &judged);
+	i = cdx_wg_outer_find(&o, &now, &r, &judged, gen, oif);
 	local_bh_enable();
 	if (i < 0)
 		r = CDX_WG_OUTER_UNJUDGED;
