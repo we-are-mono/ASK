@@ -732,10 +732,11 @@ locally), its steer is held without asking the adapter and each of its steered
 frames takes the port's own receive: the socket's receive applies such a
 policy (`xfrm4_policy_check()`), and the fast path does not. "Delivered
 locally" means the local route's device, which that check matches a policy's
-`dev` against: loopback while the namespace has no VRF (`ip_rt_get_dev()`),
-and otherwise the VRF master of whichever device holds the router's address --
-which a route leaked across VRFs can put in a VRF the port is not in, so
-nothing read off the port names it.
+`dev` against: loopback, unless the device that holds the router's address is
+a VRF master or enslaved to one, and then that master (`ip_rt_get_dev()`; for
+IPv6, `ip6_rt_get_dev_rcu()`, which keeps loopback for a link-local or
+multicast address held on a slave) -- which a route leaked across VRFs can
+make a VRF the port is not in, so nothing read off the port names it.
 So any l3mdev (VRF) master in the port's namespace holds every steer and seal
 of its tunnels (`cdx_wg_vrf()`), the port enslaved or not: Linux runs an
 enslaved port's received packet past prerouting a second time, and past input,
