@@ -90,14 +90,25 @@ async def test_tunnel_outer_endpoints(tunnel_rig, options, wrong):
             r.echo.datagram_received = original
 
 
-@pytest.mark.parametrize("tunnel_rig", ["4o6"], indirect=True)
-@pytest.mark.parametrize("policy", ["block", "esp", "default", "device", "unrelated", "allow"])
+@pytest.mark.parametrize(("tunnel_rig", "policy"),
+                         [("4o6", policy) for policy in
+                          ("block", "esp", "default", "device", "unrelated", "allow")]
+                         + [("6o4", "block"), ("6o4", "esp")],
+                         indirect=["tunnel_rig"])
 async def test_tunnel_inbound_xfrm_policy(tunnel_rig, policy):
-    """An inbound-only outer policy must stop plaintext on an established flow."""
+    """An inbound-only outer policy must stop plaintext on an established 4o6
+    flow. A 6o4 outer packet meets no inbound policy in Linux -- tunnel4
+    takes protocol 41 with no_policy, and sit's receive checks none -- so
+    under a block, or a policy requiring ESP, a 6o4 flow keeps flowing and
+    its strip is installed and carries it."""
     r = tunnel_rig
     await warm_tunnel(r)
     local, remote = r.shape.outer
-    selector = ["src", remote + "/128", "dst", local + "/128", "proto", "4", "dir", "in"]
+    six_in_four = r.shape.mode == "6o4"
+    family = [] if six_in_four else ["-6"]
+    host = "/32" if six_in_four else "/128"
+    selector = ["src", remote + host, "dst", local + host, "proto", "41" if six_in_four else "4",
+                "dir", "in"]
     if policy == "device":
         selector[6:6] = ["dev", "lo"]
     elif policy == "unrelated":
@@ -108,26 +119,37 @@ async def test_tunnel_inbound_xfrm_policy(tunnel_rig, policy):
     if policy == "default":
         await command(r.target, r.session, "ip", "xfrm", "policy", "setdefault", "in", "block")
     else:
-        await command(r.target, r.session, "ip", "-6", "xfrm", "policy", "add", *selector, *requirement)
+        await command(r.target, r.session, "ip", *family, "xfrm", "policy", "add", *selector, *requirement)
     try:
         # Policy generation retirement is asynchronous. Keep sending long
         # enough to exercise readmission under the new policy as well.
         await asyncio.sleep(3)
         results = [await _udp_exchange(r, 4) for _ in range(2)]
         state = await r.state()
-        r.record("security-xfrm-" + policy, {"results": results, "state": state})
-        allowed = policy in {"unrelated", "allow"}
+        r.record(f"security-xfrm-{r.shape.mode}-{policy}", {"results": results, "state": state})
+        allowed = six_in_four or policy in {"unrelated", "allow"}
         assert results == [{"echoed": 4, "lost": 0} if allowed else {"echoed": 0, "lost": 4}] * 2, results
         if allowed:
             await drive(r, lambda: _echoed(r),
                         lambda state: any(f["in_tnl"] != "-" for f in state["flows"]))
         else:
             assert not any(f["in_tnl"] != "-" for f in state["flows"]), state
+        if six_in_four:
+            # Installed under the policy, the strip carries the replies:
+            # every one counted on its entry, none left to Linux.
+            before = next(f for f in (await r.state())["flows"] if f["in_tnl"] != "-")
+            carried = await _udp_exchange(r, 4)
+            after = next((f for f in (await r.state())["flows"]
+                          if f["cookie"] == before["cookie"]), None)
+            r.record(f"security-xfrm-{r.shape.mode}-{policy}-carried",
+                     {"before": before, "after": after, "carried": carried})
+            assert carried == {"echoed": 4, "lost": 0}, carried
+            assert after and int(after["packets"]) - int(before["packets"]) == 4, (before, after)
     finally:
         if policy == "default":
             await command(r.target, r.session, "ip", "xfrm", "policy", "setdefault", "in", "accept")
         else:
-            await command(r.target, r.session, "ip", "-6", "xfrm", "policy", "delete", *selector)
+            await command(r.target, r.session, "ip", *family, "xfrm", "policy", "delete", *selector)
     await drive(r, lambda: _echoed(r), lambda state: any(f["in_tnl"] != "-" for f in state["flows"]))
 
 
