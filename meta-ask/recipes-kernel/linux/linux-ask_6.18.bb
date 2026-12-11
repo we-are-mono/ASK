@@ -12,6 +12,7 @@ require linux-ask.inc
 # The series, in order: one entry per patch in patches/kernel/6.18 (a glob
 # once dropped every patch numbered 100 or above).
 SRC_URI += "\
+           file://001-ipmr-ip6mr-queue-netlink-route-queries-out-of-band.patch \
            file://010-ask-fast-path-core.patch \
            file://040-ask-xfrm-ipsec-offload.patch \
            file://070-ask-ppp-hooks.patch \

@@ -16,6 +16,7 @@ SRC_URI += "\
            file://002-tcp-cookie_v6_check-ir-addresses.patch \
            file://003-inet-frags-reject-mixed-secpath-fragments.patch \
            file://004-tcp-rate-limit-receive-queue-collapsing.patch \
+           file://005-ipmr-ip6mr-queue-netlink-route-queries-out-of-band.patch \
            file://010-ask-fast-path-core.patch \
            file://040-ask-xfrm-ipsec-offload.patch \
            file://070-ask-ppp-hooks.patch \
