@@ -302,12 +302,35 @@ Measured on the wire, 2026-10-11 (`flowtable_tunnel.py`):
   version and length byte, refused them (`flowtable_ipv4_options.py`). The
   destination options of ip6tnl's encapsulation limit are not punted.
 
-Two things are not reproduced. An outer ECT(1) over an ECT(0) carried packet,
+One thing is not reproduced: an outer ECT(1) over an ECT(0) carried packet,
 which RFC 6040 §4.2 and Linux's decapsulation make ECT(1), leaves the strip
 ECT(0): the parser cannot compare the two fields, and sending every outer
-ECT(1) to the CPU would send all of an L4S stream there (A396). And a 4o6
-tunnel with no configured flow label gets label zero from the insert where
-Linux computes one (A373).
+ECT(1) to the CPU would send all of an L4S stream there (A396).
+
+The 4o6 outer flow label is the one Linux's `ip6_tnl` transmit path writes. A
+configured `flowlabel` is every packet's. With none -- or with `flowlabel
+inherit`, which an IPv4 packet has no label to inherit for -- Linux labels each
+packet from its hash (`ip6_make_flowlabel()`, unless `net.ipv6.auto_flowlabels`
+is 0, and with the stateless bit where `flowlabel_state_ranges` asks for it):
+the hash the frame already carries, which RPS, RFS or any other software
+consumer gave it on its way in from the flow dissector's keys, and the tunnel's
+own endpoints where nothing hashed it. Patch 143 records the first, the flow's:
+the route builder hashes the direction's tuple as the flow dissector reads an
+untagged frame of it (`flow_hash_from_keys()`), so every offloaded flow carries
+a label of its own, the RFC 6438 entropy an AFTR's ECMP spreads by, and on a
+router that steers packets (OpenWrt's `packet_steering`, on by default) it is
+the label Linux gave the flow before it was offloaded. On one that hashes
+nothing, as the test image, Linux labels every packet of the tunnel alike from
+its endpoints, and a flow's outer label changes from that one to its own when
+it is offloaded, and back while it is in software again after a retirement.
+Steered or not, Linux's label is one no tuple can reproduce, and the
+transition changes it once, for a frame hashed with more than the flow's
+tuple holds: from a VLAN-tagged LAN port, whose tag the flow dissector hashes
+too; by a NIC's own receive hash; or of a protocol the flowtable carries by its
+address pair alone -- ESP, whose SPI the dissector reads as ports, and GRE
+(mainline's GREv0 offload) and IP in IP (patch 174), into whose inner packet it
+reads -- which is labelled from that pair. A change to either sysctl reaches
+flows offered after it (A373).
 
 ## The outer header, and the mode
 
@@ -451,6 +474,7 @@ which the counters alone cannot show:
 | Full-MTU datagram | yes | a datagram filling the tunnel MTU is carried in each admitted hardware direction, so the microcode's size check counts the outer header |
 | TCP | yes | half a megabyte on one connection with both directions in hardware and the cookies unchanged |
 | Fixed marking | yes | `test_fixed_marking`: a configured `tos`, or `tclass` and `flowlabel`, on every outer header the insert builds, each beside the carried packet's ECN field and matching Linux's own outer headers for the same tunnel; `ip tunnel change` under the live connection retires it, and the readmitted insert carries the new marking |
+| Per-flow label | yes | `test_flow_label`: a 4o6 tunnel with no configured label, the LAN port's packets steered (RPS): every outer header of one TCP connection, Linux's before the offload and the insert's after, carries the same nonzero label |
 | Inherited traffic class | yes | `test_inherited_traffic_class`: `tclass inherit` puts the carried AF21 on every inserted outer header; a `sit` tunnel's `tos inherit` is declined, and Linux carries the connection. `test_inherited_traffic_class_after_remark`: under a remark class both headers leave at EF |
 | Outer codepoint on receive | yes | `test_outer_codepoint_on_receive`: replies under AF21 outer headers reach the LAN VM at their own codepoint and ECN field; `dscp inherit` turned on under the live flow retires the strip, every later offer is declined, and Linux delivers the copied codepoint with each reply's ECN field, CE included |
 | Outer CE on receive | yes | `test_outer_ce_on_receive`: the WAN host marks every outer header it sends CE; the replies sent ECT(0), ECT(1) or CE reach the LAN VM CE, every Not-ECT one is a frame error on the DUT's tunnel and never arrives, Linux sees every outer packet and the strip counts none; with the mark gone the strip carries the next replies with their own ECN field |

@@ -60,6 +60,7 @@ CATALOGUE = {
     "2473": ("supported", "4o6 tunnel"),
     "4213": ("supported", "6o4 (sit) tunnel"),
     "2983": ("supported", "tunnel outer codepoint: configured or inherited"),
+    "6438": ("supported", "4o6 outer flow label per flow, as Linux labels a steered packet (A373)"),
     "6040": ("supported", "ECN copied into the outer header; an outer CE applied on receive by Linux (A372); "
                           "an outer ECT(1) over ECT(0) is not (A396)"),
     "5969": ("unsupported", "6rd, TODO after 1.1.0"),

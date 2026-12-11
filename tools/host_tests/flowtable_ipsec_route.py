@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 
+from _host_flowtable import function as definition
 from _host_qos_lifecycle import (function)
 from _kernel_source import (kernel_source)
 
@@ -65,14 +66,23 @@ def test_flowtable_forward_path_unresolved_hops(tmp_path):
     bridge port that is not forwarding keep their behaviour. A walk that
     reaches a port the table does not list falls back, and records the port
     when the fallback names a device above it, so that the port joining the
-    table can retire the flow."""
+    table can retire the flow. A direction leaving by a 4o6 tunnel carries the
+    flow label Linux gives its packets: the configured one, or one made from
+    the flow's hash as ip6_make_flowlabel() makes it (A373)."""
     source = _source()
     dev = _source("net/core/dev.c")
     api = _source("net/netfilter/nf_tables_api.c")
+    ipv6 = _source("include/net/ipv6.h")
     route = function(source, "nft_flow_route")
     walk = source[source.index("static enum flow_offload_xmit_type nft_xmit_type"):
                   source.index(route[:-1]) + len(route)]
     _run(tmp_path, "flowtable_forward_path.c", {
+        # The namespace's labelling modes, and the label the line's IPv6
+        # output makes from a packet's hash: the first definition, the one
+        # built with IPv6.
+        "forward_path_flowlabel.inc":
+            "".join(re.findall(r"^#define IP6_AUTO_FLOW_LABEL_[A-Z]+\s+\d+\n", ipv6, re.M))
+            + definition(ipv6, "ip6_make_flowlabel"),
         # How the line's software path sends a NEIGH direction: 6.12 hands
         # it to neigh_xmit() on the routed destination's device, 6.18 to
         # dev_queue_xmit() on the device the route names in out.ifindex. Read

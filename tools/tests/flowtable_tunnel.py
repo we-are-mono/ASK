@@ -350,6 +350,87 @@ async def test_fixed_marking(tunnel_rig):
         assert _assert_marked(r, phase["packets"], tos >> 2, label, "tcp").keys() == {0, 2}
 
 
+async def _steer(r, cpus, previous):
+    """Every receive queue of the DUT's LAN port steered to `cpus` (RPS), as
+    OpenWrt's packet steering sets a port up. What each queue had goes into
+    `previous` before the queue is written, so a failure part-way leaves the
+    caller exactly the queues to put back."""
+    link = json.loads((await command(r.target, r.session, "ip", "-d", "-j", "link", "show",
+                                     "dev", TARGET_LAN_IF))["stdout"])[0]
+    for queue in range(link["num_rx_queues"]):
+        path = f"/sys/class/net/{TARGET_LAN_IF}/queues/rx-{queue}/rps_cpus"
+        previous[path] = (await read(r.target, r.session, path)).strip()
+        written = await r.target.fs_write(r.session, path, cpus)
+        assert written["errno"] == 0, (path, written)
+
+
+@pytest.mark.rfc("6437", section="3")
+@pytest.mark.rfc("6438", section="4")
+@pytest.mark.parametrize("tunnel_rig", ["4o6/label"], indirect=True)
+async def test_flow_label(tunnel_rig):
+    """A 4o6 tunnel with no configured flow label: the outer header the
+    hardware inserts carries the label Linux gave the connection's packets
+    before it was offloaded, never zero and one for the whole connection --
+    the entropy an AFTR's ECMP spreads its flows by (A373).
+
+    Linux labels each outer header from the packet's hash
+    (ip6_make_flowlabel()): with the LAN port's packets steered, as OpenWrt
+    sets every port up by default, the hash RPS gave the frame on its way in,
+    which is the flow's. The adapter is handed that same label, computed from
+    the flow's tuple, so the label does not change when the connection moves
+    to the hardware. Linux's outer headers are told from the insert's by the
+    tunnel encapsulation limit option ip6tnl adds and the insert never
+    builds. The capture spans the connection from its first segment."""
+    from scapy.all import TCP, IPv6
+    r = tunnel_rig
+    shape = r.shape
+    previous = {}
+
+    async def run(script, **kwargs):
+        return await lan_run_python(r.lan, script, **kwargs)
+
+    def tcp(state):
+        return [f for f in state["flows"] if f["proto"] == "6"]
+
+    try:
+        await _steer(r, "f", previous)
+        await _offload_table(r, "tcp")
+        capture = Capture(r, "label-4o6")
+        capture.snaplen = 128
+        async with capture:
+            async with GatedTcp(run, source=r.lan_address, sport=shape.sport,
+                                peer=shape.inner_orch, dport=shape.dport,
+                                label="flowtable_tunnel_label") as transfer:
+                await transfer.warmed()
+                installed = await r.wait(lambda s: len(tcp(s)) == 2)
+                forward, _ = _directions(r, tcp(installed))
+                await transfer.measure()
+                after = await r.state()
+    finally:
+        unrestored = []
+        for path, cpus in previous.items():
+            written = await r.target.fs_write(r.session, path, cpus)
+            if written["errno"]:
+                unrestored.append((path, cpus, written))
+        assert not unrestored, unrestored
+    rows = {f["cookie"]: f for f in tcp(after)}
+    carried = int(rows[forward["cookie"]]["packets"]) - int(forward["packets"]) \
+        if forward["cookie"] in rows else 0
+    labels = {"linux": [], "hardware": []}
+    for p in capture.packets():
+        inner = _carried(r, p)
+        if TCP not in inner or inner[TCP].sport != shape.sport:
+            continue
+        labels["linux" if p[IPv6].nh == 60 else "hardware"].append(p[IPv6].fl)
+    r.record("tunnel-label-4o6", {"forward": forward, "carried": carried,
+                                  "labels": {k: sorted(set(v)) for k, v in labels.items()},
+                                  "counts": {k: len(v) for k, v in labels.items()}})
+    assert carried > 100, (forward, rows)
+    assert labels["linux"] and labels["hardware"], {k: len(v) for k, v in labels.items()}
+    every = set(labels["linux"]) | set(labels["hardware"])
+    assert len(every) == 1 and 0 not in every, {k: sorted(set(v)) for k, v in labels.items()}
+
+
 @pytest.mark.rfc("2983", section="3")
 @pytest.mark.parametrize("tunnel_rig", ["6o4/inherit", "4o6/inherit"], indirect=True)
 async def test_inherited_traffic_class(tunnel_rig):

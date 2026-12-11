@@ -69,15 +69,22 @@ typedef struct { unsigned int val; } kuid_t;
 #define RTF_LOCAL 0x80000000
 #define IP6_TNL_F_IGN_ENCAP_LIMIT 0x1
 #define IP6_TNL_F_USE_ORIG_TCLASS 0x2
+#define IP6_TNL_F_USE_ORIG_FLOWLABEL 0x4
 #define IP6_TNL_F_RCV_DSCP_COPY 0x10
 #define IP6_TNL_F_USE_ORIG_FWMARK 0x20
 #define IP6_TNL_F_CAP_XMIT 0x10000
 #define TUNNEL_ENCAP_NONE 0
-#define IPV6_FLOWLABEL_MASK htonl(0x000FFFFF)
+#define __force
+#define cpu_to_be32(x) htonl(x)
+#define IPV6_FLOWLABEL_MASK cpu_to_be32(0x000FFFFF)
+#define IPV6_FLOWLABEL_STATELESS_FLAG cpu_to_be32(0x00080000)
+#define ETH_P_IP 0x0800
+#define ETH_P_IPV6 0x86DD
 #define DEV_PATH_TUNNEL_F_INHERIT_TOS BIT(0)
 #define DEV_PATH_TUNNEL_F_DF BIT(1)
 #define DEV_PATH_TUNNEL_F_ENCAP_LIMIT BIT(2)
 #define DEV_PATH_TUNNEL_F_DSCP_COPY BIT(3)
+#define DEV_PATH_TUNNEL_F_FLOWLABEL_HASH BIT(4)
 
 /* include/net/neighbour.h */
 #define NUD_NONE 0x00
@@ -205,12 +212,73 @@ struct rt6_info {
 
 struct sk_buff { struct dst_entry *dst; uint32_t mark; };
 struct nft_pktinfo { struct sk_buff *skb; struct net_device *in; int family; };
-struct nf_conn {
-	struct { struct { struct { union {
-		uint32_t ip;
-		struct in6_addr in6;
-	} u3; } src; } tuple; } tuplehash[2];
+union nf_inet_addr { __be32 all[4]; __be32 ip; struct in6_addr in6; };
+/* A direction's tuple as conntrack keeps it: addresses, the ports of a TCP
+ * or UDP connection, the family and the protocol. */
+struct nf_conntrack_tuple {
+	struct {
+		union nf_inet_addr u3;
+		union { __be16 all; } u;
+		u16 l3num;
+	} src;
+	struct {
+		union nf_inet_addr u3;
+		union { __be16 all; } u;
+		u8 protonum;
+	} dst;
 };
+struct nf_conn {
+	struct { struct nf_conntrack_tuple tuple; } tuplehash[2];
+};
+/* What the flow dissector reads from a frame, as far as a flow's hash
+ * covers it: the fields a frame of a connection can set. */
+enum flow_dissector_key_id {
+	FLOW_DISSECTOR_KEY_CONTROL,
+	FLOW_DISSECTOR_KEY_BASIC,
+	FLOW_DISSECTOR_KEY_IPV4_ADDRS,
+	FLOW_DISSECTOR_KEY_IPV6_ADDRS,
+};
+struct flow_keys {
+	struct { u16 thoff; u16 addr_type; u32 flags; } control;
+	struct { __be16 n_proto; u8 ip_proto; u8 padding; } basic;
+	struct { u32 flow_label; } tags;
+	struct { u16 vlan_tci; __be16 vlan_tpid, vlan_eth_type; u16 padding; } vlan, cvlan;
+	struct { __be32 keyid; } keyid;
+	struct { __be16 src, dst; } ports;
+	struct { u16 id; u8 type, code; } icmp;
+	struct {
+		union {
+			struct { __be32 src, dst; } v4addrs;
+			struct { struct in6_addr src, dst; } v6addrs;
+		};
+	} addrs;
+};
+/* The flow hash: the keys it was last asked for, and what it answers. */
+static struct flow_keys hashed_keys;
+static unsigned hashes;
+static u32 flow_hash = 0x9e3779b9;
+static u32 __attribute__((unused)) flow_hash_from_keys(struct flow_keys *keys)
+{
+	hashed_keys = *keys;
+	hashes++;
+	return flow_hash;
+}
+static inline u32 rol32(u32 word, unsigned int shift)
+{
+	return (word << (shift & 31)) | (word >> ((-shift) & 31));
+}
+/* The namespace's flow label sysctls, which a tunnel's transmit path reads. */
+struct net {
+	struct { struct { u8 auto_flowlabels, flowlabel_state_ranges; } sysctl; } ipv6;
+};
+/* A packet's hash, as ip6_make_flowlabel() takes it from the skb. */
+struct flowi6;
+static u32 skb_hash;
+static inline u32 __attribute__((unused)) skb_get_hash_flowi6(struct sk_buff *skb,
+							      const struct flowi6 *fl6)
+{
+	return skb_hash;
+}
 struct flowi4 {
 	__be32 daddr, saddr;
 	u32 flowi4_mark;
@@ -226,7 +294,6 @@ struct flowi6 {
 	kuid_t flowi6_uid;
 };
 struct flowi { union { struct flowi4 ip4; struct flowi6 ip6; } u; };
-union nf_inet_addr { __be32 all[4]; struct in6_addr in6; };
 struct nf_flow_session {
 	int lower_ifindex;
 	u16 id;
@@ -289,6 +356,7 @@ struct ip6_tnl {
 	struct __ip6_tnl_parm parms;
 	struct { int type; } encap;
 	struct flowi fl;
+	struct net *net;
 };
 struct vlan_dev_priv {
 	u16 vlan_id;
@@ -555,6 +623,9 @@ static inline struct pppox_sock *pppox_sk(struct sock *sk)
 #define list_first_or_null_rcu(head, type, member)			\
 	((head)->next != (head) ? container_of((head)->next, type, member) : NULL)
 
+/* The flow label sysctls' values and ip6_make_flowlabel(), as the line's
+ * include/net/ipv6.h has them: what an IPv6 tunnel labels its packets with. */
+#include "forward_path_flowlabel.inc"
 #include "forward_path_devices.inc"
 
 /* A PPPoE session over the WAN port: session 7 to the concentrator at
@@ -604,6 +675,9 @@ static struct net_device ip6tnl = {
 	.netdev_ops = &ip6tnl_ops, .priv = &ip6tnl_priv,
 };
 
+/* The namespace the IPv6 tunnel transmits in. */
+static struct net tnl_net;
+
 /* Byte-order conversions are no constant expressions on the host. */
 static void init_devices(void)
 {
@@ -618,6 +692,10 @@ static void init_devices(void)
 		.flags = IP6_TNL_F_CAP_XMIT | IP6_TNL_F_IGN_ENCAP_LIMIT,
 	};
 	ip6tnl_priv.fl.u.ip6 = (struct flowi6){ .daddr = remote, .saddr = local };
+	ip6tnl_priv.net = &tnl_net;
+	/* The kernel's defaults. */
+	tnl_net.ipv6.sysctl.auto_flowlabels = IP6_AUTO_FLOW_LABEL_OPTOUT;
+	tnl_net.ipv6.sysctl.flowlabel_state_ranges = 0;
 }
 
 /* The session up: the unit has one channel, a connected PPPoE socket over
@@ -927,6 +1005,184 @@ static void tunnel_cases(enum ip_conntrack_dir dir, bool lan_bound, int nf)
 	}
 }
 
+/* The address pair and protocol of an IPv4 flow, and nothing else. */
+static void address_pair(struct flow_keys *keys, const struct nf_conntrack_tuple *t)
+{
+	memset(keys, 0, sizeof(*keys));
+	keys->control.addr_type = FLOW_DISSECTOR_KEY_IPV4_ADDRS;
+	keys->basic.n_proto = htons(ETH_P_IP);
+	keys->basic.ip_proto = t->dst.protonum;
+	keys->addrs.v4addrs.src = t->src.u3.ip;
+	keys->addrs.v4addrs.dst = t->dst.u3.ip;
+}
+
+/* The flow dissector's keys for an untagged frame of a TCP or UDP
+ * connection, as __skb_flow_dissect() fills them for RPS: the family and
+ * protocol, the addresses and the ports. Nothing else of such a frame
+ * reaches the keys a hash covers. */
+static void dissected(struct flow_keys *keys, const struct nf_conntrack_tuple *t)
+{
+	assert(t->dst.protonum == IPPROTO_TCP || t->dst.protonum == IPPROTO_UDP);
+	address_pair(keys, t);
+	keys->ports.src = t->src.u.all;
+	keys->ports.dst = t->dst.u.all;
+}
+
+/* What the route builder hashes for a flow the flowtable carries by its
+ * address pair alone: that pair, all its tuple has. The dissector reads on
+ * into such a frame -- ESP's SPI as its ports, the packet inside GRE or IP in
+ * IP as the flow -- so RPS hashes it otherwise, and Linux labels it otherwise
+ * too: no tuple can match that label, and the flow is given one of its own. */
+static void carried_by_addresses(struct flow_keys *keys, const struct nf_conntrack_tuple *t)
+{
+	assert(t->dst.protonum != IPPROTO_TCP && t->dst.protonum != IPPROTO_UDP);
+	address_pair(keys, t);
+}
+
+/* The label Linux's ip6_tnl transmit path gives a packet whose hash is
+ * flow_hash, through the line's own ip6_make_flowlabel(), from the label its
+ * template carries. */
+static __be32 linux_label(__be32 template_label)
+{
+	struct sk_buff skb = { 0 };
+	struct flowi6 fl6 = { .flowlabel = template_label };
+
+	skb_hash = flow_hash;
+	return ip6_make_flowlabel(&tnl_net, &skb, template_label, true, &fl6);
+}
+
+/* A connection from the LAN client to a host beyond the 4o6 tunnel: the
+ * direction that leaves by the tunnel and its reverse. */
+static void tunnelled(struct setup *s, enum ip_conntrack_dir out, u8 proto)
+{
+	struct nf_conntrack_tuple *t = &s->ct.tuplehash[out].tuple,
+		*r = &s->ct.tuplehash[!out].tuple;
+
+	t->src.u3.ip = htonl(0xc0a8010a);
+	t->dst.u3.ip = htonl(0xc6336407);
+	t->src.u.all = htons(40000);
+	t->dst.u.all = htons(443);
+	t->src.l3num = NFPROTO_IPV4;
+	t->dst.protonum = proto;
+	r->src.u3.ip = t->dst.u3.ip;
+	r->dst.u3.ip = t->src.u3.ip;
+	r->src.u.all = t->dst.u.all;
+	r->dst.u.all = t->src.u.all;
+	r->src.l3num = NFPROTO_IPV4;
+	r->dst.protonum = proto;
+}
+
+/* The flow label a 4o6 tunnel's outer header carries (A373). One configured
+ * on the tunnel is every packet's, and the hop records it. With none, Linux
+ * labels each packet from its hash (ip6_make_flowlabel()) unless the
+ * namespace labels nothing: the hash RPS, or any other software consumer,
+ * gave the frame on its way in, the flow dissector's keys over its headers,
+ * so the label is the flow's. The route builder gives a TCP or UDP direction
+ * leaving by the tunnel the label Linux gives a frame of it so hashed: the
+ * keys of an untagged frame of the direction's tuple, hashed by
+ * flow_hash_from_keys() and labelled as ip6_make_flowlabel() labels. A flow
+ * carried by its address pair -- GRE, ESP -- gets a label from that pair,
+ * stable but not Linux's. A tunnel inheriting the carried packet's label has
+ * none to take from an IPv4 packet, and labels it the same way. */
+static void label_cases(enum ip_conntrack_dir dir, bool lan_bound, int nf)
+{
+	static const u8 protocols[] = { IPPROTO_TCP, IPPROTO_UDP, IPPROTO_GRE, IPPROTO_ESP };
+	static const u8 autos[] = { IP6_AUTO_FLOW_LABEL_OPTOUT, IP6_AUTO_FLOW_LABEL_OPTIN,
+				    IP6_AUTO_FLOW_LABEL_FORCED };
+	enum ip_conntrack_dir out = !lan_dir(dir, lan_bound);
+	const struct nf_flow_tunnel *hop;
+	struct flow_keys keys;
+	struct setup s;
+
+	/* The tunnel carries IPv4. */
+	if (nf != NFPROTO_IPV4)
+		return;
+	for (size_t a = 0; a < ARRAY_SIZE(autos); a++) {
+		for (int ranges = 0; ranges < 2; ranges++) {
+			for (size_t p = 0; p < ARRAY_SIZE(protocols); p++) {
+				tnl_net.ipv6.sysctl.auto_flowlabels = autos[a];
+				tnl_net.ipv6.sysctl.flowlabel_state_ranges = ranges;
+				prepare(&s, true, &vlan, NUD_REACHABLE, &ip6tnl, lan_bound, nf);
+				tunnelled(&s, out, protocols[p]);
+				hashes = 0;
+				assert(route(&s, dir) == 0);
+				released(&s, 1);
+				hop = &s.route.tuple[out].tunnel;
+				assert(hop->lower_ifindex == eth4.ifindex && hop->family == AF_INET6);
+				assert(hop->flags & DEV_PATH_TUNNEL_F_FLOWLABEL_HASH);
+				if (protocols[p] == IPPROTO_TCP || protocols[p] == IPPROTO_UDP)
+					dissected(&keys, &s.ct.tuplehash[out].tuple);
+				else
+					carried_by_addresses(&keys, &s.ct.tuplehash[out].tuple);
+				assert(hashes == 1 && !memcmp(&hashed_keys, &keys, sizeof(keys)));
+				/* Folded as ip6_make_flowlabel() folds the hash it is
+				 * given. */
+				assert(hop->flowlabel && hop->flowlabel == linux_label(0));
+				assert(!ranges || hop->flowlabel & IPV6_FLOWLABEL_STATELESS_FLAG);
+				/* Another flow, another hash, another label. */
+				__be32 first = hop->flowlabel;
+				drop(&s);
+				flow_hash ^= 0x00ff0f00;
+				prepare(&s, true, &vlan, NUD_REACHABLE, &ip6tnl, lan_bound, nf);
+				tunnelled(&s, out, protocols[p]);
+				assert(route(&s, dir) == 0);
+				hop = &s.route.tuple[out].tunnel;
+				assert(hop->flowlabel == linux_label(0) && hop->flowlabel != first);
+				flow_hash ^= 0x00ff0f00;
+				drop(&s);
+			}
+		}
+	}
+	tnl_net.ipv6.sysctl.auto_flowlabels = IP6_AUTO_FLOW_LABEL_OPTOUT;
+	tnl_net.ipv6.sysctl.flowlabel_state_ranges = 0;
+
+	/* A namespace that labels nothing sends zero, and nothing is hashed. */
+	tnl_net.ipv6.sysctl.auto_flowlabels = IP6_AUTO_FLOW_LABEL_OFF;
+	prepare(&s, true, &vlan, NUD_REACHABLE, &ip6tnl, lan_bound, nf);
+	tunnelled(&s, out, IPPROTO_TCP);
+	hashes = 0;
+	assert(route(&s, dir) == 0);
+	hop = &s.route.tuple[out].tunnel;
+	assert(!hop->flowlabel && linux_label(0) == 0 && !hashes);
+	assert(!(hop->flags & DEV_PATH_TUNNEL_F_FLOWLABEL_HASH));
+	drop(&s);
+	tnl_net.ipv6.sysctl.auto_flowlabels = IP6_AUTO_FLOW_LABEL_OPTOUT;
+
+	/* A configured label is every packet's, whatever the sysctls say, and
+	 * the traffic class beside it in the template is not the label's. */
+	for (int ranges = 0; ranges < 2; ranges++) {
+		tnl_net.ipv6.sysctl.flowlabel_state_ranges = ranges;
+		ip6tnl_priv.parms.flowinfo = htonl(0x02812345);
+		ip6tnl_priv.fl.u.ip6.flowlabel = htonl(0x02812345);
+		prepare(&s, true, &vlan, NUD_REACHABLE, &ip6tnl, lan_bound, nf);
+		tunnelled(&s, out, IPPROTO_TCP);
+		hashes = 0;
+		assert(route(&s, dir) == 0);
+		hop = &s.route.tuple[out].tunnel;
+		assert(hop->flowlabel == htonl(0x12345) && !hashes);
+		assert(hop->flowlabel == linux_label(ip6tnl_priv.fl.u.ip6.flowlabel));
+		assert(!(hop->flags & DEV_PATH_TUNNEL_F_FLOWLABEL_HASH));
+		drop(&s);
+	}
+	tnl_net.ipv6.sysctl.flowlabel_state_ranges = 0;
+
+	/* One told to inherit the carried packet's leaves the configured label
+	 * out of its template (ip6_tnl_link_config()), and an IPv4 packet has
+	 * none to give: Linux labels from the hash. */
+	ip6tnl_priv.parms.flags |= IP6_TNL_F_USE_ORIG_FLOWLABEL;
+	ip6tnl_priv.fl.u.ip6.flowlabel = htonl(0x02800000);
+	prepare(&s, true, &vlan, NUD_REACHABLE, &ip6tnl, lan_bound, nf);
+	tunnelled(&s, out, IPPROTO_UDP);
+	assert(route(&s, dir) == 0);
+	hop = &s.route.tuple[out].tunnel;
+	assert(hop->flags & DEV_PATH_TUNNEL_F_FLOWLABEL_HASH);
+	assert(hop->flowlabel && hop->flowlabel == linux_label(0));
+	drop(&s);
+	ip6tnl_priv.parms.flags &= ~IP6_TNL_F_USE_ORIG_FLOWLABEL;
+	ip6tnl_priv.parms.flowinfo = 0;
+	ip6tnl_priv.fl.u.ip6.flowlabel = 0;
+}
+
 /* The client's FDB entry gone -- aged out under a neighbour still valid, or
  * flushed by a port flap -- leaves a bridge that cannot name the port. A table
  * with neighbour output waits for the bridge to learn it again rather than
@@ -1215,6 +1471,7 @@ int main(int argc, char **argv)
 	} groups[] = {
 		{ "neighbour", neighbour_cases },
 		{ "tunnel", tunnel_cases },
+		{ "label", label_cases },
 		{ "bridge", bridge_cases },
 		{ "session", session_cases },
 		{ "controls", control_cases },

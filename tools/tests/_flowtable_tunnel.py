@@ -56,7 +56,7 @@ PORTS = {"routed": (48910, 48911), "mtu": (48920, 48921), "tcp": (48930, 48931),
          "marking": (48972, 48973), "inherit": (48974, 48975), "copy": (48976, 48977),
          "ce": (48986, 48987), "options": (48988, 48989), "encaplimit": (48978, 48979),
          "hbh": (48996, 48997), "input": (48990, 48991), "held": (48992, 48993),
-         "shaped": (48998, 48999), "vrf": (48994, 48995)}
+         "shaped": (48998, 48999), "vrf": (48994, 48995), "label": (48912, 48913)}
 
 # Where the WAN host's outer endpoint moves to: a second MAC on its WAN
 # bridge (_moved_host).
@@ -669,9 +669,10 @@ def _assert_marked(r, packets, dscp, label, proto):
     ECT(0) as Linux has it. Returns how many frames carried each ECN
     codepoint.
 
-    A 4o6 tunnel configured with no label is not held to one: Linux then
-    labels from a hash that depends on whether the frame already carries one
-    (A373), and the hardware inserts zero."""
+    A 4o6 tunnel configured with no label is not held to one here: Linux
+    then labels each packet from its hash, which depends on whether the frame
+    already carried one; test_flow_label holds the insert to Linux's
+    label."""
     from scapy.all import TCP, UDP
     layer = TCP if proto == "tcp" else UDP
     seen = {}
