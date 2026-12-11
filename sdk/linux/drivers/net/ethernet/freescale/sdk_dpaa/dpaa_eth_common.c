@@ -399,7 +399,7 @@ int dpa_ioctl(struct net_device *dev, struct ifreq *rq, int cmd)
 	if (!netif_running(dev))
 		return -EINVAL;
 
-	if (cmd == SIOCGMIIREG) {
+	if (cmd == SIOCGMIIPHY || cmd == SIOCGMIIREG || cmd == SIOCSMIIREG) {
 		if (!dev->phydev)
 			ret = -EINVAL;
 		else
