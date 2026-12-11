@@ -15,7 +15,9 @@ forward, postrouting and netdev egress down each output's stack, in hook
 order, reading each chain's rule blob for the current generation as
 nft_do_chain() does, with everything about the stream known but its
 ports. An expression that reads the ports, a limit or quota, a lookup in
-a set that changes without a commit, all split the walk. The answer is 0
+a set that changes without a commit, all split the walk; a log
+statement or nftrace on a path makes it 1, as the stream's packets go
+unreported once an offload carries it. The answer is 0
 only when every path accepts at every hook, for every output, with the
 same effects, a conntrack helper among them, and no translation -- an
 address-keyed offload applies none, and one of the ports alone leaves
@@ -49,8 +51,9 @@ ip_tables or ip6_tables tables a forwarded copy crosses at prerouting,
 forward and postrouting as ipt_do_table() would, for all the stream's
 packets at once, inside an xt_recseq section: a rule whose header
 matches applies, one with a match may or may not, and a match that does
-more than decide, or any verdict or target but ACCEPT, RETURN to an
-accepting policy, LOG, NFLOG and TRACE on a path, makes the answer 1.
+more than decide, or any verdict or target but ACCEPT and RETURN to an
+accepting policy on a path, makes the answer 1: LOG, NFLOG and TRACE
+among them, since what an offload carries goes unreported.
 ip_tables and ip6_tables publish their walkers through RCU pointers in
 the netfilter core, so the caller depends on neither. Their hooks are
 typed NF_HOOK_OP_XTABLES, mangle running its table through a wrapper of
@@ -67,10 +70,13 @@ much as the hook dump, may hold a pointer into them. The pure-match and
 passing-target lists live in x_tables.c, for both families.
 
 An x_tables table has no generation a reader could compare. Add
-net->nf.xt_seq, moved with a release by every table registration, by
-every replacement once xt_replace_table() has waited out the packets
-reading the table it replaced, and by every removal, so that a caller
-that cached the answer asks again when it moves.
+net->nf.xt_seq, which a caller that cached the answer asks again on
+when it moves: a seqcount, odd from before a replacement is published
+until xt_replace_table() has waited out the packets reading the table
+it replaced, so that a walk or a cached answer under a replacement
+being made is known for one, and moved by two by every table
+registration and removal. Its writers take one mutex: ip_tables and
+ip6_tables replace their tables under locks of their own.
 
 br_netfilter runs prerouting for a frame its bridge hands up to the
 host with the bridge as the input device (or, with
@@ -91,7 +97,9 @@ nothing, whose state, status and mark the nftables walk reads, so no
 NAT chain or table is asked. Both walks visit output (filter, route and
 NAT chains, the NAT ones skipped) and postrouting, with no input device
 at output and the device the packets are sent from at postrouting, and
-answer 0 only when every path accepts with no effect at all.
+answer 0 only when every path accepts with no effect at all, a log
+statement, nftrace or a LOG, NFLOG or TRACE target on one counting as
+for a forwarded stream.
 
 And for the packets the host takes in, an input stream: the outer
 packets of a tunnel it terminates -- a WireGuard peer's, an IP-in-IP
@@ -104,18 +112,18 @@ as the input at both and no output, and answer 0 on the same terms.
 Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
  include/linux/netfilter.h              |    2 +
- include/linux/netfilter/x_tables.h     |    3 +
- include/net/netfilter/nf_port_probe.h  |  176 ++
+ include/linux/netfilter/x_tables.h     |    2 +
+ include/net/netfilter/nf_port_probe.h  |  195 ++
  include/net/netfilter/nf_tables.h      |   21 +
  include/net/netfilter/nf_tables_core.h |   56 +
  include/net/netfilter/nft_nat.h        |   34 +
  include/net/netns/netfilter.h          |    5 +
- net/ipv4/netfilter/ip_tables.c         |  350 +++-
- net/ipv6/netfilter/ip6_tables.c        |  385 +++-
+ net/ipv4/netfilter/ip_tables.c         |  353 +++-
+ net/ipv6/netfilter/ip6_tables.c        |  388 +++-
  net/netfilter/Makefile                 |    2 +-
- net/netfilter/core.c                   |   57 +
+ net/netfilter/core.c                   |   94 +
  net/netfilter/nf_tables_api.c          |    1 +
- net/netfilter/nf_tables_port_probe.c   | 2522 ++++++++++++++++++++++++
+ net/netfilter/nf_tables_port_probe.c   | 2534 ++++++++++++++++++++++++
  net/netfilter/nfnetlink_hook.c         |    1 +
  net/netfilter/nft_bitwise.c            |   11 -
  net/netfilter/nft_byteorder.c          |    7 -
@@ -128,8 +136,8 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  net/netfilter/nft_objref.c             |    6 -
  net/netfilter/nft_range.c              |    8 -
  net/netfilter/nft_redir.c              |    7 +-
- net/netfilter/x_tables.c               |   65 +-
- 26 files changed, 3686 insertions(+), 74 deletions(-)
+ net/netfilter/x_tables.c               |   50 +-
+ 26 files changed, 3744 insertions(+), 74 deletions(-)
  create mode 100644 include/net/netfilter/nf_port_probe.h
  create mode 100644 include/net/netfilter/nft_nat.h
  create mode 100644 net/netfilter/nf_tables_port_probe.c
@@ -148,25 +156,24 @@ index e99afc1414cd3..ace7f671f58ee 100644
  
  struct nf_hook_ops {
 diff --git a/include/linux/netfilter/x_tables.h b/include/linux/netfilter/x_tables.h
-index 6fd365f7b35b0..b32dde0e4b1b0 100644
+index 6fd365f7b35b0..7974931f6e8f1 100644
 --- a/include/linux/netfilter/x_tables.h
 +++ b/include/linux/netfilter/x_tables.h
-@@ -441,6 +441,9 @@ xt_get_per_cpu_counter(struct xt_counters *cnt, unsigned int cpu)
+@@ -441,6 +441,8 @@ xt_get_per_cpu_counter(struct xt_counters *cnt, unsigned int cpu)
  
  struct nf_hook_ops *xt_hook_ops_alloc(const struct xt_table *, nf_hookfn *);
  
 +bool xt_probe_pure_match(const struct xt_match *match);
-+bool xt_probe_passing_target(const struct xt_target *target);
 +
  int xt_register_template(const struct xt_table *t, int(*table_init)(struct net *net));
  void xt_unregister_template(const struct xt_table *t);
  
 diff --git a/include/net/netfilter/nf_port_probe.h b/include/net/netfilter/nf_port_probe.h
 new file mode 100644
-index 0000000000000..57f3a7a1a3b1d
+index 0000000000000..3b071596c05d5
 --- /dev/null
 +++ b/include/net/netfilter/nf_port_probe.h
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,195 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _NF_PORT_PROBE_H
 +#define _NF_PORT_PROBE_H
@@ -315,27 +322,46 @@ index 0000000000000..57f3a7a1a3b1d
 +}
 +#endif
 +
++#if IS_ENABLED(CONFIG_NETFILTER)
++void nf_xt_change_begin(struct net *net);
++void nf_xt_change_end(struct net *net);
++#else
++static inline void nf_xt_change_begin(struct net *net)
++{
++}
++
++static inline void nf_xt_change_end(struct net *net)
++{
++}
++#endif
++
 +/**
 + * nf_xt_changed - say that the x_tables tables in @net changed
 + * @net: the network namespace
 + *
-+ * Called once a table is registered with its hooks, once a replacement is in
-+ * place and no packet reads the table it replaced, and once a table is gone.
-+ * An x_tables table carries no generation of its own a reader could compare,
-+ * so a reader that caches nf_xt_port_dependent()'s answer asks again whenever
-+ * nf_xt_seq() moves. Lossless: the families do not share a lock.
++ * Called once a table is registered with its hooks, and once a table is
++ * gone: changes a walk cannot catch half done. A replacement, which a walk
++ * can, is bracketed by nf_xt_change_begin() and nf_xt_change_end() instead.
 + */
 +static inline void nf_xt_changed(struct net *net)
 +{
-+	atomic_inc_return_release(&net->nf.xt_seq);
++	nf_xt_change_begin(net);
++	nf_xt_change_end(net);
 +}
 +
 +/**
-+ * nf_xt_seq - how many times the x_tables tables in @net have changed
++ * nf_xt_seq - the x_tables tables' change count in @net
 + * @net: the network namespace
 + *
-+ * Read with an acquire the bump's release pairs with: a walk after a read
-+ * sees every table as it was when that value was published, or later.
++ * Odd while a change is being made -- from before a replacement is published
++ * until no packet reads the table it replaced -- and even otherwise; a reader
++ * takes the tables under an odd count as ones it cannot judge. An x_tables
++ * table carries no generation of its own, so a reader that caches
++ * nf_xt_port_dependent()'s answer asks again whenever the count moves. Read
++ * with an acquire the change's release pairs with: a walk after an even read
++ * sees every table as it stood at that count, or later, and the same even
++ * value read again after the walk, ordered after it by smp_rmb(), says no
++ * change began meanwhile.
 + */
 +static inline unsigned int nf_xt_seq(const struct net *net)
 +{
@@ -509,7 +535,7 @@ index 0000000000000..faf9a762bd5c8
 +
 +#endif
 diff --git a/include/net/netns/netfilter.h b/include/net/netns/netfilter.h
-index 7fd78394d1e7b..7c2c062d3fa08 100644
+index 7fd78394d1e7b..3caaeee6d0c6d 100644
 --- a/include/net/netns/netfilter.h
 +++ b/include/net/netns/netfilter.h
 @@ -3,6 +3,7 @@
@@ -524,14 +550,14 @@ index 7fd78394d1e7b..7c2c062d3fa08 100644
  #endif
  	unsigned int hook_base_seq;
  	unsigned int nat_hook_base_seq;
-+	/* Moved by every x_tables table registration, replacement and
-+	 * removal; see nf_xt_changed().
++	/* Odd while an x_tables table is being replaced, and moved past by
++	 * every registration, replacement and removal; see nf_xt_seq().
 +	 */
 +	atomic_t xt_seq;
  };
  #endif
 diff --git a/net/ipv4/netfilter/ip_tables.c b/net/ipv4/netfilter/ip_tables.c
-index b7749048e1461..3df80c9f0ed10 100644
+index b7749048e1461..b7a890e28819f 100644
 --- a/net/ipv4/netfilter/ip_tables.c
 +++ b/net/ipv4/netfilter/ip_tables.c
 @@ -25,6 +25,7 @@
@@ -577,11 +603,12 @@ index b7749048e1461..3df80c9f0ed10 100644
 + * rest of the chain for the others.
 + *
 + * The stream is independent of its ports only when every path is accepted --
-+ * by ACCEPT, or by the end of a chain whose policy accepts -- with nothing on
-+ * the way but LOG, NFLOG and TRACE. Any other verdict or target on a path, a
-+ * drop, a queue, a mark, a translation, a conntrack template, makes it
-+ * dependent, even one every packet meets: an offload that keys the stream on
-+ * its addresses applies none of them.
++ * by ACCEPT, or by the end of a chain whose policy accepts -- with no target
++ * on the way. Any other verdict or target on a path, a drop, a queue, a mark,
++ * a translation, a conntrack template, makes it dependent, even one every
++ * packet meets: an offload that keys the stream on its addresses applies
++ * none of them. So does LOG, NFLOG or TRACE: what it carries goes
++ * unreported.
 + *
 + * A local stream, the host's own, crosses output and postrouting instead,
 + * with no input device at output and the device it is sent from, when the
@@ -722,12 +749,11 @@ index b7749048e1461..3df80c9f0ed10 100644
 +			continue;
 +		}
 +		t = ipt_get_target_c(e);
-+		if (t->u.kernel.target->target) {
-+			if (!xt_probe_passing_target(t->u.kernel.target))
-+				return 1;
-+			e = ipt_next_entry(e);
-+			continue;
-+		}
++		/* Any target but a standard verdict decides the packet,
++		 * changes it or reports it -- LOG, NFLOG, TRACE -- and what an
++		 * offload carries would go unreported. */
++		if (t->u.kernel.target->target)
++			return 1;
 +		v = ((const struct xt_standard_target *)t)->verdict;
 +		if (v >= 0) {
 +			/* A rule with no target goes on to the next. */
@@ -905,16 +931,20 @@ index b7749048e1461..3df80c9f0ed10 100644
  /* Figures out from what hook each rule can be called: returns 0 if
     there are loops.  Puts hook bitmask in comefrom. */
  static int
-@@ -1063,6 +1404,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
+@@ -1060,7 +1401,12 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
+ 		goto put_module;
+ 	}
+ 
++	/* The change count is odd from before the replacement is published
++	 * until no packet reads the table it replaced (nf_xt_seq()).
++	 */
++	nf_xt_change_begin(net);
  	oldinfo = xt_replace_table(t, num_counters, newinfo, &ret);
++	nf_xt_change_end(net);
  	if (!oldinfo)
  		goto put_module;
-+	/* In place, and no packet reads the table it replaced. */
-+	nf_xt_changed(net);
  
- 	/* Update module usage count based on number of rules */
- 	if ((oldinfo->number > oldinfo->initial_entries) ||
-@@ -1715,6 +2058,7 @@ static void __ipt_unregister_table(struct net *net, struct xt_table *table)
+@@ -1715,6 +2061,7 @@ static void __ipt_unregister_table(struct net *net, struct xt_table *table)
  		module_put(table_owner);
  	xt_free_table_info(private);
  	kfree(table);
@@ -922,7 +952,7 @@ index b7749048e1461..3df80c9f0ed10 100644
  }
  
  int ipt_register_table(struct net *net, const struct xt_table *table,
-@@ -1750,6 +2094,7 @@ int ipt_register_table(struct net *net, const struct xt_table *table,
+@@ -1750,6 +2097,7 @@ int ipt_register_table(struct net *net, const struct xt_table *table,
  		return PTR_ERR(new_table);
  	}
  
@@ -930,7 +960,7 @@ index b7749048e1461..3df80c9f0ed10 100644
  	return ret;
  }
  
-@@ -1824,6 +2169,7 @@ static int __init ip_tables_init(void)
+@@ -1824,6 +2172,7 @@ static int __init ip_tables_init(void)
  	if (ret < 0)
  		goto err4;
  
@@ -938,7 +968,7 @@ index b7749048e1461..3df80c9f0ed10 100644
  	return 0;
  
  err4:
-@@ -1836,6 +2182,8 @@ static int __init ip_tables_init(void)
+@@ -1836,6 +2185,8 @@ static int __init ip_tables_init(void)
  
  static void __exit ip_tables_fini(void)
  {
@@ -948,7 +978,7 @@ index b7749048e1461..3df80c9f0ed10 100644
  
  	xt_unregister_targets(ipt_builtin_tg, ARRAY_SIZE(ipt_builtin_tg));
 diff --git a/net/ipv6/netfilter/ip6_tables.c b/net/ipv6/netfilter/ip6_tables.c
-index 9353e9105f4ac..665916f7fa0f4 100644
+index 9353e9105f4ac..36ff26383cfaa 100644
 --- a/net/ipv6/netfilter/ip6_tables.c
 +++ b/net/ipv6/netfilter/ip6_tables.c
 @@ -29,6 +29,7 @@
@@ -995,10 +1025,11 @@ index 9353e9105f4ac..665916f7fa0f4 100644
 + * dependent. A rule that may apply is followed both ways.
 + *
 + * The stream is independent of its ports only when every path is accepted --
-+ * by ACCEPT, or by the end of a chain whose policy accepts -- with nothing on
-+ * the way but LOG, NFLOG and TRACE. Any other verdict or target on a path
-+ * makes it dependent, even one every packet meets: an offload that keys the
-+ * stream on its addresses applies none of them.
++ * by ACCEPT, or by the end of a chain whose policy accepts -- with no target
++ * on the way. Any other verdict or target on a path makes it dependent, even
++ * one every packet meets: an offload that keys the stream on its addresses
++ * applies none of them, and what it carries goes unreported by LOG, NFLOG
++ * or TRACE.
 + *
 + * A local stream, the host's own, crosses output and postrouting instead,
 + * with no input device at output and the device it is sent from, when the
@@ -1172,12 +1203,11 @@ index 9353e9105f4ac..665916f7fa0f4 100644
 +			continue;
 +		}
 +		t = ip6t_get_target_c(e);
-+		if (t->u.kernel.target->target) {
-+			if (!xt_probe_passing_target(t->u.kernel.target))
-+				return 1;
-+			e = ip6t_next_entry(e);
-+			continue;
-+		}
++		/* Any target but a standard verdict decides the packet,
++		 * changes it or reports it -- LOG, NFLOG, TRACE -- and what an
++		 * offload carries would go unreported. */
++		if (t->u.kernel.target->target)
++			return 1;
 +		v = ((const struct xt_standard_target *)t)->verdict;
 +		if (v >= 0) {
 +			/* A rule with no target goes on to the next. */
@@ -1357,16 +1387,20 @@ index 9353e9105f4ac..665916f7fa0f4 100644
  /* Figures out from what hook each rule can be called: returns 0 if
     there are loops.  Puts hook bitmask in comefrom. */
  static int
-@@ -1085,6 +1461,8 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
+@@ -1082,7 +1458,12 @@ __do_replace(struct net *net, const char *name, unsigned int valid_hooks,
+ 		goto put_module;
+ 	}
+ 
++	/* The change count is odd from before the replacement is published
++	 * until no packet reads the table it replaced (nf_xt_seq()).
++	 */
++	nf_xt_change_begin(net);
  	oldinfo = xt_replace_table(t, num_counters, newinfo, &ret);
++	nf_xt_change_end(net);
  	if (!oldinfo)
  		goto put_module;
-+	/* In place, and no packet reads the table it replaced. */
-+	nf_xt_changed(net);
  
- 	/* Update module usage count based on number of rules */
- 	if ((oldinfo->number > oldinfo->initial_entries) ||
-@@ -1729,6 +2107,7 @@ static void __ip6t_unregister_table(struct net *net, struct xt_table *table)
+@@ -1729,6 +2110,7 @@ static void __ip6t_unregister_table(struct net *net, struct xt_table *table)
  		module_put(table_owner);
  	xt_free_table_info(private);
  	kfree(table);
@@ -1374,7 +1408,7 @@ index 9353e9105f4ac..665916f7fa0f4 100644
  }
  
  int ip6t_register_table(struct net *net, const struct xt_table *table,
-@@ -1764,6 +2143,7 @@ int ip6t_register_table(struct net *net, const struct xt_table *table,
+@@ -1764,6 +2146,7 @@ int ip6t_register_table(struct net *net, const struct xt_table *table,
  		return PTR_ERR(new_table);
  	}
  
@@ -1382,7 +1416,7 @@ index 9353e9105f4ac..665916f7fa0f4 100644
  	return ret;
  }
  
-@@ -1839,6 +2219,7 @@ static int __init ip6_tables_init(void)
+@@ -1839,6 +2222,7 @@ static int __init ip6_tables_init(void)
  	if (ret < 0)
  		goto err4;
  
@@ -1390,7 +1424,7 @@ index 9353e9105f4ac..665916f7fa0f4 100644
  	return 0;
  
  err4:
-@@ -1851,6 +2232,8 @@ static int __init ip6_tables_init(void)
+@@ -1851,6 +2235,8 @@ static int __init ip6_tables_init(void)
  
  static void __exit ip6_tables_fini(void)
  {
@@ -1413,7 +1447,7 @@ index 6bfc250e474fe..3eee8da80e4e3 100644
  ifdef CONFIG_X86_64
  ifndef CONFIG_UML
 diff --git a/net/netfilter/core.c b/net/netfilter/core.c
-index f11c980030b1a..19044a28229e2 100644
+index f11c980030b1a..3401c007233f6 100644
 --- a/net/netfilter/core.c
 +++ b/net/netfilter/core.c
 @@ -23,6 +23,7 @@
@@ -1424,7 +1458,7 @@ index f11c980030b1a..19044a28229e2 100644
  #include <net/netfilter/nf_queue.h>
  #include <net/sock.h>
  
-@@ -695,6 +696,62 @@ EXPORT_SYMBOL_GPL(nf_defrag_v4_hook);
+@@ -695,6 +696,99 @@ EXPORT_SYMBOL_GPL(nf_defrag_v4_hook);
  const struct nf_defrag_hook __rcu *nf_defrag_v6_hook __read_mostly;
  EXPORT_SYMBOL_GPL(nf_defrag_v6_hook);
  
@@ -1455,8 +1489,8 @@ index f11c980030b1a..19044a28229e2 100644
 + * model is reached; -E2BIG when the tables are larger than the walk's bounds,
 + * and -EINVAL for a probe missing an output it needs, or the input of a
 + * forwarded or an input stream. Callers treat negative as 1. Never -EAGAIN: a walk reads each table
-+ * as the packet path does, and a replacement during it is seen by the
-+ * caller's next read of nf_xt_seq().
++ * as the packet path does, and a replacement during it leaves nf_xt_seq()
++ * odd, or moved, for the caller's read after it.
 + *
 + * Context: under rcu_read_lock(); it does not sleep.
 + */
@@ -1484,6 +1518,43 @@ index f11c980030b1a..19044a28229e2 100644
 +}
 +EXPORT_SYMBOL_GPL(nf_xt_port_dependent);
 +
++/* The writers of every namespace's x_tables change count, one at a time, so
++ * that it is odd exactly while a change is being made: ip_tables and
++ * ip6_tables replace their tables under locks of their own.
++ */
++static DEFINE_MUTEX(nf_xt_seq_mutex);
++
++/**
++ * nf_xt_change_begin - say that a change to the x_tables tables in @net begins
++ * @net: the network namespace
++ *
++ * Makes nf_xt_seq() odd before anything the change publishes. A replacement
++ * calls it before xt_replace_table(), and nf_xt_change_end() once that has
++ * returned, the replaced table's readers waited out.
++ *
++ * Context: process context; it may sleep.
++ */
++void nf_xt_change_begin(struct net *net)
++{
++	mutex_lock(&nf_xt_seq_mutex);
++	atomic_inc(&net->nf.xt_seq);
++	smp_mb__after_atomic();
++}
++EXPORT_SYMBOL_GPL(nf_xt_change_begin);
++
++/**
++ * nf_xt_change_end - say that the change nf_xt_change_begin() began is made
++ * @net: the network namespace
++ *
++ * Makes nf_xt_seq() even again, released after everything the change did.
++ */
++void nf_xt_change_end(struct net *net)
++{
++	atomic_inc_return_release(&net->nf.xt_seq);
++	mutex_unlock(&nf_xt_seq_mutex);
++}
++EXPORT_SYMBOL_GPL(nf_xt_change_end);
++
  #if IS_ENABLED(CONFIG_NF_CONNTRACK)
  u8 nf_ctnetlink_has_listener;
  EXPORT_SYMBOL_GPL(nf_ctnetlink_has_listener);
@@ -1501,10 +1572,10 @@ index 0990884316ac8..0fcf5658ca521 100644
  				if (nft_hook_list_find(&basechain->hook_list, h, false)) {
 diff --git a/net/netfilter/nf_tables_port_probe.c b/net/netfilter/nf_tables_port_probe.c
 new file mode 100644
-index 0000000000000..28dc390959cbf
+index 0000000000000..f697c574dc601
 --- /dev/null
 +++ b/net/netfilter/nf_tables_port_probe.c
-@@ -0,0 +1,2522 @@
+@@ -0,0 +1,2534 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Whether nf_tables could tell two UDP streams apart by their ports.
@@ -1541,7 +1612,8 @@ index 0000000000000..28dc390959cbf
 + * What cannot be modelled counts as dependent: an expression type this file
 + * does not know (it could read the ports and set any verdict), a queue verdict
 + * (userspace decides per packet), payload mangling, bridge family chains on a
-+ * bridged path. Sets that change without a commit -- elements that time out,
++ * bridged path. So does a statement that reports the packet -- log, nftrace:
++ * what an offload carries goes unreported. Sets that change without a commit -- elements that time out,
 + * sets the packet path updates -- are read as if their key were unknown. The
 + * work is bounded; past a bound, or when a commit ran under the walk, the
 + * answer is an error, which callers treat as dependent as well.
@@ -2508,6 +2580,17 @@ index 0000000000000..28dc390959cbf
 +	return NFT_PROBE_EITHER;
 +}
 +
++/* A statement that reports the packet and lets it through -- log, nftrace.
++ * Once an offload carries the stream, its packets cross no such statement:
++ * a forwarded stream's later copies, and the packets a local or input
++ * stream's offload sends or takes in, go unreported. One on a path could
++ * act on them.
++ */
++static enum nft_probe_res nft_probe_report(struct nft_probe_ctx *ctx)
++{
++	return nft_probe_stop(ctx, 1);
++}
++
 +static enum nft_probe_res nft_probe_meta_set(struct nft_probe_ctx *ctx,
 +					     const struct nft_expr *expr,
 +					     struct nft_probe_state *st)
@@ -2517,7 +2600,7 @@ index 0000000000000..28dc390959cbf
 +	u32 val;
 +
 +	if (priv->key == NFT_META_NFTRACE)
-+		return NFT_PROBE_MATCH;
++		return nft_probe_report(ctx);
 +	if (!nft_probe_known(regs, priv->sreg, sizeof(u32)))
 +		return nft_probe_opaque(ctx);
 +	val = regs->data[priv->sreg];
@@ -3116,7 +3199,7 @@ index 0000000000000..28dc390959cbf
 +	if (!strcmp(name, "ct"))
 +		return nft_probe_ct(ctx, expr, st);
 +	if (!strcmp(name, "log"))
-+		return NFT_PROBE_MATCH;
++		return nft_probe_report(ctx);
 +	if (nft_probe_named(name, nft_probe_loads,
 +			    ARRAY_SIZE(nft_probe_loads))) {
 +		nft_probe_clobber(ctx);
@@ -4250,7 +4333,7 @@ index 58ae802db8f52..36864002a3c8e 100644
  static const struct nla_policy nft_redir_policy[NFTA_REDIR_MAX + 1] = {
  	[NFTA_REDIR_REG_PROTO_MIN]	= { .type = NLA_U32 },
 diff --git a/net/netfilter/x_tables.c b/net/netfilter/x_tables.c
-index f4b32b6c70bc6..e253c8b078df0 100644
+index f4b32b6c70bc6..0352f4db26642 100644
 --- a/net/netfilter/x_tables.c
 +++ b/net/netfilter/x_tables.c
 @@ -1538,8 +1538,13 @@ struct xt_table *xt_register_table(struct net *net,
@@ -4268,7 +4351,7 @@ index f4b32b6c70bc6..e253c8b078df0 100644
  
  		ret = nf_register_net_hooks(net, ops, num_ops);
  		if (ret != 0) {
-@@ -1897,6 +1902,64 @@ xt_hook_ops_alloc(const struct xt_table *table, nf_hookfn *fn)
+@@ -1897,6 +1902,49 @@ xt_hook_ops_alloc(const struct xt_table *table, nf_hookfn *fn)
  }
  EXPORT_SYMBOL_GPL(xt_hook_ops_alloc);
  
@@ -4314,21 +4397,6 @@ index f4b32b6c70bc6..e253c8b078df0 100644
 +	return false;
 +}
 +EXPORT_SYMBOL_GPL(xt_probe_pure_match);
-+
-+/**
-+ * xt_probe_passing_target - whether a target leaves the packet to the next rule
-+ * @target: an extension target
-+ *
-+ * LOG, NFLOG and TRACE report the packet and return XT_CONTINUE, changing
-+ * nothing a later rule or the packet's fate reads. Any other target decides
-+ * the packet or changes something about it.
-+ */
-+bool xt_probe_passing_target(const struct xt_target *target)
-+{
-+	return !strcmp(target->name, "LOG") || !strcmp(target->name, "NFLOG") ||
-+	       !strcmp(target->name, "TRACE");
-+}
-+EXPORT_SYMBOL_GPL(xt_probe_passing_target);
 +
  int xt_register_template(const struct xt_table *table,
  			 int (*table_init)(struct net *net))

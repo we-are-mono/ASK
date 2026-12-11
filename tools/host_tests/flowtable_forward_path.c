@@ -178,6 +178,8 @@ struct net_device {
 	const struct net_device_ops *netdev_ops;
 	void *priv;
 	bool bridge_port;
+	/* dev_net()'s; none but the tunnels' is set. */
+	struct net *nd_net;
 	/* The simulation's own: walks started from this device. */
 	int walks;
 };
@@ -399,6 +401,9 @@ struct setup {
 	 * dst's. */
 	int outer4_error;
 	bool xfrm_error;
+	/* The namespaces the outer IPv4 route, the outer IPv6 route and its
+	 * transform were looked up in. */
+	void *outer4_net, *outer6_net, *xfrm_net;
 };
 static struct setup *cur;
 
@@ -416,7 +421,8 @@ static struct dst_entry *reverse_dst;
 #define ip6_flowinfo(hdr) 0
 #define read_lock_bh(l) ((*(l))++)
 #define read_unlock_bh(l) ((*(l))--)
-#define dev_net(dev) NULL
+#define dev_net(dev) ((dev)->nd_net)
+#define net_eq(a, b) ((a) == (b))
 #define flowi6_to_flowi(fl6) ((struct flowi *)(fl6))
 #define dst_rt6_info(dst) container_of(dst, struct rt6_info, dst)
 
@@ -505,6 +511,7 @@ static inline void flowi4_init_output(struct flowi4 *fl4, int oif, u32 mark,
 static inline struct rtable *ip_route_output_flow(void *net, struct flowi4 *fl4,
 						  void *sk)
 {
+	cur->outer4_net = net;
 	if (cur->outer4_error)
 		return ERR_PTR(cur->outer4_error);
 	cur->outer4.dst.refs++;
@@ -521,6 +528,7 @@ static inline __be32 rt_nexthop(const struct rtable *rt, __be32 daddr)
 static inline struct dst_entry *ip6_route_output(void *net, void *sk,
 						 struct flowi6 *fl6)
 {
+	cur->outer6_net = net;
 	cur->outer6.dst.refs++;
 	return &cur->outer6.dst;
 }
@@ -528,6 +536,7 @@ static inline struct dst_entry *ip6_route_output(void *net, void *sk,
 static inline struct dst_entry *xfrm_lookup(void *net, struct dst_entry *dst,
 					    struct flowi *fl, void *sk, int flags)
 {
+	cur->xfrm_net = net;
 	if (!cur->xfrm_error)
 		return dst;
 	dst_release(dst);
@@ -675,8 +684,9 @@ static struct net_device ip6tnl = {
 	.netdev_ops = &ip6tnl_ops, .priv = &ip6tnl_priv,
 };
 
-/* The namespace the IPv6 tunnel transmits in. */
-static struct net tnl_net;
+/* The namespace both tunnels transmit in, their devices' unless a case
+ * moves a device to the other one. */
+static struct net tnl_net, other_net;
 
 /* Byte-order conversions are no constant expressions on the host. */
 static void init_devices(void)
@@ -692,7 +702,10 @@ static void init_devices(void)
 		.flags = IP6_TNL_F_CAP_XMIT | IP6_TNL_F_IGN_ENCAP_LIMIT,
 	};
 	ip6tnl_priv.fl.u.ip6 = (struct flowi6){ .daddr = remote, .saddr = local };
+	sit_priv.net = &tnl_net;
+	sit.nd_net = &tnl_net;
 	ip6tnl_priv.net = &tnl_net;
+	ip6tnl.nd_net = &tnl_net;
 	/* The kernel's defaults. */
 	tnl_net.ipv6.sysctl.auto_flowlabels = IP6_AUTO_FLOW_LABEL_OPTOUT;
 	tnl_net.ipv6.sysctl.flowlabel_state_ranges = 0;
@@ -958,6 +971,11 @@ static void tunnel_cases(enum ip_conntrack_dir dir, bool lan_bound, int nf)
 				assert(s.route.tuple[!to_lan].tunnel.family == family[t]);
 				assert(!memcmp(s.route.tuple[!to_lan].tunnel.h_dest, wan_mac,
 					       ETH_ALEN));
+				if (tun == &ip6tnl)
+					assert(s.outer6_net == &tnl_net &&
+					       s.xfrm_net == &tnl_net);
+				else
+					assert(s.outer4_net == &tnl_net);
 			} else {
 				assert(s.route.tuple[to_lan].in.ifindex == (u32)tun->ifindex);
 				assert(!s.route.tuple[!to_lan].tunnel.lower_ifindex);
@@ -994,13 +1012,34 @@ static void tunnel_cases(enum ip_conntrack_dir dir, bool lan_bound, int nf)
 			 * type unicast, and that type's error is zero. It
 			 * discards the outer packet all the same, so its flag
 			 * alone defers the hop, as the failed lookups do. */
-			if (tun != &ip6tnl)
-				continue;
+			if (tun == &ip6tnl) {
+				prepare(&s, use_neigh, &vlan, NUD_REACHABLE, tun,
+					lan_bound, nf);
+				s.outer6.rt6i_flags = RTF_REJECT;
+				assert(route(&s, dir) == -EAGAIN);
+				released(&s, 0);
+				assert(!s.outer_neigh.kicks && tun->walks == 1);
+			}
+
+			/* A tunnel whose link namespace is not its device's --
+			 * made with another, or its device moved out of it --
+			 * transmits where the adapter, finding the outer port by
+			 * its index in the tunnel device's namespace, cannot
+			 * follow: either hook refuses the hop before any outer
+			 * lookup, as a table without neighbour output refuses
+			 * it, and the software path still transmits into the
+			 * tunnel device (A550). */
+			tun->nd_net = &other_net;
 			prepare(&s, use_neigh, &vlan, NUD_REACHABLE, tun, lan_bound, nf);
-			s.outer6.rt6i_flags = RTF_REJECT;
-			assert(route(&s, dir) == -EAGAIN);
-			released(&s, 0);
+			assert(route(&s, dir) == 0);
+			released(&s, 1);
+			assert(!s.outer4_net && !s.outer6_net && !s.xfrm_net);
 			assert(!s.outer_neigh.kicks && tun->walks == 1);
+			assert(s.route.tuple[to_lan].in.ifindex == (u32)tun->ifindex);
+			assert(!s.route.tuple[!to_lan].tunnel.lower_ifindex);
+			assert(neigh_out(&s, !to_lan) == (u32)tun->ifindex);
+			drop(&s);
+			tun->nd_net = &tnl_net;
 		}
 	}
 }

@@ -48,31 +48,15 @@ Reviewed-by: Aaron Conole <aconole@redhat.com>
 Link: https://patch.msgid.link/20261113124625.4010206-2-edumazet@kernel.org
 Reviewed-by: Justin Iurman <justin.iurman@gmail.com>
 Signed-off-by: Paolo Abeni <pabeni@redhat.com>
-[ Backport to 6.12: 6.12 lacks 3744b0964d52, so IP6_MAX_EXT_HDRS_CNT is
-  defined here as that commit defines it, and 6.12's
-  ip6_protocol_deliver_rcu() does not enforce it: a longer chain is kept
-  out of GRO and otherwise handled as before. Carried until a 6.12 stable
-  release includes this fix; 6.18.67 has it (41191f9ad4ca). ]
+[ Backport to 6.12: 000 carries 3744b0964d52, which defines
+  IP6_MAX_EXT_HDRS_CNT and has ip6_protocol_deliver_rcu() enforce it, so
+  this applies as it is. Carried until a 6.12 stable release includes
+  this fix; 6.18.67 has it (41191f9ad4ca). ]
 Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
- include/net/ipv6.h     | 3 +++
  net/ipv6/ip6_offload.c | 8 ++++++++
- 2 files changed, 11 insertions(+)
+ 1 file changed, 8 insertions(+)
 
-diff --git a/include/net/ipv6.h b/include/net/ipv6.h
-index e87eb9769516a..0a33e6f0556e6 100644
---- a/include/net/ipv6.h
-+++ b/include/net/ipv6.h
-@@ -90,6 +90,9 @@ struct ip_tunnel_info;
- #define IP6_DEFAULT_MAX_DST_OPTS_LEN	 INT_MAX /* No limit */
- #define IP6_DEFAULT_MAX_HBH_OPTS_LEN	 INT_MAX /* No limit */
- 
-+/* Hard limit on traversed IPv6 extension headers */
-+#define IP6_MAX_EXT_HDRS_CNT		 12
-+
- /*
-  *	Addr type
-  *	
 diff --git a/net/ipv6/ip6_offload.c b/net/ipv6/ip6_offload.c
 index 1682e1af9fab3..ec59b378ba352 100644
 --- a/net/ipv6/ip6_offload.c

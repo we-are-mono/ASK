@@ -54,10 +54,10 @@ index ace7f671f58ee..0be02a3bc3676 100644
  
  struct nf_hook_ops {
 diff --git a/include/net/netfilter/nf_port_probe.h b/include/net/netfilter/nf_port_probe.h
-index 57f3a7a1a3b1d..a48f8bfcb6e89 100644
+index 3b071596c05d5..7ea313cd1696f 100644
 --- a/include/net/netfilter/nf_port_probe.h
 +++ b/include/net/netfilter/nf_port_probe.h
-@@ -173,4 +173,31 @@ static inline unsigned int nf_xt_seq(const struct net *net)
+@@ -192,4 +192,31 @@ static inline unsigned int nf_xt_seq(const struct net *net)
  	return atomic_read_acquire(&net->nf.xt_seq);
  }
  
@@ -90,11 +90,11 @@ index 57f3a7a1a3b1d..a48f8bfcb6e89 100644
 +
  #endif /* _NF_PORT_PROBE_H */
 diff --git a/include/net/netns/netfilter.h b/include/net/netns/netfilter.h
-index 7c2c062d3fa08..ba1d7886d165b 100644
+index 3caaeee6d0c6d..dd900e417142d 100644
 --- a/include/net/netns/netfilter.h
 +++ b/include/net/netns/netfilter.h
 @@ -40,5 +40,11 @@ struct netns_nf {
- 	 * removal; see nf_xt_changed().
+ 	 * every registration, replacement and removal; see nf_xt_seq().
  	 */
  	atomic_t xt_seq;
 +#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)

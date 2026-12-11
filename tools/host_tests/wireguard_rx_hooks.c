@@ -560,6 +560,12 @@ int main(void)
 	assert(!frame(q) && asks == 1);
 	answer(slot, true);
 	assert(frame(q));
+	/* A table being replaced, its change count odd: no answer stands under
+	 * it, and frames take the port's own receive until it is even (A552). */
+	init_net.xt_seq++;
+	assert(!frame(q));
+	answer(slot, true);
+	assert(!frame(q));
 	init_net.xt_seq++;
 	assert(!frame(q));
 	answer(slot, true);

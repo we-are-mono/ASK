@@ -33,9 +33,12 @@
  * first packet, which the NAT chains would see. A netfilter BPF program at
  * either hook keeps it off as well, since nothing reads one.
  *
- * Counters and log rules are not effects here, as they are not for the
- * multicast walk: a counter that also sees the offloaded packets is not a
- * condition of their being sent. Netdev egress chains and tc on the port are
+ * Counters are not effects here, as they are not for the multicast walk:
+ * a counter that also sees the offloaded packets is not a condition of their
+ * being sent, and the offloaded ones are simply not counted there. A rule
+ * that reports them -- a log statement, nftrace, LOG, NFLOG, TRACE -- could
+ * act, as the offloaded packets go unreported, here as for the multicast
+ * walk's later copies. Netdev egress chains and tc on the port are
  * the offloads' own concern (cdx_wg_can_tx(), the tc sample), as are bridge
  * hooks on a tunnel's way out (ft_bridge_egress_filtered()). What else is
  * registered at either hook untyped -- conntrack's and defragmentation's,
@@ -68,7 +71,8 @@
  * An answer holds for the ruleset it was judged under: nftables' commit
  * counter, x_tables' change count and the four hook lists (struct
  * cdx_wg_ruleset), all read before the walk and again after it, a change in
- * between being no answer at all. Such a walk is tried again, up to
+ * between being no answer at all, and so is one read while an x_tables table
+ * is being replaced, its change count odd. Such a walk is tried again, up to
  * FT_OUTER_TRIES times, since a commit that lands in it -- an fw4 reload, a
  * set element a resolver adds -- need not touch the outer packets at all.
  * The conntrack entry and the devices are not in it, so an answer is also
@@ -258,6 +262,9 @@ static int ft_outer_walk(const struct ft_outer *o, bool refresh,
 	rc = nf_xt_port_dependent(&init_net, &probe);
 	if (!rc)
 		rc = nft_port_dependent(&init_net, &probe);
+	/* The walks' reads before the second, as read_seqcount_retry() orders
+	 * them: an x_tables change begun under them moves its count. */
+	smp_rmb();
 	ft_outer_ruleset(o->family, &after);
 	if (!cdx_wg_ruleset_eq(rs, &after))
 		return -EAGAIN;
