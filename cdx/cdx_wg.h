@@ -138,10 +138,15 @@ static inline void cdx_wg_ruleset_read(struct cdx_wg_ruleset *rs)
 	rs->post_hooks = rcu_access_pointer(init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING]);
 }
 
+/* Whether two rulesets are one, and one that can be judged: x_tables' change
+ * count is odd from before a table's replacement is published until no packet
+ * reads the table it replaced (nf_xt_seq()), and a ruleset read then matches
+ * nothing: no answer is judged or kept under it. */
 static inline bool cdx_wg_ruleset_eq(const struct cdx_wg_ruleset *a,
 				     const struct cdx_wg_ruleset *b)
 {
-	return a->nft_seq == b->nft_seq && a->xt_seq == b->xt_seq &&
+	return !(a->xt_seq & 1) &&
+	       a->nft_seq == b->nft_seq && a->xt_seq == b->xt_seq &&
 	       a->pre_hooks == b->pre_hooks && a->in_hooks == b->in_hooks &&
 	       a->out_hooks == b->out_hooks && a->post_hooks == b->post_hooks;
 }

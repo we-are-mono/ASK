@@ -756,10 +756,16 @@ def test_legacy_tables_and_tc_are_judged_as_well():
     assert "return FT_MR_REFUSED_TC;" in admit and "return why;" in admit
     matter = function(source, "ft_mr_ports_matter")
     assert matter.index("rcu_read_lock();") < \
-        matter.index("rc = nf_xt_port_dependent(&init_net, &probe);") < \
+        matter.index("rc = ft_mr_xt_dependent(&probe);") < \
         matter.index("*why = FT_MR_REFUSED_XTABLES;") < \
         matter.index("rc = nft_port_dependent(&init_net, &probe);") < \
         matter.index("rcu_read_unlock();")
+    assert "nf_xt_port_dependent(" not in matter
+    # While a table is being replaced the count is odd, and the walk could
+    # read either table: the group stays in software until it is even.
+    xt_dependent = function(source, "ft_mr_xt_dependent")
+    assert xt_dependent.index("if (nf_xt_seq(&init_net) & 1)\n\t\treturn 1;") < \
+        xt_dependent.index("return nf_xt_port_dependent(&init_net, probe);")
     # The count is read before the worker walks anything, so a change after
     # the read moves it again; the poll wakes the worker when it moved, and
     # the learner starts from the tables as they stand.
@@ -817,18 +823,22 @@ def test_legacy_tables_and_tc_are_judged_as_well():
             walk.index("+\t\tprivate = READ_ONCE(table->private);") < \
             walk.index("+\t\txt_write_recseq_end(addend);") < \
             walk.index("+\t\tlocal_bh_enable();")
-        # Every change to the family's tables is counted, each where nothing
-        # reads what it changed any more, and nowhere else: a replacement
-        # once xt_replace_table() has waited out the old table's readers, a
-        # registration once its hooks are in -- the NAT table's has none of
-        # its own -- and a removal once the table is freed. A registration
-        # that fails halfway waits out the readers of the hooks it did
-        # register before the table and its ops are freed.
+        # Every change to the family's tables is counted, and nowhere else:
+        # a replacement as a seqcount write, odd from before
+        # xt_replace_table() publishes it until it has waited out the old
+        # table's readers (A552); a registration once its hooks are in --
+        # the NAT table's has none of its own -- and a removal once the
+        # table is freed, each by two. A registration that fails halfway
+        # waits out the readers of the hooks it did register before the
+        # table and its ops are freed.
         counted = "+\tnf_xt_changed(net);"
-        assert body.count("nf_xt_changed(net);") == (3 if xt_hooks else 4), path
+        assert body.count("nf_xt_changed(net);") == (2 if xt_hooks else 3), path
+        assert body.count("nf_xt_change_begin(net);") == 1, path
+        assert body.count("nf_xt_change_end(net);") == 1, path
         replace = _hunk_in(body, "__do_replace(")
-        _ordered(replace, " \toldinfo = xt_replace_table(t, num_counters, newinfo, &ret);",
-                 " \t\tgoto put_module;", counted)
+        _ordered(replace, "+\tnf_xt_change_begin(net);",
+                 " \toldinfo = xt_replace_table(t, num_counters, newinfo, &ret);",
+                 "+\tnf_xt_change_end(net);", " \tif (!oldinfo)")
         if xt_hooks:
             _ordered(_hunk_in(body, f"__{prefix}_unregister_table("),
                      " \txt_free_table_info(private);",
@@ -947,8 +957,19 @@ def test_legacy_tables_and_tc_are_judged_as_well():
                      "+\tif (ret < 0) {", "+\t\tsynchronize_rcu();",
                      f" \t\t{prefix}_unregister_table_exit(net, \"nat\");")
     assert "+\tatomic_t xt_seq;" in sections["include/net/netns/netfilter.h"]
-    assert "+\tatomic_inc_return_release(&net->nf.xt_seq);" in \
-        sections["include/net/netfilter/nf_port_probe.h"]
+    # One writer at a time, across families and namespaces, so the count is
+    # odd exactly while a change is being made: odd before anything it
+    # publishes, even again released after everything it did.
+    core = sections["net/netfilter/core.c"]
+    begin = core[core.index("+void nf_xt_change_begin(struct net *net)"):]
+    _ordered(begin, "+\tmutex_lock(&nf_xt_seq_mutex);", "+\tatomic_inc(&net->nf.xt_seq);",
+             "+\tsmp_mb__after_atomic();", "+EXPORT_SYMBOL_GPL(nf_xt_change_begin);")
+    end = core[core.index("+void nf_xt_change_end(struct net *net)"):]
+    _ordered(end, "+\tatomic_inc_return_release(&net->nf.xt_seq);",
+             "+\tmutex_unlock(&nf_xt_seq_mutex);", "+EXPORT_SYMBOL_GPL(nf_xt_change_end);")
+    _ordered(sections["include/net/netfilter/nf_port_probe.h"],
+             "+static inline void nf_xt_changed(struct net *net)",
+             "+\tnf_xt_change_begin(net);", "+\tnf_xt_change_end(net);")
 
 
 def test_nothing_that_can_drop_a_copy_runs_after_the_observer(tmp_path):

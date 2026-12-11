@@ -2080,7 +2080,7 @@ int main(void)
         ft_mr_work.queued = false;
         poll_ruleset();
         assert(!ft_mr_work.queued);                 /* nothing moved */
-        init_net.nf.xt_seq++;
+        init_net.nf.xt_seq += 2;                    /* one change, made */
         poll_ruleset();
         assert(ft_mr_work.queued && !ft_mr_recheck);
         run();
@@ -2093,18 +2093,32 @@ int main(void)
         run();
         assert(ft_mr_xtables_changes == changes + 1 && derives == d0 + 1);
         /* A rule the change brought in is the walk's to find. */
-        init_net.nf.xt_seq++;
+        init_net.nf.xt_seq += 2;
         xtables_answer = 1;
         poll_ruleset();
         run();
         assert(ft_mr_xtables_changes == changes + 2);
         assert(deletes == del0 + 1 && !hardware.live && g->state == FT_MR_REFUSED_XTABLES);
         xtables_answer = 0;
-        init_net.nf.xt_seq++;
+        init_net.nf.xt_seq += 2;
         poll_ruleset();
         run();
         assert(ft_mr_xtables_changes == changes + 3);
         assert(adds == x0 + 1 && hardware.live && g->state == FT_MR_INSTALLED);
+        /* A table still being replaced, its change count odd: a walk could
+         * read either table, so the group goes back to software whatever
+         * the walk would say, and is carried again once the count is even
+         * and the walk clears it (A552). */
+        init_net.nf.xt_seq++;
+        poll_ruleset();
+        run();
+        assert(ft_mr_xtables_changes == changes + 4);
+        assert(deletes == del0 + 2 && !hardware.live && g->state == FT_MR_REFUSED_XTABLES);
+        init_net.nf.xt_seq++;
+        poll_ruleset();
+        run();
+        assert(ft_mr_xtables_changes == changes + 5);
+        assert(adds == x0 + 2 && hardware.live && g->state == FT_MR_INSTALLED);
     }
 
     /* Deleting the route while a port it copies out of changes its egress:

@@ -71,7 +71,8 @@
  * An answer holds for the ruleset it was judged under: nftables' commit
  * counter, x_tables' change count and the four hook lists (struct
  * cdx_wg_ruleset), all read before the walk and again after it, a change in
- * between being no answer at all. Such a walk is tried again, up to
+ * between being no answer at all, and so is one read while an x_tables table
+ * is being replaced, its change count odd. Such a walk is tried again, up to
  * FT_OUTER_TRIES times, since a commit that lands in it -- an fw4 reload, a
  * set element a resolver adds -- need not touch the outer packets at all.
  * The conntrack entry and the devices are not in it, so an answer is also
@@ -261,6 +262,9 @@ static int ft_outer_walk(const struct ft_outer *o, bool refresh,
 	rc = nf_xt_port_dependent(&init_net, &probe);
 	if (!rc)
 		rc = nft_port_dependent(&init_net, &probe);
+	/* The walks' reads before the second, as read_seqcount_retry() orders
+	 * them: an x_tables change begun under them moves its count. */
+	smp_rmb();
 	ft_outer_ruleset(o->family, &after);
 	if (!cdx_wg_ruleset_eq(rs, &after))
 		return -EAGAIN;

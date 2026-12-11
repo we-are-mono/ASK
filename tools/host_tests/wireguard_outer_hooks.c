@@ -649,7 +649,13 @@ int main(void)
 	assert(judge((unsigned int)s, &got, true) == 1);
 	assert(seal(&peer, &cookie));
 	/* So does an x_tables table replaced, and a chain, table or program
-	 * hooked or unhooked at either hook. */
+	 * hooked or unhooked at either hook. While the replacement is being
+	 * made, its change count odd, every frame is declined and no answer
+	 * stands, the new table live before the count is even again (A552). */
+	init_net.xt_seq++;
+	assert(!seal(&peer, &cookie));
+	judge((unsigned int)s, &got, true);
+	assert(!seal(&peer, &cookie));
 	init_net.xt_seq++;
 	assert(!seal(&peer, &cookie));
 	judge((unsigned int)s, &got, true);

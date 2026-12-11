@@ -503,6 +503,18 @@ bool ft_mr_bpf_hooked(u8 family)
 	return hooked;
 }
 
+/* nf_xt_port_dependent(), but 1 while a table is being replaced: x_tables'
+ * change count is odd from before the replacement is published until no
+ * packet reads the table it replaced, and a walk then could read either. The
+ * worker asks every group again once the count has moved on (ft_mr_xt_seen).
+ * Under RCU. */
+static int ft_mr_xt_dependent(const struct nft_port_probe *probe)
+{
+	if (nf_xt_seq(&init_net) & 1)
+		return 1;
+	return nf_xt_port_dependent(&init_net, probe);
+}
+
 /* Whether the ruleset could treat two packets of a group differently, where
  * the copies that confirmed it tell nothing of the rest: 0 when it treats
  * them all alike, 1 when it may not, or negative when it could not be judged
@@ -539,7 +551,7 @@ static int ft_mr_ports_matter(const struct ft_mr_group *g,
 	probe.nout = plan->oif_count;
 	if (!probe.in)
 		goto unlock;
-	rc = nf_xt_port_dependent(&init_net, &probe);
+	rc = ft_mr_xt_dependent(&probe);
 	if (rc)
 		*why = FT_MR_REFUSED_XTABLES;
 	else
@@ -552,7 +564,7 @@ static int ft_mr_ports_matter(const struct ft_mr_group *g,
 	if (!rc && plan->via && plan->via != probe.in &&
 	    (ft_bridge_hook_kinds(BIT(NF_BR_PRE_ROUTING)) & FT_BRIDGE_HOOK_BRNF)) {
 		probe.pre_in = plan->via;
-		rc = nf_xt_port_dependent(&init_net, &probe);
+		rc = ft_mr_xt_dependent(&probe);
 		if (rc)
 			*why = FT_MR_REFUSED_XTABLES;
 		else

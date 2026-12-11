@@ -638,6 +638,9 @@ pushing the outer entry's timeout out as the offloaded packets would -- and
 hands cdx the answer with the ruleset it holds under: nftables' commit
 counter, x_tables' change count and the four hook lists (prerouting, input,
 output, postrouting), which the seal compares with the live ones per frame.
+The change count is odd from before an x_tables replacement is published until
+the old table's readers are gone, and a ruleset read then matches nothing: no
+answer is judged or kept under it (A552).
 A declined frame takes the device's own transmit (`cdx_wg_seal_slow()`). That
 worker is process context: under a saturating download its passes started up
 to 3.2 s late as nice-0 work on the shared unbound queue and 2.2 s late on
