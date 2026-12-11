@@ -629,14 +629,32 @@ static void hooks_walked(void)
 {
 	struct nft_rule_blob *b;
 
-	/* No table at all, and an output chain of counters and log rules:
-	 * nothing that acts on the packets. */
+	/* No table at all, and an output chain of counters: nothing that acts
+	 * on the packets, which go uncounted there once offloaded. */
 	reset();
 	wireguard();
 	assert(judge() == 0);
 	b = blob();
 	rule(); expr(&counter_ops);
+	rule(); ip_daddr(PEER); expr(&counter_ops);
+	filter(NFPROTO_INET, NF_INET_LOCAL_OUT, b);
+	assert(judge() == 0);
+	/* A log rule or nftrace reports every packet it sees, and the offload
+	 * would send them unreported: either could act (A551). */
+	reset();
+	b = blob();
 	rule(); ip_daddr(PEER); expr(&counter_ops); expr(&log_ops);
+	filter(NFPROTO_INET, NF_INET_LOCAL_OUT, b);
+	assert(judge() == 1);
+	reset();
+	b = blob();
+	rule(); imm(R1, 1); meta_set(NFT_META_NFTRACE, R1);
+	filter(NFPROTO_INET, NF_INET_POST_ROUTING, b);
+	assert(judge() == 1);
+	/* Only on the stream's path: a log rule for another address is not. */
+	reset();
+	b = blob();
+	rule(); ip_daddr(PEER + 1); expr(&log_ops);
 	filter(NFPROTO_INET, NF_INET_LOCAL_OUT, b);
 	assert(judge() == 0);
 
@@ -938,9 +956,20 @@ static void input_streams(void)
 	assert(judge() == 0);
 	b = blob();
 	rule(); expr(&counter_ops);
-	rule(); ip_saddr(PEER); expr(&counter_ops); expr(&log_ops);
+	rule(); ip_saddr(PEER); expr(&counter_ops);
 	filter(NFPROTO_INET, NF_INET_PRE_ROUTING, b);
 	assert(judge() == 0);
+	/* A log rule or nftrace could act, as at output. */
+	reset();
+	b = blob();
+	rule(); ip_saddr(PEER); expr(&counter_ops); expr(&log_ops);
+	filter(NFPROTO_INET, NF_INET_PRE_ROUTING, b);
+	assert(judge() == 1);
+	reset();
+	b = blob();
+	rule(); imm(R1, 1); meta_set(NFT_META_NFTRACE, R1);
+	filter(NFPROTO_INET, NF_INET_LOCAL_IN, b);
+	assert(judge() == 1);
 
 	/* A drop at input for the peer's address and port: what the rig adds,
 	 * and what the steer took the peer's packets past. At prerouting too. */
@@ -1154,8 +1183,22 @@ static void answers(void)
 	assert(!rcu_depth);
 }
 
+/* A log statement or nftrace on a forwarded stream's path -- routed
+ * multicast's -- could act as well: once the group is in hardware its later
+ * copies go unreported (A551). The forwarded passes are stubbed here; the
+ * statements' judgement is nft_probe_report()'s alone, whatever the walk. */
+static void forwarded_reports(void)
+{
+	static const struct nft_port_probe forwarded = { .family = NFPROTO_IPV4 };
+	static struct nft_probe_ctx ctx;
+
+	ctx = (struct nft_probe_ctx){ .probe = &forwarded };
+	assert(nft_probe_report(&ctx) == NFT_PROBE_STOP && ctx.stop == 1);
+}
+
 int main(void)
 {
+	forwarded_reports();
 	hooks_walked();
 	chain_types_walked();
 	effects();

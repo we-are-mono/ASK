@@ -33,9 +33,12 @@
  * first packet, which the NAT chains would see. A netfilter BPF program at
  * either hook keeps it off as well, since nothing reads one.
  *
- * Counters and log rules are not effects here, as they are not for the
- * multicast walk: a counter that also sees the offloaded packets is not a
- * condition of their being sent. Netdev egress chains and tc on the port are
+ * Counters are not effects here, as they are not for the multicast walk:
+ * a counter that also sees the offloaded packets is not a condition of their
+ * being sent, and the offloaded ones are simply not counted there. A rule
+ * that reports them -- a log statement, nftrace, LOG, NFLOG, TRACE -- could
+ * act, as the offloaded packets go unreported, here as for the multicast
+ * walk's later copies. Netdev egress chains and tc on the port are
  * the offloads' own concern (cdx_wg_can_tx(), the tc sample), as are bridge
  * hooks on a tunnel's way out (ft_bridge_egress_filtered()). What else is
  * registered at either hook untyped -- conntrack's and defragmentation's,

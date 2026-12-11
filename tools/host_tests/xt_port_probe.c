@@ -368,7 +368,7 @@ static const char nulldevname[IFNAMSIZ] __attribute__((aligned(sizeof(long))));
 /* The kernel's own, from net/ipv4/netfilter/ip_tables.c. */
 #include "ip_packet_match.inc"
 
-/* The patch's: the pure-match and passing-target lists, both walkers, and
+/* The patch's: the pure-match list, both walkers, and
  * the core's dispatcher. */
 #include "xt_probe_lists.inc"
 #define get_entry ipt_get_entry
@@ -1028,13 +1028,15 @@ static void port_rules(int family)
 	/* A rule with no target falls through, its match or not. */
 	assert(one_rule(family, (struct rule){ .dst = g, .match = { "udp" },
 		.act = A_NONE }, A_ACCEPT, &eth4, &eth3) == 0);
-	/* Logging and tracing change nothing; a mark does. */
+	/* Logging and tracing report the copies, which once the group is in
+	 * hardware go unreported, and a mark changes them: each could act
+	 * (A551). */
 	assert(one_rule(family, (struct rule){ .dst = g, .act = A_TARGET, .to = "LOG" },
-			A_ACCEPT, &eth4, &eth3) == 0);
+			A_ACCEPT, &eth4, &eth3) == 1);
 	assert(one_rule(family, (struct rule){ .match = { "udp" }, .act = A_TARGET,
-		.to = "NFLOG" }, A_ACCEPT, &eth4, &eth3) == 0);
+		.to = "NFLOG" }, A_ACCEPT, &eth4, &eth3) == 1);
 	assert(one_rule(family, (struct rule){ .act = A_TARGET, .to = "TRACE" },
-			A_ACCEPT, &eth4, &eth3) == 0);
+			A_ACCEPT, &eth4, &eth3) == 1);
 	assert(one_rule(family, (struct rule){ .dst = g, .act = A_TARGET, .to = "MARK" },
 			A_ACCEPT, &eth4, &eth3) == 1);
 	assert(one_rule(family, (struct rule){ .act = A_TARGET, .to = "CT" },
@@ -1065,7 +1067,7 @@ static void port_rules(int family)
 	/* A plain limit keeps one bucket, drops nothing itself, and only
 	 * decides its rule. */
 	assert(one_rule(family, (struct rule){ .dst = g, .match = { "limit" },
-		.act = A_TARGET, .to = "LOG" }, A_ACCEPT, &eth4, &eth3) == 0);
+		.act = A_NONE }, A_ACCEPT, &eth4, &eth3) == 0);
 	/* A comment changes nothing for a policy that accepts too. No match is
 	 * evaluated, so even one that always applies may not, and with a
 	 * dropping policy behind it the rest of the stream may meet the drop. */
@@ -1089,7 +1091,7 @@ static void fragments(void)
 			&eth4, &eth3) == 1);
 	assert(one_rule(4, (struct rule){ .frag = true, .inv = IPT_INV_FRAG,
 		.act = A_DROP }, A_ACCEPT, &eth4, &eth3) == 1);
-	assert(one_rule(4, (struct rule){ .frag = true, .act = A_TARGET, .to = "LOG" },
+	assert(one_rule(4, (struct rule){ .frag = true, .act = A_NONE },
 			A_ACCEPT, &eth4, &eth3) == 0);
 	/* A whole accept for later fragments only leaves the rest to the
 	 * policy. */
@@ -1166,7 +1168,7 @@ static void chains(int family)
 	add(fwd, (struct rule){ .act = A_JUMP, .to = "ports" });
 	c = user_chain(&spec, "ports");
 	add(c, (struct rule){ .match = { "udp" }, .act = A_RETURN });
-	add(c, (struct rule){ .match = { "udp" }, .act = A_TARGET, .to = "LOG" });
+	add(c, (struct rule){ .match = { "udp" }, .act = A_NONE });
 	filter(&net, &spec);
 	assert(ask1(&net, family, &eth4, &eth3) == 0);
 	end();
@@ -1515,13 +1517,21 @@ static void local_streams(int family)
 	end();
 
 	/* A rule matching on the ports or anything else may take some of its
-	 * packets: a drop there holds it back, a log does not. So does any
-	 * target that changes it, a mark or a conntrack template. */
+	 * packets: a drop there holds it back, and so does a target that
+	 * reports them, which the offload would send unreported (A551), and
+	 * any that changes them, a mark or a conntrack template. */
 	assert(local_rule(family, NF_INET_LOCAL_OUT,
 			  (struct rule){ .proto = 17, .match = { "udp" }, .act = A_DROP },
 			  &wg0, 17) == 1);
 	assert(local_rule(family, NF_INET_LOCAL_OUT,
 			  (struct rule){ .match = { "udp" }, .act = A_TARGET, .to = "LOG" },
+			  &wg0, 17) == 1);
+	assert(local_rule(family, NF_INET_POST_ROUTING,
+			  (struct rule){ .act = A_TARGET, .to = "NFLOG" }, &wg0, 17) == 1);
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .act = A_TARGET, .to = "TRACE" }, &wg0, 17) == 1);
+	assert(local_rule(family, NF_INET_LOCAL_OUT,
+			  (struct rule){ .proto = tunnel, .act = A_TARGET, .to = "LOG" },
 			  &wg0, 17) == 0);
 	assert(local_rule(family, NF_INET_POST_ROUTING,
 			  (struct rule){ .act = A_TARGET, .to = "MARK" }, &wg0, 17) == 1);
@@ -1689,7 +1699,9 @@ static void input_streams(int family)
 			  (struct rule){ .act = A_TARGET, .to = "MARK" }, 17) == 1);
 	assert(input_rule(family, NF_INET_LOCAL_IN,
 			  (struct rule){ .match = { "udp" }, .act = A_TARGET, .to = "LOG" },
-			  17) == 0);
+			  17) == 1);
+	assert(input_rule(family, NF_INET_PRE_ROUTING,
+			  (struct rule){ .act = A_TARGET, .to = "NFLOG" }, 17) == 1);
 
 	/* The protocol is the stream's own: UDP for WireGuard, the carried
 	 * family for a tunnel. */
