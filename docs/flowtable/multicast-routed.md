@@ -546,9 +546,11 @@ the WAN port itself answers 1, since the hardware copy would not be
 masqueraded.
 
 A legacy table has no generation of its own, so the patch adds one:
-`net->nf.xt_seq`, moved with a release store by every table registration, by
-every replacement once `xt_replace_table()` has waited out the packets still
-reading the old table, and by every removal. The learner reads it every second
+`net->nf.xt_seq`, a seqcount: odd from before a replacement is published until
+`xt_replace_table()` has waited out the packets still reading the old table,
+and moved by two by every table registration and removal. While it is odd
+a walk could read either table, so the x_tables answer is 1 and the group stays
+in software until the count is even and it is asked again. The learner reads it every second
 while any group exists and at every worker pass, and a move asks every group
 again and counts `mroute_xtables_changes`. No confirmation is taken back for
 it. The walk's 0 says x_tables accepts every packet of the group untouched,
