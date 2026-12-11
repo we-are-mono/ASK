@@ -1459,9 +1459,19 @@ static void ft_retire_tunnels(void)
  * link-down route's carrier back -- can capture a lookup that now goes
  * another way. Nothing names what any of these moves: every direction that
  * looks an IPv4 route up is retired and every SA with an IPv4 peer asked
- * again. */
+ * again.
+ *
+ * Only a revival lookups see moves one, though: a dead nexthop back, or a
+ * link-down one back where its device ignores routes whose link is down. A
+ * carrier back on a device that does not ignore them -- OpenWrt leaves
+ * ignore_routes_with_linkdown off -- is reported for every nexthop through
+ * the device too, after a carrier loss that no lookup saw either; it moves
+ * nothing, and the device's own flows went at that loss (NETDEV_CHANGE). The
+ * sync says which (patch 140): the flags it reports come after the clearing,
+ * so they cannot. */
 static void ft_nh_synced(unsigned long event, const struct fib_notifier_info *info)
 {
+	const struct fib_nh_notifier_info *nh_info;
 	const struct fib_nh *nh;
 
 	/* Only IPv4 raises these, with this info (call_fib_nh_notifiers()):
@@ -1470,9 +1480,12 @@ static void ft_nh_synced(unsigned long event, const struct fib_notifier_info *in
 		ft_invalidate();
 		return;
 	}
-	nh = container_of_const(info, struct fib_nh_notifier_info, info)->fib_nh;
+	nh_info = container_of_const(info, struct fib_nh_notifier_info, info);
+	nh = nh_info->fib_nh;
 	if (event == FIB_EVENT_NH_DEL && nh->fib_nh_flags & RTNH_F_DEAD &&
 	    nh->nh_parent->fib_nhs == 1)
+		return;
+	if (event == FIB_EVENT_NH_ADD && !nh_info->revived)
 		return;
 	ft_retire_family(AF_INET, &ft_link_invalidations);
 }

@@ -3,7 +3,9 @@
  * -- a nexthop passed over or taken again -- is reported as the route's
  * prefix (patch 140), which is the only thing that tells a flowtable driver
  * the lookups under it moved; a change no lookup sees, and a route the walk
- * deletes, which reports itself as it goes, are not. */
+ * deletes, which reports itself as it goes, are not. A multipath member the
+ * last rebalance gave no share is passed over whatever the setting says now,
+ * and its return is reported too. */
 #include <arpa/inet.h>
 #include <assert.h>
 #include <stdbool.h>
@@ -32,7 +34,15 @@ struct net_device { struct net *net; bool ignore_linkdown; };
 static struct net *dev_net(const struct net_device *dev) { return dev->net; }
 static bool ip6_ignore_linkdown(const struct net_device *dev) { return dev->ignore_linkdown; }
 struct rt6key { struct in6_addr addr; int plen; };
-struct fib6_nh { struct net_device *fib_nh_dev; unsigned char fib_nh_flags; };
+/* A nexthop, with its share of a multipath route as the last rebalance set
+ * it: -1 for one multipath lookups pass over. */
+typedef struct { int counter; } atomic_t;
+static __attribute__((unused)) int atomic_read(const atomic_t *v) { return v->counter; }
+struct fib6_nh {
+    struct net_device *fib_nh_dev;
+    unsigned char fib_nh_flags;
+    atomic_t fib_nh_upper_bound;
+};
 struct fib6_info {
     struct rt6key fib6_dst;
     struct list_head fib6_siblings;
@@ -46,7 +56,10 @@ struct fib6_info {
 static unsigned rebalances;
 static void fib6_update_sernum(struct net *net, struct fib6_info *rt) { }
 static void fib6_update_sernum_upto_root(struct net *net, struct fib6_info *rt) { }
-static void rt6_multipath_rebalance(struct fib6_info *rt) { rebalances++; }
+/* What rt6_multipath_rebalance() decides of each member, as the setting is
+ * when it runs: no share for one lookups pass over, some for the rest. */
+static bool rt6_is_dead(const struct fib6_info *rt);
+static void rt6_multipath_rebalance(struct fib6_info *rt);
 
 /* The route events raised, as patch 140's notifier hands them on. */
 static const struct fib6_info *reported[8];
@@ -59,6 +72,18 @@ void fib6_notify_route_change(struct net *net, const struct fib6_info *rt)
 }
 
 #include "ipv6_link_production.inc"
+
+static void rt6_multipath_rebalance(struct fib6_info *rt)
+{
+    struct fib6_info *iter;
+
+    rebalances++;
+    if (!rt->fib6_nsiblings)
+        return;
+    rt->fib6_nh->fib_nh_upper_bound.counter = rt6_is_dead(rt) ? -1 : 1;
+    list_for_each_entry(iter, &rt->fib6_siblings, fib6_siblings)
+        iter->fib6_nh->fib_nh_upper_bound.counter = rt6_is_dead(iter) ? -1 : 1;
+}
 
 static struct net net;
 static struct fib6_info null_entry;
@@ -175,5 +200,26 @@ int main(void)
     assert(ifdown(&a1, &wan1, NETDEV_DOWN) == -1 && a1.should_flush && a2.should_flush);
     assert(ifdown(&dflt, &wan1, NETDEV_UNREGISTER) == -1);
     assert(!reports);
+
+    /* The setting turned off while a carrier is gone. A single route's
+     * lookups read it as they run and take the link-down route from then
+     * on, so the carrier back moves nothing more. A multipath member is
+     * picked by the share the last rebalance left it, none, so lookups go on
+     * passing it over until the carrier comes back and rebalances the
+     * route: that is reported. */
+    struct fib6_info s1, s2, solo;
+    struct net_device wan3 = { .net = &net, .ignore_linkdown = true },
+        wan4 = { .net = &net, .ignore_linkdown = true };
+    route(&solo, &wan4, 0x20010dba, 48);
+    route(&s1, &wan3, 0x20010dbb, 48);
+    route(&s2, &wan2, 0, 0);
+    sibling(&s1, &s2);
+    rt6_multipath_rebalance(&s1);
+    assert(ifdown(&solo, &wan4, NETDEV_CHANGE) == 0 && ifdown(&s1, &wan3, NETDEV_CHANGE) == 0);
+    assert(reports == 2 && s1.fib6_nh->fib_nh_upper_bound.counter == -1);
+    wan3.ignore_linkdown = wan4.ignore_linkdown = false;
+    assert(ifup(&solo, &wan4, RTNH_F_LINKDOWN) == 0 && reports == 2);
+    assert(ifup(&s1, &wan3, RTNH_F_LINKDOWN) == 0);
+    assert(reports == 3 && reported[2] == &s1 && s1.fib6_nh->fib_nh_upper_bound.counter >= 0);
     return 0;
 }

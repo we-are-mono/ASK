@@ -272,3 +272,89 @@ async def test_retirement_failure(routes):
             await r.wait(lambda s: s["rearm_ready"] == 1)
             await r.table()
             await r.delete_table()
+
+
+# A device with an IPv4 route of its own and nothing of the flows': its
+# carrier is the test's to drop and raise (dummy's ndo_change_carrier).
+CARRIER_DEV = "askftnh0"
+CARRIER_ADDRESS = "198.18.40.1/24"
+IGNORE_LINKDOWN = "net.ipv4.conf.{}.ignore_routes_with_linkdown"
+
+
+async def set_carrier(r, state):
+    """The device's carrier to `state`, as link watch then reports it: a
+    carrier change reaches the netdev and FIB notifiers up to a second later."""
+    await command(r.target, r.session, "ip", "link", "set", "dev", CARRIER_DEV,
+                  "carrier", state)
+    await asyncio.sleep(2)
+
+
+def cookies(state):
+    return {f["cookie"] for f in state["flows"]}
+
+
+async def test_carrier_return(routes):
+    """A carrier coming back moves IPv4 lookups only where they passed the
+    device's routes over while it was gone (A511).
+
+    IPv4's link sync reports a nexthop through the device on every carrier
+    return, whether or not its device ignores routes with their link down;
+    OpenWrt leaves them taken (ignore_routes_with_linkdown off), so no lookup
+    ever left them, and the return moves none. Every IPv4 flow through other
+    devices stays in hardware: same cookies, no link invalidation, still
+    carried. Where the device does ignore them, the carrier loss passes its
+    route over and the return takes it again, a move any lookup can see:
+    each retires every IPv4 direction, which the traffic then readmits."""
+    r = routes
+    links = json.loads((await command(r.target, r.session, "ip", "-j", "link", "show"))["stdout"])
+    assert CARRIER_DEV not in {link["ifname"] for link in links}, links
+    ignore_all = IGNORE_LINKDOWN.format("all")
+    previous = (await command(r.target, r.session, "sysctl", "-n", ignore_all))["stdout"].strip()
+    await command(r.target, r.session, "modprobe", "dummy", "numdummies=0")
+    await command(r.target, r.session, "ip", "link", "add", CARRIER_DEV, "type", "dummy")
+    try:
+        # Whether lookups ignore a link-down route is the device's setting
+        # or'd with all's.
+        await command(r.target, r.session, "sysctl", "-w", f"{ignore_all}=0")
+        await command(r.target, r.session, "sysctl", "-w",
+                      f"{IGNORE_LINKDOWN.format(CARRIER_DEV)}=0")
+        # IPv4 only: an IPv6 link-local address would bring DAD and route
+        # events of its own into the window.
+        await command(r.target, r.session, "sysctl", "-w",
+                      f"net.ipv6.conf.{CARRIER_DEV}.disable_ipv6=1")
+        await command(r.target, r.session, "ip", "addr", "add", CARRIER_ADDRESS,
+                      "dev", CARRIER_DEV)
+        await command(r.target, r.session, "ip", "link", "set", "dev", CARRIER_DEV, "up")
+        async with peer(r, FLOWS) as p:
+            await warm(r, p, ALL, "routes-carrier-admission")
+            before = await hardware(r, p, "routes-carrier-hardware")
+
+            # Not ignored: lost and back, and nothing moved.
+            await set_carrier(r, "off")
+            await set_carrier(r, "on")
+            flapped = await r.state()
+            r.record("routes-carrier-unignored", {"before": before, "after": flapped})
+            unchanged(before, flapped, ALL)
+            assert flapped["link_invalidations"] == before["link_invalidations"], (before, flapped)
+            assert flapped["route_invalidations"] == before["route_invalidations"], (before, flapped)
+            assert flapped["installs"] == before["installs"] and \
+                flapped["deletes"] == before["deletes"], (before, flapped)
+            # And still carried in hardware, every direction.
+            await hardware(r, p, "routes-carrier-unignored-hardware")
+
+            # Ignored: the loss passes the route over, and the return takes
+            # it again; each retires every IPv4 flow, the device's or not.
+            await command(r.target, r.session, "sysctl", "-w",
+                          f"{IGNORE_LINKDOWN.format(CARRIER_DEV)}=1")
+            for state, label in (("off", "lost"), ("on", "revived")):
+                settled = await warm(r, p, ALL, f"routes-carrier-{label}-admission")
+                old = cookies(settled)
+                await command(r.target, r.session, "ip", "link", "set", "dev", CARRIER_DEV,
+                              "carrier", state)
+                moved = await r.wait(lambda s: s["link_invalidations"] > settled["link_invalidations"]
+                                     and not old & cookies(s), timeout=15)
+                r.record(f"routes-carrier-{label}", {"before": settled, "after": moved})
+            await warm(r, p, ALL, "routes-carrier-readmitted")
+    finally:
+        await command(r.target, r.session, "ip", "link", "del", CARRIER_DEV, check=False)
+        await command(r.target, r.session, "sysctl", "-w", f"{ignore_all}={previous}")

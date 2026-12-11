@@ -179,12 +179,13 @@ enum { NEXTHOP_EVENT_DEL, NEXTHOP_EVENT_REPLACE, NEXTHOP_EVENT_RES_TABLE_PRE_REP
 struct fib_notifier_info { int family; };
 /* What IPv4's nexthop sync hands the chain (call_fib_nh_notifiers()): the
  * nexthop with its flags, and through it the route entry it is built into, of
- * which only the count of its nexthops is modelled. */
+ * which only the count of its nexthops is modelled; and, for a nexthop taken
+ * again, whether lookups passed it over until then (patch 140). */
 #define RTNH_F_DEAD 1
 #define RTNH_F_LINKDOWN 16
 struct fib_info { int fib_nhs; };
 struct fib_nh { struct fib_info *nh_parent; unsigned char fib_nh_flags; };
-struct fib_nh_notifier_info { struct fib_notifier_info info; struct fib_nh *fib_nh; };
+struct fib_nh_notifier_info { struct fib_notifier_info info; struct fib_nh *fib_nh; bool revived; };
 struct netevent_ipv4_route { struct net *net; __be32 dst; u8 prefixlen; };
 struct netevent_ipv6_route { struct net *net; struct in6_addr dst; u8 prefixlen; };
 static __be32 inet_make_mask(unsigned plen) { assert(plen <= 32); return htonl(plen ? ~0U << (32 - plen) : 0); }
@@ -10374,12 +10375,14 @@ static void test_selective_routes(void)
 
 /* One nexthop of a route built with @nhs of them, reported as the sync leaves
  * its flags: dead and link-down for a device down, gone or out of addresses,
- * link-down alone for a carrier lost, neither once revived. */
+ * link-down alone for a carrier lost, neither once revived -- taken again by
+ * lookups that passed it over. */
 static void nh_sync(unsigned long event, int nhs, unsigned char flags)
 {
     struct fib_info fi = { .fib_nhs = nhs };
     struct fib_nh nh = { .nh_parent = &fi, .fib_nh_flags = flags };
-    struct fib_nh_notifier_info info = { .info.family = AF_INET, .fib_nh = &nh };
+    struct fib_nh_notifier_info info = { .info.family = AF_INET, .fib_nh = &nh,
+                                         .revived = event == FIB_EVENT_NH_ADD };
 
     assert(ft_fib_event(NULL, event, &info.info) == NOTIFY_DONE);
 }
@@ -10602,6 +10605,55 @@ static void test_nexthop_revived(void)
 {
     nexthop_broad(FIB_EVENT_NH_ADD, 1, 0);
     nexthop_broad(FIB_EVENT_NH_ADD, 2, 0);
+}
+
+/* A carrier back on a device that does not ignore routes with their link
+ * down (OpenWrt's default): fib_sync_up() clears the link-down flag on every
+ * nexthop through the device and reports each one (A511), but no lookup ever
+ * passed them over, so none moves. Nothing is retired, of either family,
+ * through the device or elsewhere, and no SA is asked: the device's own flows
+ * went at the carrier loss already (NETDEV_CHANGE). */
+static void test_nexthop_relinked(void)
+{
+    union nf_inet_addr peer4 = v4(htonl(0xcb007101));
+
+    for (unsigned six = 0; six < 2; six++) {
+        for (int nhs = 1; nhs <= 2; nhs++) {
+            struct fib_info fi = { .fib_nhs = nhs };
+            struct fib_nh nh = { .nh_parent = &fi };
+            struct fib_nh_notifier_info info = { .info.family = AF_INET, .fib_nh = &nh,
+                                                 .revived = false };
+
+            if (six) fixture6(); else fixture();
+            assert(ft_replace(&binding, &cls) == 0);
+            u64 links = ft_link_invalidations, routes = ft_route_invalidations;
+            unsigned asked = ipsec_marked_route, all = ipsec_marked_all;
+            ipsec_route_peer_family = AF_INET; ipsec_route_peer = peer4;
+            ipsec_route_peer_covered = false;
+            flush_work(&ft_retire_work);
+            assert(!work_queued_retire && !handle.invalid);
+            assert(ft_fib_event(NULL, FIB_EVENT_NH_ADD, &info.info) == NOTIFY_DONE);
+            assert(!work_queued_retire);
+            ft_retire_workfn(NULL);
+            assert(!handle.invalid && !ft_invalid);
+            assert(ft_link_invalidations == links && ft_route_invalidations == routes);
+            assert(ipsec_marked_route == asked && ipsec_marked_all == all &&
+                   !ipsec_route_peer_covered);
+            ipsec_route_peer_family = 0;
+            nh_kept();
+        }
+    }
+
+    /* The same nexthop taken again by lookups that did pass it over -- its
+     * device back up, or its carrier back where the device ignores routes
+     * with their link down -- still retires every IPv4 direction. */
+    fixture();
+    assert(ft_replace(&binding, &cls) == 0);
+    u64 links = ft_link_invalidations;
+    nh_sync(FIB_EVENT_NH_ADD, 1, 0);
+    ft_retire_workfn(NULL);
+    assert(handle.invalid && !ft_count && ft_link_invalidations == links + 1);
+    assert(!allocated && handle.refs == 1);
 }
 
 /* Which family's whole change retires a direction: its outer route's, if it
@@ -14064,6 +14116,7 @@ int main(void)
     test_nexthop_carrier_loss();
     test_nexthop_multipath();
     test_nexthop_revived();
+    test_nexthop_relinked();
     test_nexthop_family_cover();
     test_nexthop_coalesced();
     test_ipv6();

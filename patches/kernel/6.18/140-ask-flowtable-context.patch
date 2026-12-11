@@ -24,6 +24,18 @@ told nothing would go on forwarding where they no longer go. A change no
 lookup sees, a link-down flag where the device does not ignore it, is not
 announced.
 
+IPv4's link sync already reports each nexthop it changes to the FIB
+notifier chain, but one it takes a flag off reads the same whether lookups
+passed it over until then or only carried a link-down flag its device does
+not ignore, and the report shows the flags as they are left. It now says
+which (fib_nh_notifier_info.revived), so that a driver need not take a
+carrier coming back where no lookup saw it go for a route change; the
+reports themselves are made as before, for those who depend on them. In
+either family a multipath member the last rebalance left without a share
+counts as passed over, whatever the setting says by then: multipath
+lookups pick members by those shares, and only the rebalance that follows
+its return gives it one.
+
 Each flow records the XFRM policy generation it was created under. While
 any policy or blocking default exists, a table whose driver uses handles
 keeps every software packet on the policy hooks, which cached forwarding
@@ -105,16 +117,18 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  include/net/flow.h                        |   2 +
  include/net/flow_offload.h                |  47 ++++
  include/net/ip6_fib.h                     |   1 +
+ include/net/ip_fib.h                      |   6 +
  include/net/netevent.h                    |  32 +++
  include/net/netfilter/nf_conntrack_acct.h |   3 +-
  include/net/netfilter/nf_flow_table.h     | 122 +++++++++
  include/net/netns/xfrm.h                  |   2 +
  include/net/xfrm.h                        | 106 +++++++-
  net/core/dev.c                            |   2 +-
+ net/ipv4/fib_semantics.c                  |  36 ++-
  net/ipv4/fib_trie.c                       |  20 ++
  net/ipv4/route.c                          |   3 +-
  net/ipv6/ip6_fib.c                        |  25 ++
- net/ipv6/route.c                          |  16 ++
+ net/ipv6/route.c                          |  22 ++
  net/netfilter/nf_conntrack_core.c         |   3 +-
  net/netfilter/nf_flow_table_core.c        | 291 +++++++++++++++++++++-
  net/netfilter/nf_flow_table_inet.c        |   3 +
@@ -127,10 +141,10 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  net/xfrm/xfrm_policy.c                    | 127 +++++++++-
  net/xfrm/xfrm_state.c                     |  26 +-
  net/xfrm/xfrm_user.c                      |   3 +
- 27 files changed, 1357 insertions(+), 120 deletions(-)
+ 29 files changed, 1402 insertions(+), 123 deletions(-)
 
 diff --git a/drivers/net/bonding/bond_main.c b/drivers/net/bonding/bond_main.c
-index 9b46eabf2eba..36032d1e3a71 100644
+index 9b46eabf2ebaa..36032d1e3a712 100644
 --- a/drivers/net/bonding/bond_main.c
 +++ b/drivers/net/bonding/bond_main.c
 @@ -425,6 +425,18 @@ static int bond_vlan_rx_kill_vid(struct net_device *bond_dev,
@@ -358,7 +372,7 @@ index 9b46eabf2eba..36032d1e3a71 100644
  	rcu_read_unlock();
  }
 diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
-index ef48a433abcc..edd570b9fb7a 100644
+index ef48a433abcc1..edd570b9fb7af 100644
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
 @@ -1022,6 +1022,8 @@ struct netdev_bpf {
@@ -371,7 +385,7 @@ index ef48a433abcc..edd570b9fb7a 100644
  				     struct xfrm_state *x,
  				     struct netlink_ext_ack *extack);
 diff --git a/include/net/flow.h b/include/net/flow.h
-index ae9481c40063..67af93e8a4a4 100644
+index ae9481c400639..67af93e8a4a4d 100644
 --- a/include/net/flow.h
 +++ b/include/net/flow.h
 @@ -41,6 +41,8 @@ struct flowi_common {
@@ -384,7 +398,7 @@ index ae9481c40063..67af93e8a4a4 100644
  	kuid_t  flowic_uid;
  	__u32		flowic_multipath_hash;
 diff --git a/include/net/flow_offload.h b/include/net/flow_offload.h
-index 596ab9791e4d..b43a62ba6713 100644
+index 596ab9791e4d4..b43a62ba67139 100644
 --- a/include/net/flow_offload.h
 +++ b/include/net/flow_offload.h
 @@ -689,7 +689,54 @@ struct flow_cls_common_offload {
@@ -443,7 +457,7 @@ index 596ab9791e4d..b43a62ba6713 100644
  	enum flow_cls_command command;
  	bool use_act_stats;
 diff --git a/include/net/ip6_fib.h b/include/net/ip6_fib.h
-index 9f8b6814a96a..94ab5c45c8c6 100644
+index 9f8b6814a96a0..94ab5c45c8c62 100644
 --- a/include/net/ip6_fib.h
 +++ b/include/net/ip6_fib.h
 @@ -590,6 +590,7 @@ int fib6_tables_dump(struct net *net, struct notifier_block *nb,
@@ -454,8 +468,25 @@ index 9f8b6814a96a..94ab5c45c8c6 100644
  
  void fib6_metric_set(struct fib6_info *f6i, int metric, u32 val);
  static inline bool fib6_metric_locked(struct fib6_info *f6i, int metric)
+diff --git a/include/net/ip_fib.h b/include/net/ip_fib.h
+index 040eed88fc672..388ba0bc1a66f 100644
+--- a/include/net/ip_fib.h
++++ b/include/net/ip_fib.h
+@@ -239,6 +239,12 @@ struct fib_entry_notifier_info {
+ struct fib_nh_notifier_info {
+ 	struct fib_notifier_info info; /* must be first */
+ 	struct fib_nh *fib_nh;
++	/* FIB_EVENT_NH_ADD: lookups passed the nexthop over until now -- it
++	 * was dead, or its link down where its device ignores routes whose
++	 * link is down -- and take it from now on. Clear where the sync only
++	 * took off a link-down flag no lookup acted on.
++	 */
++	bool revived;
+ };
+ 
+ int call_fib4_notifier(struct notifier_block *nb,
 diff --git a/include/net/netevent.h b/include/net/netevent.h
-index 1be3757a8b7f..a98d45128798 100644
+index 1be3757a8b7f0..a98d45128798e 100644
 --- a/include/net/netevent.h
 +++ b/include/net/netevent.h
 @@ -2,6 +2,9 @@
@@ -519,7 +550,7 @@ index 1be3757a8b7f..a98d45128798 100644
  
  int register_netevent_notifier(struct notifier_block *nb);
 diff --git a/include/net/netfilter/nf_conntrack_acct.h b/include/net/netfilter/nf_conntrack_acct.h
-index a120685cac93..a6700a0cca06 100644
+index a120685cac932..a6700a0cca060 100644
 --- a/include/net/netfilter/nf_conntrack_acct.h
 +++ b/include/net/netfilter/nf_conntrack_acct.h
 @@ -65,8 +65,7 @@ static inline void nf_ct_set_acct(struct net *net, bool enable)
@@ -533,7 +564,7 @@ index a120685cac93..a6700a0cca06 100644
  static inline void nf_ct_acct_update(struct nf_conn *ct, u32 dir,
  				     unsigned int bytes)
 diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
-index 9778ef5e26c6..bd465ac646d5 100644
+index 9778ef5e26c66..bd465ac646d5a 100644
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
 @@ -64,6 +64,9 @@ struct nf_flowtable_type {
@@ -732,7 +763,7 @@ index 9778ef5e26c6..bd465ac646d5 100644
  			   struct flow_offload *flow);
  
 diff --git a/include/net/netns/xfrm.h b/include/net/netns/xfrm.h
-index 77d04c715e01..8501771fb327 100644
+index 77d04c715e019..8501771fb3275 100644
 --- a/include/net/netns/xfrm.h
 +++ b/include/net/netns/xfrm.h
 @@ -2,6 +2,7 @@
@@ -752,7 +783,7 @@ index 77d04c715e01..8501771fb327 100644
  	struct hlist_head	*policy_byidx;
  	unsigned int		policy_idx_hmask;
 diff --git a/include/net/xfrm.h b/include/net/xfrm.h
-index d9b7b96f5979..65bc3236ba65 100644
+index d9b7b96f59790..65bc3236ba65b 100644
 --- a/include/net/xfrm.h
 +++ b/include/net/xfrm.h
 @@ -12,6 +12,7 @@
@@ -932,7 +963,7 @@ index d9b7b96f5979..65bc3236ba65 100644
  }
  #else
 diff --git a/net/core/dev.c b/net/core/dev.c
-index 81066d80f364..c809584f591e 100644
+index f81c35b1e5132..4bc83181cafcc 100644
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
 @@ -775,7 +775,7 @@ int dev_fill_forward_path(const struct net_device *dev, const u8 *daddr,
@@ -944,8 +975,82 @@ index 81066d80f364..c809584f591e 100644
  
  		if (WARN_ON_ONCE(last_dev == ctx.dev))
  			return -1;
+diff --git a/net/ipv4/fib_semantics.c b/net/ipv4/fib_semantics.c
+index d194701fe0adf..7640deef2d2b5 100644
+--- a/net/ipv4/fib_semantics.c
++++ b/net/ipv4/fib_semantics.c
+@@ -1875,12 +1875,36 @@ int fib_sync_down_addr(struct net_device *dev, __be32 local)
+ 	return ret;
+ }
+ 
++/* Whether lookups pass the nexthop over: dead, or with its link down where
++ * its device ignores routes whose link is down (fib_lookup_good_nhc()). A
++ * multipath member is picked by the share the last rebalance gave it, which
++ * reads the setting as it was then: one left with none is passed over,
++ * whatever the setting says now, until the route is rebalanced.
++ */
++static bool fib_nh_passed_over(const struct fib_nh *nh)
++{
++	if (nh->fib_nh_flags & RTNH_F_DEAD ||
++	    (nh->fib_nh_flags & RTNH_F_LINKDOWN &&
++	     ip_ignore_linkdown(nh->fib_nh_dev)))
++		return true;
++#ifdef CONFIG_IP_ROUTE_MULTIPATH
++	return fib_info_num_path(nh->nh_parent) > 1 &&
++	       atomic_read(&nh->fib_nh_upper_bound) == -1;
++#else
++	return false;
++#endif
++}
++
++/* @revived, for FIB_EVENT_NH_ADD: whether lookups passed the nexthop over
++ * until the flags just taken off it (fib_nh_notifier_info).
++ */
+ static int call_fib_nh_notifiers(struct fib_nh *nh,
+-				 enum fib_event_type event_type)
++				 enum fib_event_type event_type, bool revived)
+ {
+ 	bool ignore_link_down = ip_ignore_linkdown(nh->fib_nh_dev);
+ 	struct fib_nh_notifier_info info = {
+ 		.fib_nh = nh,
++		.revived = revived,
+ 	};
+ 
+ 	switch (event_type) {
+@@ -1985,7 +2009,7 @@ int fib_sync_down_dev(struct net_device *dev, unsigned long event, bool force)
+ 					break;
+ 				}
+ 				call_fib_nh_notifiers(nexthop_nh,
+-						      FIB_EVENT_NH_DEL);
++						      FIB_EVENT_NH_DEL, false);
+ 				dead++;
+ 			}
+ #ifdef CONFIG_IP_ROUTE_MULTIPATH
+@@ -2131,6 +2155,8 @@ int fib_sync_up(struct net_device *dev, unsigned char nh_flags)
+ 		prev_fi = fi;
+ 		alive = 0;
+ 		change_nexthops(fi) {
++			bool revived;
++
+ 			if (!(nexthop_nh->fib_nh_flags & nh_flags)) {
+ 				alive++;
+ 				continue;
+@@ -2142,8 +2168,12 @@ int fib_sync_up(struct net_device *dev, unsigned char nh_flags)
+ 			    !__in_dev_get_rtnl(dev))
+ 				continue;
+ 			alive++;
++			/* A carrier back where the device does not ignore
++			 * link-down routes clears a flag no lookup read: tell
++			 * those who follow lookups so. */
++			revived = fib_nh_passed_over(nexthop_nh);
+ 			nexthop_nh->fib_nh_flags &= ~nh_flags;
+-			call_fib_nh_notifiers(nexthop_nh, FIB_EVENT_NH_ADD);
++			call_fib_nh_notifiers(nexthop_nh, FIB_EVENT_NH_ADD, revived);
+ 		} endfor_nexthops(fi)
+ 
+ 		if (alive > 0) {
 diff --git a/net/ipv4/fib_trie.c b/net/ipv4/fib_trie.c
-index ebf26aae32d5..6f5fd9c53618 100644
+index ebf26aae32d50..6f5fd9c536184 100644
 --- a/net/ipv4/fib_trie.c
 +++ b/net/ipv4/fib_trie.c
 @@ -71,9 +71,26 @@
@@ -1000,7 +1105,7 @@ index ebf26aae32d5..6f5fd9c53618 100644
  			alias_free_mem_rcu(fa);
  			found++;
 diff --git a/net/ipv4/route.c b/net/ipv4/route.c
-index ef1a3395be44..ef39e31e069d 100644
+index ef1a3395be44b..ef39e31e069d7 100644
 --- a/net/ipv4/route.c
 +++ b/net/ipv4/route.c
 @@ -2853,7 +2853,8 @@ struct rtable *ip_route_output_key_hash_rcu(struct net *net, struct flowi4 *fl4,
@@ -1014,7 +1119,7 @@ index ef1a3395be44..ef39e31e069d 100644
  			/* Apparently, routing tables are wrong. Assume,
  			 * that the destination is on link.
 diff --git a/net/ipv6/ip6_fib.c b/net/ipv6/ip6_fib.c
-index 0ec46c65ee0b..1a6c479643c6 100644
+index 5914d050252ba..35c0c5b0fe851 100644
 --- a/net/ipv6/ip6_fib.c
 +++ b/net/ipv6/ip6_fib.c
 @@ -32,6 +32,7 @@
@@ -1071,14 +1176,20 @@ index 0ec46c65ee0b..1a6c479643c6 100644
  }
  
 diff --git a/net/ipv6/route.c b/net/ipv6/route.c
-index 9ea43498a1b3..f4cc3bc64356 100644
+index f5917775009af..65cf597409694 100644
 --- a/net/ipv6/route.c
 +++ b/net/ipv6/route.c
-@@ -4911,9 +4911,15 @@ static int fib6_ifup(struct fib6_info *rt, void *p_arg)
+@@ -4868,9 +4868,21 @@ static int fib6_ifup(struct fib6_info *rt, void *p_arg)
  
  	if (rt != net->ipv6.fib6_null_entry && !rt->nh &&
  	    rt->fib6_nh->fib_nh_dev == arg->dev) {
-+		bool dead = rt6_is_dead(rt);
++		/* A multipath member is picked by the share the last
++		 * rebalance gave it, which read the setting as it was then:
++		 * one left with none is passed over, whatever the setting
++		 * says now, until the rebalance below. */
++		bool dead = rt6_is_dead(rt) ||
++			    (rt->fib6_nsiblings &&
++			     atomic_read(&rt->fib6_nh->fib_nh_upper_bound) == -1);
 +
  		rt->fib6_nh->fib_nh_flags &= ~arg->nh_flags;
  		fib6_update_sernum_upto_root(net, rt);
@@ -1090,7 +1201,7 @@ index 9ea43498a1b3..f4cc3bc64356 100644
  	}
  
  	return 0;
-@@ -4994,6 +5000,7 @@ static int fib6_ifdown(struct fib6_info *rt, void *p_arg)
+@@ -4951,6 +4963,7 @@ static int fib6_ifdown(struct fib6_info *rt, void *p_arg)
  	const struct arg_netdev_event *arg = p_arg;
  	const struct net_device *dev = arg->dev;
  	struct net *net = dev_net(dev);
@@ -1098,7 +1209,7 @@ index 9ea43498a1b3..f4cc3bc64356 100644
  
  	if (rt == net->ipv6.fib6_null_entry || rt->nh)
  		return 0;
-@@ -5018,14 +5025,23 @@ static int fib6_ifdown(struct fib6_info *rt, void *p_arg)
+@@ -4975,14 +4988,23 @@ static int fib6_ifdown(struct fib6_info *rt, void *p_arg)
  						   RTNH_F_LINKDOWN);
  			fib6_update_sernum(net, rt);
  			rt6_multipath_rebalance(rt);
@@ -1123,7 +1234,7 @@ index 9ea43498a1b3..f4cc3bc64356 100644
  	}
  
 diff --git a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.c
-index a102fe538617..c3eed43da920 100644
+index a102fe5386171..c3eed43da9200 100644
 --- a/net/netfilter/nf_conntrack_core.c
 +++ b/net/netfilter/nf_conntrack_core.c
 @@ -917,8 +917,7 @@ nf_conntrack_hash_check_insert(struct nf_conn *ct)
@@ -1137,7 +1248,7 @@ index a102fe538617..c3eed43da920 100644
  	struct nf_conn_acct *acct;
  
 diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
-index 100950d80e3a..ccd652fc383a 100644
+index 100950d80e3aa..ccd652fc383a0 100644
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
 @@ -9,14 +9,183 @@
@@ -1540,7 +1651,7 @@ index 100950d80e3a..ccd652fc383a 100644
  }
  EXPORT_SYMBOL_GPL(nf_flow_table_free);
 diff --git a/net/netfilter/nf_flow_table_inet.c b/net/netfilter/nf_flow_table_inet.c
-index b0f199171932..4bdcc4f33339 100644
+index b0f1991719324..4bdcc4f333391 100644
 --- a/net/netfilter/nf_flow_table_inet.c
 +++ b/net/netfilter/nf_flow_table_inet.c
 @@ -71,6 +71,7 @@ static struct nf_flowtable_type flowtable_inet = {
@@ -1568,7 +1679,7 @@ index b0f199171932..4bdcc4f33339 100644
  	.owner		= THIS_MODULE,
  };
 diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
-index aa22d8fd39fc..177e7ba36cb0 100644
+index aa22d8fd39fc1..177e7ba36cb05 100644
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
 @@ -13,6 +13,7 @@
@@ -1647,7 +1758,7 @@ index aa22d8fd39fc..177e7ba36cb0 100644
  	ret = nf_flow_offload_ipv6_forward(&ctx, flow_table, tuplehash, skb);
  	if (ret < 0)
 diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
-index 2af7d6469604..98b266f2f83e 100644
+index 2af7d64696044..98b266f2f83e3 100644
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
 @@ -12,6 +12,7 @@
@@ -1982,7 +2093,7 @@ index 2af7d6469604..98b266f2f83e 100644
  }
  
 diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
-index 7a3b795f8627..44084aea0f2b 100644
+index 7a3b795f86277..44084aea0f2b0 100644
 --- a/net/netfilter/nf_flow_table_path.c
 +++ b/net/netfilter/nf_flow_table_path.c
 @@ -45,11 +45,13 @@ static int nft_dev_fill_forward_path(const struct nf_flow_route *route,
@@ -2306,7 +2417,7 @@ index 7a3b795f8627..44084aea0f2b 100644
  	return 0;
  }
 diff --git a/net/netfilter/nf_tables_api.c b/net/netfilter/nf_tables_api.c
-index b727272ec026..0990884316ac 100644
+index b727272ec026c..0990884316ac8 100644
 --- a/net/netfilter/nf_tables_api.c
 +++ b/net/netfilter/nf_tables_api.c
 @@ -9063,6 +9063,39 @@ static int nft_register_flowtable_net_hooks(struct net *net,
@@ -2378,7 +2489,7 @@ index b727272ec026..0990884316ac 100644
  				nft_clear(net, nft_trans_flowtable(trans));
  				nf_tables_flowtable_notify(&ctx,
 diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
-index a787e2d45fc5..1372afab839a 100644
+index a787e2d45fc5c..1372afab839a6 100644
 --- a/net/netfilter/nft_flow_offload.c
 +++ b/net/netfilter/nft_flow_offload.c
 @@ -15,6 +15,7 @@
@@ -2481,7 +2592,7 @@ index a787e2d45fc5..1372afab839a 100644
  
  err_flow_add:
 diff --git a/net/xfrm/xfrm_device.c b/net/xfrm/xfrm_device.c
-index e7e7d6267f82..6f6fcca80041 100644
+index e7e7d6267f82e..6f6fcca800415 100644
 --- a/net/xfrm/xfrm_device.c
 +++ b/net/xfrm/xfrm_device.c
 @@ -267,6 +267,7 @@ int xfrm_dev_state_add(struct net *net, struct xfrm_state *x,
@@ -2602,7 +2713,7 @@ index e7e7d6267f82..6f6fcca80041 100644
  	return true;
  }
 diff --git a/net/xfrm/xfrm_policy.c b/net/xfrm/xfrm_policy.c
-index b737139b3fc6..9fc676f0d242 100644
+index b737139b3fc63..9fc676f0d2426 100644
 --- a/net/xfrm/xfrm_policy.c
 +++ b/net/xfrm/xfrm_policy.c
 @@ -34,6 +34,7 @@
@@ -2797,7 +2908,7 @@ index b737139b3fc6..9fc676f0d242 100644
  
  	if (!n)
 diff --git a/net/xfrm/xfrm_state.c b/net/xfrm/xfrm_state.c
-index 0aa2a2170c8e..6590dc442f76 100644
+index 0aa2a2170c8e0..6590dc442f76a 100644
 --- a/net/xfrm/xfrm_state.c
 +++ b/net/xfrm/xfrm_state.c
 @@ -654,6 +654,11 @@ static const struct xfrm_mode_cbs *xfrm_get_mode_cbs(u8 mode)
@@ -2870,7 +2981,7 @@ index 0aa2a2170c8e..6590dc442f76 100644
  				to_put = x;
  				x = NULL;
 diff --git a/net/xfrm/xfrm_user.c b/net/xfrm/xfrm_user.c
-index 9e37ab3ba217..7e7e8b9554ea 100644
+index 9e37ab3ba217b..7e7e8b9554ea1 100644
 --- a/net/xfrm/xfrm_user.c
 +++ b/net/xfrm/xfrm_user.c
 @@ -2497,6 +2497,7 @@ static int xfrm_set_default(struct sk_buff *skb, struct nlmsghdr *nlh,
