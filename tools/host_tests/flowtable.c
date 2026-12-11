@@ -359,7 +359,10 @@ struct net_device { int ifindex, refs; unsigned int mtu; int ip6_mtu; u8 dev_add
                     struct net_device *real_dev; u16 vlan_id; __be16 vlan_proto;
                     bool bridge, vlan_filtering, stp_blocked, mst; struct net_device *master;
                     u16 br_proto, pvid; struct br_vlan_entry br_vlans[BR_MAX_VLANS];
-                    unsigned br_nvlans; u16 vid_blocked; };
+                    unsigned br_nvlans; u16 vid_blocked;
+                    /* What its netdev hooks hold: the type of the op a case
+                     * registers at ingress, and whether one is at egress. */
+                    u8 nf_ingress_op; bool nf_egress_op; };
 #define netdev_priv(d) ((d)->priv)
 /* A device's IPv6 MTU starts as the device's own, as addrconf sets it; a case
  * that writes the sysctl sets ip6_mtu. Only the egress side is read: what a
@@ -1674,6 +1677,19 @@ static struct net_device *dev_get_by_index_rcu(struct net *net, int ifindex)
     return __dev_get_by_index(net, ifindex);
 }
 #define rcu_access_pointer(p) (p)
+/* A device's netdev hooks as cdx reads them (ask_flowtable_mc_hook.c, which
+ * mcast_bridge_filter.c runs): at ingress an nftables chain or a netfilter
+ * BPF program by the op's type, a flowtable's own not counted; at egress any
+ * op at all. */
+enum { NF_HOOK_OP_UNDEFINED, NF_HOOK_OP_NF_TABLES, NF_HOOK_OP_BPF, NF_HOOK_OP_FLOWTABLE };
+static inline bool ft_dev_nf_ingress_hooked(const struct net_device *dev)
+{
+    return dev->nf_ingress_op == NF_HOOK_OP_NF_TABLES || dev->nf_ingress_op == NF_HOOK_OP_BPF;
+}
+static inline bool ft_dev_nf_egress_hooked(const struct net_device *dev)
+{
+    return dev->nf_egress_op;
+}
 typedef int atomic_t;
 #define ATOMIC_INIT(n) (n)
 #define ATOMIC64_INIT(n) (n)
@@ -8987,6 +9003,284 @@ static void test_software_tc_loosened(void)
     xfrm_policies = false;
 }
 
+/* A netdev chain -- nftables, or a netfilter BPF program -- on a device
+ * Linux's own path for a direction crosses runs on every one of its frames in
+ * software and on none the classifier forwards, as tc does: an ingress one at
+ * a priority before the flowtable's hook, a rate limit dropping at -10, sees
+ * the direction before the fast path takes it, and an egress one sees what
+ * the fast path transmits. The sample publishes it beside tc's answer
+ * (FT_TC_NF_*), and admission, its pre-RTNL refusal, the recheck and the
+ * sibling scan count it whatever the direction is: no police the hardware
+ * applies stands in for a chain. */
+static void test_software_nf_chain(void)
+{
+    struct cdx_ft_binding wan = { .dev = &out, .entries = LIST_HEAD_INIT(wan.entries) };
+    struct cdx_ft_rule decoded, installed;
+    u64 refused, retired;
+
+    /* An ingress chain on the port a direction arrives on: refused before
+     * RTNL and by the walk, counted, however the direction crosses the
+     * port -- as itself, as a tunnel's outer packet, as ESP an SA then
+     * decrypts. */
+    for (unsigned kind = 0; kind < TC_ARRIVALS; kind++) {
+        tc_arrival(kind);
+        tc_only(&in, in.ifindex, FT_TC_NF_RX);
+        refused = ft_tc_refused;
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+        assert(ft_tc_refused == refused + 1);
+        if (kind != TC_DECRYPTED)
+            assert(ft_tc_offer_refused(&cls, binding.dev));
+    }
+    xfrm_policies = false;
+    ipsec_in_sa = 0;
+    /* An egress chain on the port it leaves by: refused alike. */
+    fixture();
+    tc_only(&out, out.ifindex, FT_TC_NF_TX);
+    assert(ft_tc_offer_refused(&cls, binding.dev));
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    /* And on a VLAN device it leaves through, which software sends by. */
+    egress_tag_fixture();
+    tc_only(&out_tag, out_tag.ifindex, FT_TC_NF_TX);
+    assert(ft_tc_offer_refused(&cls, binding.dev));
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    /* What the ingress port sends and what the egress port receives are the
+     * other direction's. */
+    fixture();
+    tc_only(&in, in.ifindex, FT_TC_NF_TX);
+    assert(!ft_tc_offer_refused(&cls, binding.dev));
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+    tc_only(&out, out.ifindex, FT_TC_NF_RX);
+    assert(!ft_tc_offer_refused(&cls, binding.dev));
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+
+    /* Admitted with nothing there; a chain added after: the recheck of the
+     * installed direction says so, which is what the sample's retire scan
+     * asks within the second, and the next offer retires the generation,
+     * counted as tc's. */
+    for (unsigned way = 0; way < 2; way++) {
+        fixture(); cls.command = FLOW_CLS_REPLACE;
+        tc_samples = 0;
+        assert(ft_parse(&binding, &cls, &installed, &next_hop) == 0);
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        assert(!ft_rule_tc_soft(&installed));
+        if (way)
+            tc_only(&out, out.ifindex, FT_TC_NF_TX);
+        else
+            tc_only(&in, in.ifindex, FT_TC_NF_RX);
+        assert(ft_rule_tc_soft(&installed));
+        retired = ft_tc_invalidations;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+        assert(handle.invalid && ft_tc_invalidations == retired + 1);
+        ft_retire_workfn(NULL);
+        assert(!ft_count && !ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+        /* The chain goes: the next offer is admitted. */
+        tc_samples = 0;
+        handle.invalid = false;
+        assert(!ft_rule_tc_soft(&installed));
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        assert(ft_remove(ft_find(&binding, cls.cookie)) == 0);
+        drop_dev_records();
+    }
+
+    /* A tunnel's strip, which nothing but a retirement offers again, kept
+     * out by an ingress chain on the WAN port below the tunnel while its
+     * insert went into hardware: once the chain goes, the sibling scan
+     * retires the insert, so the flow is offered again whole. */
+    sit_out_fixture();
+    cls.command = FLOW_CLS_REPLACE;
+    tc_only(&out, out.ifindex, FT_TC_NF_RX);
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+    strip_of_insert(&sit);
+    assert(ft_tc_offer_refused(&cls, wan.dev));
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &wan) == -EOPNOTSUPP);
+    assert(ft_count == 1 && !handle.invalid);
+    retired = ft_tc_invalidations;
+    tc_samples = 0;
+    loosen(&out, FT_TC_NF_RX);
+    assert(handle.invalid && ft_tc_invalidations == retired + 1);
+    ft_retire_workfn(NULL);
+    assert(!ft_count);
+    drop_dev_records();
+    assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+    tc_samples = 0;
+    tc_unknown = false;
+}
+
+/* A tunnel direction a netdev chain on its lower port and a VRF in init_net
+ * (test_tunnel_vrf()), or a receive handler there, both keep in software:
+ * each refusal and each retirement is counted once, by whichever asks first
+ * -- the pre-RTNL tc refusal before the walk; in the walk and the recheck,
+ * the VRF or the handler ahead of tc -- never by both, and either alone still
+ * keeps the direction out. */
+static void test_software_nf_chain_vrf(void)
+{
+    struct net_device vrf = { .ifindex = 40, .mtu = 65575 };
+    static int ipvlan;
+    struct cdx_ft_rule decoded;
+    u64 refused, links, retired;
+
+    /* Refused before RTNL as tc's, once; the walk, asked all the same,
+     * refuses it for the VRF and counts no tc refusal. */
+    sit_out_fixture();
+    cls.command = FLOW_CLS_REPLACE;
+    tc_only(&out, out.ifindex, FT_TC_NF_TX);
+    l3mdev_masters = 1;
+    refused = ft_tc_refused;
+    links = ft_link_invalidations;
+    assert(ft_tc_offer_refused(&cls, binding.dev));
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP && !ft_count);
+    assert(ft_tc_refused == refused + 1);
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    assert(ft_tc_refused == refused + 1 && ft_link_invalidations == links);
+    /* Either gone, the other keeps it out; both gone, it is admitted. */
+    l3mdev_masters = 0;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    assert(ft_tc_refused == refused + 2);
+    tc_only(&out, out.ifindex, 0);
+    l3mdev_masters = 1;
+    assert(!ft_tc_offer_refused(&cls, binding.dev));
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    assert(ft_tc_refused == refused + 2);
+    l3mdev_masters = 0;
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+
+    /* Installed, then both come at once: the worker's walk after a VRF
+     * registers, the next offer, or the counter pass retires it, counted
+     * once between the two causes, and nothing after counts it again. */
+    for (unsigned pass = 0; pass < 3; pass++) {
+        sit_out_fixture();
+        cls.command = FLOW_CLS_REPLACE;
+        tc_samples = 0;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        links = ft_link_invalidations;
+        retired = ft_tc_invalidations;
+        tc_only(&out, out.ifindex, FT_TC_NF_TX);
+        l3mdev_masters = 1;
+        if (pass == 0) {
+            l3mdev_master = &vrf;
+            device_event(&vrf, NETDEV_REGISTER, false);
+            l3mdev_master = NULL;
+        } else if (pass == 1) {
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+        } else {
+            cdx_ft_begin();
+            ft_stats_report(ft_find(&binding, cls.cookie));
+            cdx_ft_end();
+        }
+        ft_retire_workfn(NULL);
+        assert(handle.invalid && !ft_count);
+        assert(ft_link_invalidations + ft_tc_invalidations == links + retired + 1);
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+        l3mdev_masters = 0;
+    }
+
+    /* A receive handler on the port below the tunnel (test_tunnel_rx_handler())
+     * is asked ahead of tc the same way: refused before RTNL as tc's, or in
+     * the walk as the handler's, never both; installed, retired once. */
+    sit_out_fixture();
+    cls.command = FLOW_CLS_REPLACE;
+    tc_only(&out, out.ifindex, FT_TC_NF_TX);
+    out.rx_handler = &ipvlan;
+    refused = ft_tc_refused;
+    links = ft_rx_handler_refused;
+    assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP && !ft_count);
+    assert(ft_tc_refused == refused + 1 && ft_rx_handler_refused == links);
+    assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+    assert(ft_tc_refused == refused + 1 && ft_rx_handler_refused == links + 1);
+    out.rx_handler = NULL;
+    for (unsigned pass = 1; pass < 3; pass++) {
+        sit_out_fixture();
+        cls.command = FLOW_CLS_REPLACE;
+        tc_samples = 0;
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+        links = ft_link_invalidations;
+        retired = ft_tc_invalidations;
+        tc_only(&out, out.ifindex, FT_TC_NF_TX);
+        out.rx_handler = &ipvlan;
+        if (pass == 1) {
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+        } else {
+            cdx_ft_begin();
+            ft_stats_report(ft_find(&binding, cls.cookie));
+            cdx_ft_end();
+        }
+        ft_retire_workfn(NULL);
+        assert(handle.invalid && !ft_count);
+        assert(ft_link_invalidations + ft_tc_invalidations == links + retired + 1);
+        drop_dev_records();
+        assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+        out.rx_handler = NULL;
+    }
+    tc_samples = 0;
+    tc_unknown = false;
+}
+
+/* A netdev chain registered after the sample was taken: the sample says
+ * nothing of it until the worker's next pass, about a second on, nor while
+ * that pass cannot allocate its sample, the last one standing. Admission,
+ * its refusal before RTNL and the recheck read the device's hooks
+ * themselves, so a drop chain at ingress -10, or any egress hook, keeps the
+ * direction out at once; a flowtable's own ingress hook does not. */
+static void test_software_nf_chain_unsampled(void)
+{
+    struct cdx_ft_rule decoded;
+    u64 refused, retired;
+
+    /* Taken with no chain anywhere: nothing to say, or the last sample
+     * standing, which says something of the port but no chain. */
+    for (unsigned stale = 0; stale < 2; stale++) {
+        fixture();
+        cls.command = FLOW_CLS_REPLACE;
+        if (stale)
+            tc_only(&in, in.ifindex, 0);
+        else
+            tc_samples = 0;
+        tc_unknown = false;
+
+        in.nf_ingress_op = NF_HOOK_OP_FLOWTABLE;
+        assert(!ft_tc_offer_refused(&cls, binding.dev));
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == 0);
+        in.nf_ingress_op = NF_HOOK_OP_NF_TABLES;
+        refused = ft_tc_refused;
+        assert(ft_tc_offer_refused(&cls, binding.dev));
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+        assert(ft_tc_refused == refused + 1);
+        assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP && !ft_count);
+        assert(ft_tc_refused == refused + 2);
+        in.nf_ingress_op = NF_HOOK_OP_UNDEFINED;
+        out.nf_egress_op = true;
+        assert(ft_parse(&binding, &cls, &decoded, &next_hop) == -EOPNOTSUPP);
+        assert(ft_tc_refused == refused + 3);
+        out.nf_egress_op = false;
+
+        /* Installed with none; one registered after, at either hook: the
+         * next offer's recheck retires the generation, counted as tc's. */
+        for (unsigned way = 0; way < 2; way++) {
+            fixture();
+            cls.command = FLOW_CLS_REPLACE;
+            handle.invalid = false;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == 0 && ft_count == 1);
+            if (way)
+                out.nf_egress_op = true;
+            else
+                in.nf_ingress_op = NF_HOOK_OP_NF_TABLES;
+            retired = ft_tc_invalidations;
+            assert(ft_rule_callback(TC_SETUP_CLSFLOWER, &cls, &binding) == -EOPNOTSUPP);
+            assert(handle.invalid && ft_tc_invalidations == retired + 1);
+            ft_retire_workfn(NULL);
+            assert(!ft_count);
+            drop_dev_records();
+            assert(!ft_handle_refs && !ft_neighbour_refs && !allocated && !live_hw);
+            in.nf_ingress_op = NF_HOOK_OP_UNDEFINED;
+            out.nf_egress_op = false;
+        }
+    }
+    handle.invalid = false;
+    tc_samples = 0;
+    tc_unknown = false;
+}
+
 /* A filter the sample shows on the sibling's way in before an answer let go
  * of something and after it went nowhere, and retires nothing however often
  * answers come and go: the police the hardware applies to a plain UDP
@@ -14171,6 +14465,9 @@ int main(void)
     test_software_tc_arrival();
     test_software_tc_loosened();
     test_software_tc_loosened_keys();
+    test_software_nf_chain();
+    test_software_nf_chain_vrf();
+    test_software_nf_chain_unsampled();
     test_software_tc_refused_before_scan();
     test_software_tc_decrypted_refused_in_parse();
     test_software_tc_loosened_unchanged();

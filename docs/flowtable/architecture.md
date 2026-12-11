@@ -565,6 +565,31 @@ scan retires the generation or Linux deletes it; past those, the oldest of the
 256 goes first. While none is held, which is always where no such refusal is
 made, admission and deletion search nothing.
 
+A netdev chain counts the same as tc here. An nftables chain at a device's ingress
+hook ahead of the flowtable's (priority 0, `flowtable/src/render.c`) -- a rate
+limit dropping at -10, say -- or at its egress hook, or a netfilter BPF program
+at either, runs on every frame of a direction Linux carries and on none the
+classifier forwards. So each pass also asks every device what its netdev hooks
+hold, as the bridged and multicast learners ask of their ports, and publishes
+it beside tc's answer (`FT_TC_NF_RX`, `FT_TC_NF_TX`): at ingress an nftables
+chain or a BPF program, by type, so that the flowtable's own hook does not
+count (`ft_dev_nf_ingress_hooked()`); at egress, where no flowtable hooks, any
+entry at all (`ft_dev_nf_egress_hooked()`, as `cdx_wg_can_tx()` asks it).
+Admission, its refusal before RTNL (for the arriving port) and the recheck
+also read those hooks off the devices directly (`ft_nf_side()`), not only
+from the sample: the sample is retaken about once a second, and not at all
+while its allocation fails, so a chain registered since would otherwise go
+unseen meanwhile. The retire and sibling scans and the log go by the sample. An
+ingress chain keeps every direction arriving on the device in software,
+whatever its protocol: no hardware police replaces it. An egress chain keeps
+every direction leaving through the device there. A chain added under an
+installed direction retires it within a second, and every bridged pair through
+the device with it; once removed, the next offer is admitted. Both count as
+`tc_refused` and `tc_invalidations`, and the log says which device runs or no
+longer runs one. An ingress chain at a priority after the flowtable's is
+counted too, even though the software fast path takes the frames before it;
+priority is not checked.
+
 Three costs are accepted. The retire scan walks every installed direction with
 bottom halves off, but only after an answer tightened. The sibling scan holds
 the backend transaction across the directions through a device whose answer
@@ -796,6 +821,49 @@ turn, so the two lines can come as a pair for a VRF that never stood. It says
 once, naming the port, that a port outside init_net keeps its seal and steers
 in software, as the first frame is held for one, and again after a port has
 moved since.
+
+A steered tuple skips the exception policer (`CDX_EXPT_ETH_RATELIMIT`), and
+WireGuard checks a datagram's tag before anything else, so the check is the
+cost: anyone who sends from a peer's tuple on the port, with a receiver index
+they saw, had a full ChaCha20-Poly1305 tag check made per frame at port rate.
+Each datagram `wg_fastpath_open()` refuses once it found the keypair its
+receiver index names (`WG_FP_CONSUMED`: a forged tag, a replay, an inner
+packet it cannot take or whose source AllowedIPs refuses) now counts against
+the steer's queue, counted as `refused` in `/proc/cdx_wireguard`; an accepted
+datagram costs one extra flag read. Past 8192 in one second
+(`CDX_WG_STEER_REFUSED_BURST`, `cdx_wg_rx_refused()`), and at four times what
+the queue authenticated -- counted as WireGuard accepts each datagram, before
+any send can fail -- in that second or in the second before it, as the inline
+tick records it once a second (`cdx_wg_rx_rate()`), whichever is more, the
+queue drops what it still holds without asking WireGuard, and the tick,
+kicked at once, takes the steer's entry out and its queue down: the peer's
+tuple takes the policed miss path again. The tuple stays the slot's for ten
+seconds (`CDX_WG_STEER_QUARANTINE`), so the seal does not note it meanwhile,
+one log line says so, and the device counts it (`steers_quarantined`,
+cumulative; `steers_quarantined_now`). Then the tuple is let go, and the
+tunnel's own next sealed frame notes it for the worker to install as any
+other, on a fresh queue (A535). While a quarantine lasts it ignores the holds
+above and logs nothing about them; when it ends, a hold still standing keeps
+the tuple out, logged once as for any new tuple -- a VRF, or the port outside
+init_net, holds the seal too, so no sealed frame notes it until the last VRF
+goes or the port is back; a receive handler on the port, or a policy covering
+only inbound packets, does not, so the next one notes it and the worker holds
+it. A real tunnel almost never trips this: frames on a
+rekey's next or previous keypair are not opened here, so they are never
+counted, and what is left -- frames the network duplicated, or older than
+the replay window's 8128, or with a bad inner version or size -- stays under
+the burst even for a whole window's worth at once. To trip it, a forger has
+to send four times what the tunnel authenticated in the last second. A forger
+at port rate trips it within a few milliseconds; keeping it tripped costs
+about 25 ms of CPU per 10 s and, against a light tunnel, keeps the peer's
+traffic on the policed path while it goes on -- the trade for bounding the
+CPU a forger can take. With the default knobs what is counted is a
+contiguous, option-free, unfragmented, non-CE data message of 52 bytes or
+more on the current keypair. A forged frame with a CE mark, IP options, a
+fragment, a payload under 52 bytes, scatter/gather, or a non-current
+keypair's index -- and any frame a queue gives WireGuard's own receive
+(`wg_rx_raw=0`, or `2` with `wg_rx_spread=0` and one tunnel) -- is checked
+there, which tells cdx nothing, and is not counted (issue A535).
 
 No WireGuard queue is held active (`cdx_wg_fq_opts()`). A held queue is in no
 work queue while its portal holds an entry of it, and the portals' prioritized

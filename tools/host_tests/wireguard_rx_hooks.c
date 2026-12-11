@@ -38,6 +38,7 @@ typedef uint16_t __be16;
 #define xchg(p, v)		__atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
 typedef struct { int counter; } atomic_t;
 #define atomic_set(v, i)	__atomic_store_n(&(v)->counter, (i), __ATOMIC_RELAXED)
+#define atomic_read(v)		__atomic_load_n(&(v)->counter, __ATOMIC_RELAXED)
 #define rcu_access_pointer(p)	(p)
 #define EXPORT_SYMBOL_NS_GPL(sym, ns)
 #define time_before(a, b)	((long)((a) - (b)) < 0)
@@ -125,7 +126,13 @@ static void pr_info(const char *fmt, ...)
 	held_why = va_arg(ap, const char *);
 	va_end(ap);
 }
-static void pr_warn(const char *fmt, ...) { (void)fmt; }
+/* And the lines saying a steer was quarantined (A535). */
+static unsigned int quarantines_said;
+static void pr_warn(const char *fmt, ...)
+{
+	if (strstr(fmt, " quarantined: "))
+		quarantines_said++;
+}
 static void pr_warn_ratelimited(const char *fmt, ...) { warned++; }
 
 /* The control mutex: the transaction. */
@@ -204,6 +211,7 @@ static struct cdx_wg_dev {
 	u32 gen;
 	int rx_cpu;
 	unsigned long steers_reclaimed;
+	unsigned long steers_quarantined;
 } cdx_wg_devs[CDX_WG_DEVS];
 static bool cdx_wg_stopping;
 /* Whether a frame said its port has left init_net, until a table port
@@ -260,6 +268,10 @@ static bool owns(struct net_device *wg, __be32 local, __be16 lport, __be32 remot
 struct cdx_wg_ops { bool (*owns)(struct net_device *, __be32, __be16, __be32, __be16); };
 static const struct cdx_wg_ops bound = { .owns = owns };
 static const struct cdx_wg_ops __rcu *cdx_wg_ops = &bound;
+
+/* A steer queue's per-CPU counters, which /proc/cdx_wireguard sums: none
+ * here, where no frame is counted; the slots' states are what it shows. */
+#define cdx_wg_total(q, f)	((void)(q), 0UL)
 
 #include "wireguard_rx_hooks_production.inc"
 
@@ -493,6 +505,39 @@ static int rx_slot(void)
 		    cdx_wg_outer_same(&cdx_wg_outers[i].outer, &rx))
 			return (int)i;
 	return -1;
+}
+
+/* Whether a frame sealed for the peer may go past the router's hooks, as the
+ * seal asks before it notes the tuple (cdx_wg_may_send()): what a steer let
+ * go by a quarantine needs to come back. Asked only where a VRF or a port
+ * outside init_net answers it first: an answer for the header would be judged
+ * and kept. */
+static bool sendable(void)
+{
+	const struct cdx_wg_outer tx = {
+		.wg = &wg0, .port = &wan, .saddr = ROUTER, .daddr = peer_addr,
+		.sport = listen_port, .dport = peer_port,
+	};
+	unsigned long cookie = 0;
+	bool r;
+
+	in_softirq_now = true;
+	rcu_depth++;
+	r = cdx_wg_outer_may(&tx, &cookie);
+	rcu_depth--;
+	in_softirq_now = false;
+	return r;
+}
+
+/* What /proc/cdx_wireguard shows of wg0's steers: installed, held,
+ * quarantined now, each slot in one of them at most. */
+static bool shown(unsigned int steers, unsigned int held, unsigned int quarantined)
+{
+	struct cdx_wg_rx_stats st;
+
+	cdx_wg_steers_stats(&wg0, &st);
+	return st.steers == steers && st.held == held && st.quarantined == quarantined &&
+	       !st.failed;
 }
 
 int main(void)
@@ -1130,6 +1175,228 @@ int main(void)
 		wan.net = NULL;
 		tick();
 		assert(s->state == CDX_WG_STEER_INSTALLED && entries_live == 1 && s->rxq == q);
+		assert(frame(q));
+	}
+
+	/* A steer quarantined for a burst of refused datagrams (A535) under
+	 * a hold, or held while quarantined: nothing goes back in while either
+	 * stands, the quarantine's end included; each is said once as it comes,
+	 * and again only when what holds the tuple changes; and the device's
+	 * line counts the slot as one thing at a time. */
+	{
+		const unsigned int said = held_said, was_said = quarantines_said;
+		const unsigned long was_quarantined = cdx_wg_devs[0].steers_quarantined;
+		static int ipvlan_handler;
+		unsigned int was_installs, looked, foreign;
+		int covering;
+
+		/* A VRF made with the steer up: held, said once, the queue kept.
+		 * Its frames had tripped it as the hold landed: the next tick
+		 * quarantines it, the queue torn down, said once, and nothing
+		 * is said held over it. */
+		l3mdev_masters = 1;
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && s->rxq == q && held_said == said + 1);
+		assert(shown(0, 1, 0));
+		q->quarantined = true;
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && !s->rxq && !queues_live &&
+		       !entries_live);
+		assert(quarantines_said == was_said + 1 && held_said == said + 1);
+		assert(cdx_wg_devs[0].steers_quarantined == was_quarantined + 1 && shown(0, 0, 1));
+		/* Its time over with the VRF still there: the tuple is let go,
+		 * nothing installed or said, and no sealed frame notes it again,
+		 * as the seal is held off too. */
+		was_installs = installs;
+		jiffies = s->retry;
+		tick();
+		assert(s->state == CDX_WG_STEER_EMPTY && installs == was_installs);
+		assert(held_said == said + 1 && quarantines_said == was_said + 1 && shown(0, 0, 0));
+		assert(!sendable());
+		/* One sealed as the VRF came notes it all the same: the worker
+		 * holds it, said once for the VRF; the ticks say nothing more
+		 * and install nothing while it stands. */
+		sealed();
+		work();
+		assert(s->state == CDX_WG_STEER_HELD && !s->rxq && installs == was_installs);
+		assert(held_said == said + 2 && strstr(held_why, "VRF") && shown(0, 1, 0));
+		tick();
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 2 &&
+		       installs == was_installs);
+		/* The VRF gone: installed on a fresh queue, nothing counted on
+		 * it. */
+		l3mdev_masters = 0;
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && s->rxq && !s->rxq->quarantined);
+		assert(entries_live == 1 && queues_live == 1 && shown(1, 0, 0));
+		q = s->rxq;
+		assert(frame(q));
+
+		/* The same under a covering policy, which holds the peer's
+		 * packets but not the router's own sending, so the tunnel's next
+		 * sealed frame does note the tuple again: the worker holds it
+		 * once more, said once, and nothing goes in until the policy
+		 * goes. While quarantined, nothing is judged or looked up. */
+		covering = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_IN, .saddr = peer_addr, .transform = true });
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 3 &&
+		       strstr(held_why, "xfrm"));
+		q->quarantined = true;
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && !queues_live && shown(0, 0, 1));
+		assert(quarantines_said == was_said + 2 && held_said == said + 3);
+		looked = xfrm_model.lookups[XFRM_POLICY_IN];
+		was_installs = installs;
+		jiffies = s->retry - 1;
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED &&
+		       xfrm_model.lookups[XFRM_POLICY_IN] == looked);
+		jiffies = s->retry;
+		tick();
+		assert(s->state == CDX_WG_STEER_EMPTY && shown(0, 0, 0));
+		sealed();
+		work();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 4 &&
+		       strstr(held_why, "xfrm") && installs == was_installs && shown(0, 1, 0));
+		tick();
+		assert(held_said == said + 4 && installs == was_installs);
+		xfrm_model_del(covering);
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && !s->rxq->quarantined && shown(1, 0, 0));
+		q = s->rxq;
+
+		/* A VRF made while quarantined: the quarantine runs its time,
+		 * nothing said held and nothing looked up meanwhile; let go, the
+		 * tuple is held for the VRF once noted again. A covering policy
+		 * added under the VRF says nothing new, the VRF holding it first;
+		 * the VRF gone under the policy says so once, and once the
+		 * policy goes too the steer is back. */
+		was_installs = installs;
+		q->quarantined = true;
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && quarantines_said == was_said + 3);
+		l3mdev_masters = 1;
+		looked = xfrm_model.lookups[XFRM_POLICY_IN];
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && held_said == said + 4 &&
+		       xfrm_model.lookups[XFRM_POLICY_IN] == looked && shown(0, 0, 1));
+		jiffies = s->retry;
+		tick();
+		assert(s->state == CDX_WG_STEER_EMPTY && held_said == said + 4 && !sendable());
+		sealed();
+		work();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 5 &&
+		       strstr(held_why, "VRF"));
+		covering = xfrm_model_add((struct xfrm_model_policy){
+			.dir = XFRM_POLICY_IN, .saddr = peer_addr, .transform = true });
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 5);
+		l3mdev_masters = 0;
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 6 &&
+		       strstr(held_why, "xfrm"));
+		tick();
+		assert(held_said == said + 6 && installs == was_installs);
+		xfrm_model_del(covering);
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && shown(1, 0, 0));
+		assert(quarantines_said == was_said + 3 &&
+		       cdx_wg_devs[0].steers_quarantined == was_quarantined + 3);
+		q = s->rxq;
+		assert(frame(q));
+
+		/* A receive handler on the port -- an ipvlan's, in any mode --
+		 * which holds the steers but not the seal. Come while
+		 * quarantined: the quarantine runs its time, nothing said held;
+		 * the tunnel's next sealed frame notes the tuple, the worker
+		 * holds it for the handler, said once, and the ticks install
+		 * nothing while it stands. */
+		was_installs = installs;
+		q->quarantined = true;
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && quarantines_said == was_said + 4);
+		wan.rx_handler = &ipvlan_handler;
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && held_said == said + 6 &&
+		       shown(0, 0, 1));
+		jiffies = s->retry;
+		tick();
+		assert(s->state == CDX_WG_STEER_EMPTY && held_said == said + 6 && shown(0, 0, 0));
+		sealed();
+		work();
+		assert(s->state == CDX_WG_STEER_HELD && !s->rxq && held_said == said + 7 &&
+		       strstr(held_why, "receive handler") && shown(0, 1, 0));
+		tick();
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 7 &&
+		       installs == was_installs);
+		wan.rx_handler = NULL;
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && !s->rxq->quarantined && shown(1, 0, 0));
+		q = s->rxq;
+
+		/* Come with the steer up: held, said once, the queue kept; its
+		 * frames had tripped it as the hold landed, so the next tick
+		 * quarantines it, said once and nothing said held over it; let
+		 * go, the next sealed frame's tuple is held for the handler
+		 * again, said once, until it goes. */
+		was_installs = installs;
+		wan.rx_handler = &ipvlan_handler;
+		tick();
+		assert(s->state == CDX_WG_STEER_HELD && s->rxq == q && held_said == said + 8 &&
+		       strstr(held_why, "receive handler") && shown(0, 1, 0));
+		q->quarantined = true;
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && !queues_live && !entries_live);
+		assert(quarantines_said == was_said + 5 && held_said == said + 8 && shown(0, 0, 1));
+		jiffies = s->retry;
+		tick();
+		assert(s->state == CDX_WG_STEER_EMPTY && installs == was_installs);
+		sealed();
+		work();
+		assert(s->state == CDX_WG_STEER_HELD && held_said == said + 9 &&
+		       strstr(held_why, "receive handler") && installs == was_installs);
+		tick();
+		assert(held_said == said + 9 && installs == was_installs);
+		wan.rx_handler = NULL;
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && !s->rxq->quarantined && shown(1, 0, 0));
+		q = s->rxq;
+
+		/* The port moved out of init_net while quarantined, which holds
+		 * the seal as a VRF does: the quarantine runs its time, nothing
+		 * said held or looked up; let go, no sealed frame notes the tuple
+		 * while the port is away, and the port's line is said at most
+		 * once. One sealed as it moved is held for the namespace, said
+		 * once; moved back, the steer goes in on a fresh queue. */
+		was_installs = installs;
+		q->quarantined = true;
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && quarantines_said == was_said + 6);
+		foreign = foreign_said;
+		wan.net = &other_net;
+		looked = xfrm_model.lookups[XFRM_POLICY_IN];
+		tick();
+		assert(s->state == CDX_WG_STEER_QUARANTINED && held_said == said + 9 &&
+		       xfrm_model.lookups[XFRM_POLICY_IN] == looked && shown(0, 0, 1));
+		jiffies = s->retry;
+		tick();
+		assert(s->state == CDX_WG_STEER_EMPTY && held_said == said + 9 && shown(0, 0, 0));
+		assert(!sendable() && !sendable() && foreign_said - foreign <= 1);
+		sealed();
+		work();
+		assert(s->state == CDX_WG_STEER_HELD && !s->rxq && held_said == said + 10 &&
+		       strstr(held_why, "not in init_net") && installs == was_installs);
+		tick();
+		assert(held_said == said + 10 && installs == was_installs && shown(0, 1, 0));
+		wan.net = NULL;
+		tick();
+		assert(s->state == CDX_WG_STEER_INSTALLED && !s->rxq->quarantined && shown(1, 0, 0));
+		assert(quarantines_said == was_said + 6 &&
+		       cdx_wg_devs[0].steers_quarantined == was_quarantined + 6);
+		q = s->rxq;
 		assert(frame(q));
 	}
 	cdx_ft_begin();

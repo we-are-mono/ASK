@@ -287,7 +287,7 @@ struct dpaa_vwd_priv_s { struct dpa_priv_s *eth_priv; struct vwd_global_stats_s 
 
 /* A WireGuard steer queue, as far as its receive reads it. */
 struct cdx_wg_pc { unsigned long dropped, opened, to_stack, delivered; };
-struct cdx_wg_rxq { struct net_device *port; struct cdx_wg_pc *pc; };
+struct cdx_wg_rxq { struct net_device *port; struct cdx_wg_pc *pc; bool quarantined; };
 /* A steer queue's receive (cdx_wg_rxq_rx()), as far as a frame the port's
  * own receive is to run takes it (cdx_wg_rx_tc()): the frame's place in the
  * queue's order, and the paths it does not take. */

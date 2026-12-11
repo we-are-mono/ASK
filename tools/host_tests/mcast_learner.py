@@ -548,8 +548,8 @@ def test_a_bridge_filter_hook_keeps_bridged_multicast_in_software(tmp_path):
     (tmp_path / "mcast_bridge_filter.inc").write_text(
         function(source, "ft_bridge_hook_kinds") + function(source, "ft_bridge_hooked")
         + function(source, "ft_bridge_hooked_routed") + function(source, "ft_mc_bridge_filtered")
-        + function(source, "ft_mc_brnf_hooked")
-        + function(source, "ft_dev_nf_ingress_hooked"))
+        + function(source, "ft_mc_brnf_hooked") + function(source, "ft_nf_chains_run")
+        + function(source, "ft_dev_nf_ingress_hooked") + function(source, "ft_dev_nf_egress_hooked"))
     binary = tmp_path / "mcast_bridge_filter"
     run_process([
         os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
@@ -674,11 +674,17 @@ def test_tc_and_netdev_chains_keep_bridged_multicast_in_software():
         assert f"\nbool {name}(struct net_device *dev, bool ingress);" in header, name
         assert f"\nbool {name}(struct net_device *dev, bool ingress)\n{{" in probes, name
     # A flowtable's hook is not a chain: chains and BPF programs are asked
-    # for by type, which this kernel gives a flowtable none of.
-    hooked = function(source, "ft_dev_nf_ingress_hooked")
+    # for by type at ingress, which this kernel gives a flowtable none of.
+    # At egress, where no flowtable hooks, any entry counts, an untyped one
+    # included (A534).
+    hooked = function(source, "ft_nf_chains_run")
     for kind in ("NF_HOOK_OP_NF_TABLES", "NF_HOOK_OP_BPF"):
         assert f"ops[i]->hook_ops_type == {kind}" in hooked, kind
     assert "NF_HOOK_OP_UNDEFINED" not in hooked and "!=" not in hooked
+    assert "ft_nf_chains_run(rcu_dereference(dev->nf_hooks_ingress))" in \
+        function(source, "ft_dev_nf_ingress_hooked")
+    egress = function(source, "ft_dev_nf_egress_hooked")
+    assert "hooked = e && e->num_hook_entries;" in egress and "hook_ops_type" not in egress
     for name in ("ft_mc_installable", "ft_mc_discardable"):
         body = function(source, name)
         assert "!f->tc_soft" in body and "!f->nf_hooked" in body, name

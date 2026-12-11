@@ -90,10 +90,12 @@ static struct nf_hook_ops netdev_chain = { .hook_ops_type = NF_HOOK_OP_NF_TABLES
 static struct nf_hook_ops bpf_prog = { .hook_ops_type = NF_HOOK_OP_BPF };
 static struct nf_hook_ops flowtable = { .hook_ops_type = NF_HOOK_OP_UNDEFINED };
 
-/* A device's netdev ingress hook, as include/linux/netdevice.h has it. */
+/* A device's netdev hooks, as include/linux/netdevice.h has them. */
 #define CONFIG_NETFILTER_INGRESS 1
+#define CONFIG_NETFILTER_EGRESS 1
 struct net_device {
     struct nf_hook_entries *nf_hooks_ingress;
+    struct nf_hook_entries *nf_hooks_egress;
 };
 
 #include "mcast_bridge_filter.inc"
@@ -156,6 +158,27 @@ static void netdev_hooks(void)
     assert(ft_dev_nf_ingress_hooked(&bridge));
     on_device(&bridge, 0);
     assert(!ft_dev_nf_ingress_hooked(&bridge));
+
+    /* At egress, where no flowtable hooks, any entry counts -- a chain, a
+     * program, and one registered with no type at all -- and nothing the
+     * ingress hook has says anything of it. */
+    assert(!ft_dev_nf_egress_hooked(&bridge));
+    on_device(&bridge, 1, &netdev_chain);
+    assert(!ft_dev_nf_egress_hooked(&bridge));
+    on_device(&bridge, 0);
+    bridge.nf_hooks_egress = calloc(1, sizeof(*bridge.nf_hooks_egress) +
+                                       sizeof(bridge.nf_hooks_egress->hooks[0]) + sizeof(void *));
+    assert(bridge.nf_hooks_egress);
+    bridge.nf_hooks_egress->num_hook_entries = 1;
+    nf_hook_entries_get_hook_ops(bridge.nf_hooks_egress)[0] = &netdev_chain;
+    assert(ft_dev_nf_egress_hooked(&bridge) && !ft_dev_nf_ingress_hooked(&bridge));
+    nf_hook_entries_get_hook_ops(bridge.nf_hooks_egress)[0] = &bpf_prog;
+    assert(ft_dev_nf_egress_hooked(&bridge));
+    nf_hook_entries_get_hook_ops(bridge.nf_hooks_egress)[0] = &flowtable;
+    assert(ft_dev_nf_egress_hooked(&bridge));
+    bridge.nf_hooks_egress->num_hook_entries = 0;
+    assert(!ft_dev_nf_egress_hooked(&bridge));
+    free(bridge.nf_hooks_egress);
 }
 
 int main(void)

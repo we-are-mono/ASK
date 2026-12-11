@@ -7,7 +7,12 @@
  * software -- a shaper such as SQM's cake, a filter, a tcx or XDP program --
  * and only the hardware's own scheduler (`htb offload`) and the filters it
  * applies itself let one through (ft_dev_tc_soft()). The bridged unicast
- * learner asks the same of a pair's ports.
+ * learner asks the same of a pair's ports. A netdev chain is no different:
+ * nftables at a device's ingress hook ahead of the flowtable's -- a rate limit
+ * at priority -10, say -- or at its egress hook, or a netfilter BPF program
+ * there, runs on every frame of the direction in software and on none the
+ * classifier forwards. So each pass notes those too, beside tc's answer
+ * (FT_TC_NF_RX, FT_TC_NF_TX), and they keep out, retire and let in as tc does.
  *
  * Both decide inside the backend transaction, and tc cannot be asked there:
  * walking a filter block can run a classifier's destroy, which can drain a
@@ -64,6 +69,10 @@
 
 /* How often every device is asked again while anything could use it. */
 #define FT_TC_INTERVAL	HZ
+
+/* What a bridged pair meets: every filter tc runs each way, and a netdev
+ * chain at either hook. */
+#define FT_TC_PAIR	(FT_TC_TX | FT_TC_RX | FT_TC_NF_RX | FT_TC_NF_TX)
 
 /* One device with something to say. Named by its pointer, which a lookup
  * compares and never follows, and by its index, which a rule keeps for a
@@ -181,9 +190,10 @@ static u8 ft_tc_was(const struct ft_tc_sample *old, const struct net_device *dev
 	return 0;
 }
 
-/* What tc runs in software on one device. The routed answers on the way in can
- * only be narrower than the plain one, so they are asked only when it is yes.
- * Under RTNL, outside the transaction. */
+/* What tc runs in software on one device, and whether a netdev chain runs at
+ * either of its hooks. The routed answers on the way in can only be narrower
+ * than the plain one, so they are asked only when it is yes. Under RTNL,
+ * outside the transaction. */
 static u8 ft_tc_ask(struct net_device *dev)
 {
 	u8 soft = 0;
@@ -202,6 +212,10 @@ static u8 ft_tc_ask(struct net_device *dev)
 		if (soft & FT_TC_RX_L4)
 			soft |= FT_TC_RX_ESP;
 	}
+	if (ft_dev_nf_ingress_hooked(dev))
+		soft |= FT_TC_NF_RX;
+	if (ft_dev_nf_egress_hooked(dev))
+		soft |= FT_TC_NF_TX;
 	return soft;
 }
 
@@ -211,6 +225,14 @@ static void ft_tc_report(const struct net_device *dev, u8 was, u8 soft)
 {
 	const u8 rx = FT_TC_RX | FT_TC_RX_L4 | FT_TC_RX_ESP;
 
+	if ((was ^ soft) & FT_TC_NF_RX)
+		pr_info("cdx flowtable: %s %s a netdev chain on what it receives; flows Linux receives through it %s\n",
+			netdev_name(dev), soft & FT_TC_NF_RX ? "runs" : "no longer runs",
+			soft & FT_TC_NF_RX ? "stay in software" : "may be offloaded again");
+	if ((was ^ soft) & FT_TC_NF_TX)
+		pr_info("cdx flowtable: %s %s a netdev chain on what it sends; flows leaving through it %s\n",
+			netdev_name(dev), soft & FT_TC_NF_TX ? "runs" : "no longer runs",
+			soft & FT_TC_NF_TX ? "stay in software" : "may be offloaded again");
 	if ((was ^ soft) & FT_TC_TX)
 		pr_info("cdx flowtable: %s %s tc in software on what it sends; flows leaving through it %s\n",
 			netdev_name(dev), soft & FT_TC_TX ? "runs" : "no longer runs",
@@ -310,17 +332,17 @@ static void ft_tc_workfn(struct work_struct *work)
 			 * direction only the plain answer kept out, a tunnel's
 			 * strip among them. */
 			let_go |= !!(was & ~soft);
-			/* A bridged pair meets the plain answers alone. Every
-			 * pair through a device whose answer tightened is
-			 * retired and asked again, which asks every refusal
-			 * again too. One that only loosened keeps out nothing a
-			 * pair was admitted by, so none is retired -- each would
-			 * leave the hardware for nothing -- and only the pairs
-			 * refused lately, perhaps for what went, are asked
-			 * again (below). */
-			if (soft & ~was & (FT_TC_TX | FT_TC_RX))
+			/* A bridged pair meets the plain answers and the
+			 * netdev chains alone. Every pair through a device
+			 * whose answer tightened is retired and asked again,
+			 * which asks every refusal again too. One that only
+			 * loosened keeps out nothing a pair was admitted by, so
+			 * none is retired -- each would leave the hardware for
+			 * nothing -- and only the pairs refused lately, perhaps
+			 * for what went, are asked again (below). */
+			if (soft & ~was & FT_TC_PAIR)
 				ft_l2_dev_changed(dev);
-			else if (was & ~soft & (FT_TC_TX | FT_TC_RX))
+			else if (was & ~soft & FT_TC_PAIR)
 				looser = true;
 		}
 		/* RTNL held since the count: the same devices, no more. */

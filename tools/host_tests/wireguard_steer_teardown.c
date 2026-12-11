@@ -198,6 +198,8 @@ static void synchronize_rcu(void);
 static void synchronize_rcu_expedited(void);
 static u64 now_ns;
 static u64 ktime_get_ns(void) { return now_ns; }
+/* What a queue's window of refused datagrams starts at (cdx_wg_rxq_create()). */
+static unsigned long jiffies;
 /* The CPUs: which runs the code now, with what masked. */
 static int current_cpu;
 static bool irqs_off[NCPU];

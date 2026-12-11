@@ -54,7 +54,8 @@ STEER_FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_find_gone", "cdx_w
                    "cdx_wg_steer_unlink", "cdx_wg_steer_take", "cdx_wg_steer_clear",
                    "cdx_wg_steer_hold", "cdx_wg_steer_install",
                    "cdx_wg_steer_backoff", "cdx_wg_steer_owned", "cdx_wg_steer_hooks",
-                   "cdx_wg_steer_failed", "cdx_wg_steer_say_held", "cdx_wg_steer_late", "cdx_wg_steer_kick",
+                   "cdx_wg_steer_failed", "cdx_wg_steer_say_held", "cdx_wg_steer_quarantine",
+                   "cdx_wg_steer_late", "cdx_wg_steer_kick",
                    "cdx_wg_steer_tick_fn", "cdx_wg_steer_work_fn", "cdx_wg_steers_take")
 
 
@@ -95,14 +96,19 @@ def test_steers_stand_only_past_hooks_that_let_the_peer_through(tmp_path):
     steers = re.search(r"^enum \{\n\tCDX_WG_STEER_EMPTY,.*?^\} cdx_wg_steers\[CDX_WG_STEERS\];\n",
                        source, re.M | re.S)
     assert steers, "the steer slots"
-    defines = "".join(re.findall(r"^#define CDX_WG_STEER_(?:RETRY_MAX|TICK)\s.*\n", source, re.M))
-    assert defines.count("#define") == 2, defines
+    defines = "".join(re.findall(
+        r"^#define CDX_WG_STEER_(?:RETRY_MAX|TICK|REFUSED_WINDOW|QUARANTINE)\s.*\n", source, re.M))
+    assert defines.count("#define") == 4, defines
+    # What /proc/cdx_wireguard shows of a device's steers, as cdx sums it.
+    stats = re.search(r"^struct cdx_wg_rx_stats \{\n.*?^\};\n", source, re.M | re.S)
+    assert stats, "the steers' statistics"
     (tmp_path / "wireguard_rx_hooks_types.inc").write_text(_tx() + declared.group())
     (tmp_path / "wireguard_rx_hooks_production.inc").write_text(
         slots.group() + answers.group()
         + "".join(function(source, name) for name in OUTER_FUNCTIONS)
         + steers.group() + defines
-        + "".join(function(source, name) for name in STEER_FUNCTIONS))
+        + "".join(function(source, name) for name in STEER_FUNCTIONS)
+        + stats.group() + function(source, "cdx_wg_steers_stats"))
     binary = tmp_path / "wireguard_rx_hooks"
     run_process([
         os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
