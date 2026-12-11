@@ -138,15 +138,33 @@ bool ft_dev_tc_soft_routed(struct net_device *dev, unsigned int reach)
     assert(reach == CDX_POLICE_L4 || reach == CDX_POLICE_ESP);
     return dev->answer & (reach == CDX_POLICE_L4 ? FT_TC_RX_L4 : FT_TC_RX_ESP);
 }
+/* A netdev chain at the device's own ingress or egress hook, by the type test
+ * ask_flowtable_mc_hook.c makes (mcast_bridge_filter.c runs it): asked under
+ * RTNL like the rest. */
+bool ft_dev_nf_ingress_hooked(const struct net_device *dev);
+bool ft_dev_nf_egress_hooked(const struct net_device *dev);
+bool ft_dev_nf_ingress_hooked(const struct net_device *dev)
+{
+    walked();
+    return dev->answer & FT_TC_NF_RX;
+}
+bool ft_dev_nf_egress_hooked(const struct net_device *dev)
+{
+    walked();
+    return dev->answer & FT_TC_NF_TX;
+}
 
-/* Installed directions, each leaving by one device, which the sample keeps
- * out while that device runs tc on what it sends. */
+/* Installed directions, each arriving by one device and leaving by another,
+ * which the sample keeps out while the one they leave by runs tc or a netdev
+ * chain on what it sends, or a chain runs on what the one they arrive by
+ * receives -- as far as the sample's retire scan needs a recheck: the real
+ * one, and every tc answer it weighs, is flowtable.c's to prove. */
 struct list_head { struct list_head *next, *prev; };
 #define list_for_each_entry(pos, head, member) \
     for (pos = container_of((head)->next, __typeof__(*pos), member); \
          &pos->member != (head); \
          pos = container_of(pos->member.next, __typeof__(*pos), member))
-struct cdx_ft_rule { const struct net_device *out; };
+struct cdx_ft_rule { const struct net_device *out, *in; };
 /* What a direction is in the hardware on behalf of, as far as the sample sees
  * one: something a retirement marks. The flowtable's own, over the flow's
  * handle, is flowtable.c's to prove. */
@@ -162,7 +180,8 @@ u8 ft_tc_dev_bits(const struct net_device *dev);
 bool ft_rule_tc_soft(const struct cdx_ft_rule *rule);
 bool ft_rule_tc_soft(const struct cdx_ft_rule *rule)
 {
-    return ft_tc_dev_bits(rule->out) & FT_TC_TX;
+    return (ft_tc_dev_bits(rule->out) & (FT_TC_TX | FT_TC_NF_TX)) ||
+           (ft_tc_dev_bits(rule->in) & FT_TC_NF_RX);
 }
 static void ft_owner_invalidate(struct ft_owner *owner, atomic64_t *counter)
 {
@@ -325,8 +344,8 @@ static unsigned now_of(const struct net_device *dev)
 /* ---- cases ---------------------------------------------------------------- */
 
 static struct ft_owner up_owner, down_owner;
-static struct cdx_ft_entry upload = { .rule = { &wan }, .owner = &up_owner },
-                           download = { .rule = { &lan }, .owner = &down_owner };
+static struct cdx_ft_entry upload = { .rule = { &wan, &lan }, .owner = &up_owner },
+                           download = { .rule = { &lan, &wan }, .owner = &down_owner };
 
 static void install(struct cdx_ft_entry *e)
 {
@@ -475,6 +494,50 @@ int main(void)
     assert(changed(&lan) && devs_changed == 1 && !refusal_resets);
     assert(noted(&lan) == CDX_WG_TC_RX);
     assert(loosened == 1 && was_of(&lan) == tx && now_of(&lan) == rx && only_let_go(&lan));
+
+    /* A netdev chain on the WAN port's ingress -- a rate limit dropping at
+     * priority -10, ahead of the flowtable's hook -- with no tc anywhere:
+     * published beside tc's answer, by pointer and by index, said in the
+     * log, and a tighter answer. The download, which arrives by the port, is
+     * retired by the same pass and counted; the upload is not. cdx's
+     * WireGuard fast path, which asks the port's chains itself, is told
+     * nothing new. Every bridged pair through the port is retired within
+     * the same pass, as for tc: a pair meets the chain too. */
+    wan.answer = lan.answer = 0;
+    pass();
+    up_owner.invalid = down_owner.invalid = false;
+    wan.answer = FT_TC_NF_RX;
+    retired = ft_tc_invalidations;
+    pass();
+    assert(ft_tc_any() && ft_tc_dev_bits(&wan) == FT_TC_NF_RX &&
+           ft_tc_index_bits(wan.ifindex) == FT_TC_NF_RX);
+    assert(down_owner.invalid && !up_owner.invalid && ft_tc_invalidations == retired + 1);
+    assert(reports && strstr(report, "eth4") && strstr(report, "netdev chain"));
+    assert(!loosened && changed(&wan) && devs_changed == 1 && !noted(&wan));
+    /* The chain goes: nothing is retired, the sibling scan is asked for
+     * what it let go of, and the pairs refused lately are asked again; the
+     * next offer of the download comes in. */
+    down_owner.invalid = false;
+    wan.answer = 0;
+    pass();
+    assert(!up_owner.invalid && !down_owner.invalid && ft_tc_invalidations == retired + 1);
+    assert(!ft_tc_dev_bits(&wan) && reports && strstr(report, "no longer"));
+    assert(loosened == 1 && was_of(&wan) == FT_TC_NF_RX && !now_of(&wan) && only_let_go(&wan));
+    assert(!devs_changed && refusal_resets == 1);
+    /* One at the port's egress: the upload, which leaves by it. */
+    wan.answer = FT_TC_NF_TX;
+    pass();
+    assert(up_owner.invalid && !down_owner.invalid && ft_tc_invalidations == retired + 2);
+    assert(ft_tc_dev_bits(&wan) == FT_TC_NF_TX && reports && strstr(report, "netdev chain"));
+    assert(!loosened && changed(&wan) && devs_changed == 1 && !noted(&wan));
+    up_owner.invalid = false;
+    wan.answer = 0;
+    pass();
+    assert(loosened == 1 && was_of(&wan) == FT_TC_NF_TX && only_let_go(&wan));
+    /* Back to where the cases below start. */
+    wan.answer = rx | l4 | esp;
+    lan.answer = rx;
+    pass();
 
     /* No memory for a new sample: the last answer stands for admission, and
      * the next pass asks again. cdx, which decides every frame by it and is

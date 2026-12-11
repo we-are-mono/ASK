@@ -158,10 +158,13 @@ def test_tc_sample_worker(tmp_path):
     and asks the refusals again, and one only routed directions meet does
     neither -- and cdx's WireGuard fast path, which is told every device's
     answer each pass, keeps the sampling going while a WireGuard device is
-    registered, and is told to forget it with the sample (A462)."""
+    registered, and is told to forget it with the sample (A462). A netdev
+    chain on a device is published beside tc's answer, and retires and lets
+    in as a filter does, but is no news to the WireGuard fast path, which asks
+    the port's chains itself (A534)."""
     header = (ROOT / "cdx/ask_flowtable_internal.h").read_text()
-    bits = re.findall(r"^#define FT_TC_(?:TX|RX\w*)\s.*$", header, re.MULTILINE)
-    assert len(bits) == 4, bits
+    bits = re.findall(r"^#define FT_TC_(?:NF_)?(?:TX|RX\w*)\s.*$", header, re.MULTILINE)
+    assert len(bits) == 6, bits
     police = re.findall(r"^#define CDX_POLICE_\w+\s.*$",
                         (ROOT / "cdx/cdx_police.h").read_text(), re.MULTILINE)
     assert len(police) == 2, police

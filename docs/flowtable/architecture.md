@@ -565,6 +565,31 @@ scan retires the generation or Linux deletes it; past those, the oldest of the
 256 goes first. While none is held, which is always where no such refusal is
 made, admission and deletion search nothing.
 
+A netdev chain counts the same as tc here. An nftables chain at a device's ingress
+hook ahead of the flowtable's (priority 0, `flowtable/src/render.c`) -- a rate
+limit dropping at -10, say -- or at its egress hook, or a netfilter BPF program
+at either, runs on every frame of a direction Linux carries and on none the
+classifier forwards. So each pass also asks every device what its netdev hooks
+hold, as the bridged and multicast learners ask of their ports, and publishes
+it beside tc's answer (`FT_TC_NF_RX`, `FT_TC_NF_TX`): at ingress an nftables
+chain or a BPF program, by type, so that the flowtable's own hook does not
+count (`ft_dev_nf_ingress_hooked()`); at egress, where no flowtable hooks, any
+entry at all (`ft_dev_nf_egress_hooked()`, as `cdx_wg_can_tx()` asks it).
+Admission, its refusal before RTNL (for the arriving port) and the recheck
+also read those hooks off the devices directly (`ft_nf_side()`), not only
+from the sample: the sample is retaken about once a second, and not at all
+while its allocation fails, so a chain registered since would otherwise go
+unseen meanwhile. The retire and sibling scans and the log go by the sample. An
+ingress chain keeps every direction arriving on the device in software,
+whatever its protocol: no hardware police replaces it. An egress chain keeps
+every direction leaving through the device there. A chain added under an
+installed direction retires it within a second, and every bridged pair through
+the device with it; once removed, the next offer is admitted. Both count as
+`tc_refused` and `tc_invalidations`, and the log says which device runs or no
+longer runs one. An ingress chain at a priority after the flowtable's is
+counted too, even though the software fast path takes the frames before it;
+priority is not checked.
+
 Three costs are accepted. The retire scan walks every installed direction with
 bottom halves off, but only after an answer tightened. The sibling scan holds
 the backend transaction across the directions through a device whose answer

@@ -2407,23 +2407,24 @@ static bool ft_software_reoffers(const struct flow_cls_offload *cls)
  * profile does not; tc meters the inner packet once more, when decapsulation
  * hands it back to the port, which the hardware does not repeat
  * (docs/flowtable/architecture.md, "What remains"). Any other crosses it as itself: both apply to TCP and
- * UDP, the rate limiter to ESP, neither to anything else. Admission, its
- * pre-RTNL refusal and the recheck all ask this. */
+ * UDP, the rate limiter to ESP, neither to anything else. A netdev chain at
+ * the ingress hook counts against every direction: no police stands in for
+ * it. Admission, its pre-RTNL refusal and the recheck all ask this. */
 static u8 ft_tc_rx_bit(bool tunnel_in, bool decrypted, u8 proto)
 {
+	u8 tc;
+
 	if (tunnel_in)
-		return FT_TC_RX;
-	if (decrypted)
-		return FT_TC_RX_ESP;
-	switch (proto) {
-	case IPPROTO_TCP:
-	case IPPROTO_UDP:
-		return FT_TC_RX_L4;
-	case IPPROTO_ESP:
-		return FT_TC_RX_ESP;
-	default:
-		return FT_TC_RX;
-	}
+		tc = FT_TC_RX;
+	else if (decrypted)
+		tc = FT_TC_RX_ESP;
+	else if (proto == IPPROTO_TCP || proto == IPPROTO_UDP)
+		tc = FT_TC_RX_L4;
+	else if (proto == IPPROTO_ESP)
+		tc = FT_TC_RX_ESP;
+	else
+		tc = FT_TC_RX;
+	return tc | FT_TC_NF_RX;
 }
 
 /* What sample @s says of one side's devices, together. */
@@ -2446,6 +2447,41 @@ static u8 ft_tc_side(const struct ft_tc_sample *s, const struct net_device *port
 	return soft;
 }
 
+/* Whether a netdev chain runs at `dev`'s hooks now, read off the device
+ * rather than the sample: the sample is retaken about once a second, and not
+ * at all while its allocation fails, so a chain registered since would go
+ * unseen meanwhile. Under RCU. */
+static u8 ft_nf_dev_bits(const struct net_device *dev)
+{
+	if (!dev)
+		return 0;
+	return (ft_dev_nf_ingress_hooked(dev) ? FT_TC_NF_RX : 0) |
+	       (ft_dev_nf_egress_hooked(dev) ? FT_TC_NF_TX : 0);
+}
+
+/* The same by index, for a device a rule names only that way. Under RCU. */
+static u8 ft_nf_index_bits(int ifindex)
+{
+	return ifindex ? ft_nf_dev_bits(dev_get_by_index_rcu(&init_net, ifindex)) : 0;
+}
+
+/* What the netdev hooks of ft_tc_side()'s devices hold now, together. */
+static u8 ft_nf_side(const struct net_device *port, const struct net_device *logical,
+		     const struct net_device *bridge, const struct cdx_ft_vlan *vlan, u8 vlans,
+		     const struct cdx_ft_session *session, const struct cdx_ft_tunnel *tunnel)
+{
+	u8 soft = ft_nf_dev_bits(port) | ft_nf_dev_bits(logical) | ft_nf_dev_bits(bridge);
+	u8 i;
+
+	for (i = 0; i < vlans; i++)
+		soft |= ft_nf_index_bits(vlan[i].ifindex);
+	if (session->present)
+		soft |= ft_nf_index_bits(session->lower_ifindex);
+	if (tunnel->present)
+		soft |= ft_nf_index_bits(tunnel->ifindex) | ft_nf_index_bits(tunnel->lower_ifindex);
+	return soft;
+}
+
 /* Whether tc runs something in software on what Linux's own path for this
  * direction would cross, as the last sample found it and as that path is now:
  * the port alone on the way in while the fast path carries the direction,
@@ -2457,26 +2493,32 @@ static u8 ft_tc_side(const struct ft_tc_sample *s, const struct net_device *port
  * recheck will find it, the SA that decrypts the direction included. A
  * translated direction never meets the fast path: the translator takes its
  * packets at a hook of its own, behind every device of the receive stack, so
- * the whole stack counts on the way in. */
+ * the whole stack counts on the way in. A netdev chain is read off the same
+ * devices as well (ft_nf_side()), so one registered since the sample counts
+ * at once. The devices a rule names by pointer are the entry's, or held
+ * under RTNL at admission. */
 bool ft_rule_tc_soft(const struct cdx_ft_rule *rule)
 {
 	const struct ft_tc_sample *s;
 	bool soft;
-	u8 in;
+	u8 in, out;
 
-	if (!ft_tc_any())
-		return false;
 	/* One sample for the whole question. */
 	rcu_read_lock();
 	s = ft_tc_now();
 	if (!rule->xlat_family && ft_fast_path(rule->in_tunnel.present, rule->in_sa_handle))
-		in = ft_tc_sample_bits(s, rule->in, 0);
+		in = ft_tc_sample_bits(s, rule->in, 0) | ft_nf_dev_bits(rule->in);
 	else
 		in = ft_tc_side(s, rule->in, rule->in_logical, rule->in_bridge, rule->in_vlan,
+				rule->in_vlans, &rule->in_session, &rule->in_tunnel) |
+		     ft_nf_side(rule->in, rule->in_logical, rule->in_bridge, rule->in_vlan,
 				rule->in_vlans, &rule->in_session, &rule->in_tunnel);
+	out = ft_tc_side(s, rule->out, rule->out_logical, rule->out_bridge, rule->out_vlan,
+			 rule->out_vlans, &rule->out_session, &rule->out_tunnel) |
+	      ft_nf_side(rule->out, rule->out_logical, rule->out_bridge, rule->out_vlan,
+			 rule->out_vlans, &rule->out_session, &rule->out_tunnel);
 	soft = (in & ft_tc_rx_bit(rule->in_tunnel.present, rule->in_sa_handle, rule->proto)) ||
-	       (ft_tc_side(s, rule->out, rule->out_logical, rule->out_bridge, rule->out_vlan,
-			   rule->out_vlans, &rule->out_session, &rule->out_tunnel) & FT_TC_TX);
+	       (out & (FT_TC_TX | FT_TC_NF_TX));
 	rcu_read_unlock();
 	return soft;
 }
@@ -2495,7 +2537,10 @@ bool ft_rule_tc_soft(const struct cdx_ft_rule *rule)
  * and software offering the direction again every second while it carries
  * traffic does not take RTNL each time to hear it. A protocol the offer does
  * not name exactly is judged with every filter counted, which only the walk
- * could narrow -- and the decoder refuses such an offer anyway. */
+ * could narrow -- and the decoder refuses such an offer anyway. A netdev
+ * chain at the port's ingress hook is read off the port itself, as it is now:
+ * it counts against every direction arriving there, and the sample may not
+ * have seen it yet. */
 static bool ft_tc_offer_refused(const struct flow_cls_offload *cls, const struct net_device *port)
 {
 	struct flow_rule *rule = cls->rule;
@@ -2503,9 +2548,16 @@ static bool ft_tc_offer_refused(const struct flow_cls_offload *cls, const struct
 	struct flow_match_basic basic;
 	bool fast = ft_software_reoffers(cls);
 	bool tunnel_in = cls->nf_tunnel_reverse && cls->nf_tunnel_reverse->lower_ifindex;
-	u8 rx = FT_TC_RX, in, out = 0;
+	u8 rx = FT_TC_RX | FT_TC_NF_RX, in, out = 0;
 
-	if (!rule || !cls->nf_dst || !cls->nf_dst_reverse || !ft_tc_any())
+	if (!rule || !cls->nf_dst || !cls->nf_dst_reverse)
+		return false;
+	if (ft_dev_nf_ingress_hooked(port)) {
+		ask_dbg(ASK_DBG_DEVICE, "netdev chain at %s's ingress before RTNL\n",
+			netdev_name(port));
+		return true;
+	}
+	if (!ft_tc_any())
 		return false;
 	if (rule->match.dissector->used_keys & BIT_ULL(FLOW_DISSECTOR_KEY_BASIC)) {
 		flow_rule_match_basic(rule, &basic);
@@ -2533,7 +2585,7 @@ static bool ft_tc_offer_refused(const struct flow_cls_offload *cls, const struct
 		out |= ft_tc_index_bits(cls->nf_session->lower_ifindex);
 	if (cls->nf_tunnel)
 		out |= ft_tc_index_bits(cls->nf_tunnel->lower_ifindex);
-	if (!(in & rx) && !(out & FT_TC_TX))
+	if (!(in & rx) && !(out & (FT_TC_TX | FT_TC_NF_TX)))
 		return false;
 	ask_dbg(ASK_DBG_DEVICE, "tc in software on the path (in %#x out %#x) before RTNL\n",
 		in, out);
@@ -3333,7 +3385,7 @@ static u8 ft_tc_sibling_rx(const struct cdx_ft_rule *rule)
 static bool ft_tc_sibling_kept(const struct cdx_ft_rule *rule, u8 in, u8 out)
 {
 	return (in & ft_tc_rx_bit(rule->out_tunnel.present, false, rule->proto)) ||
-	       (out & FT_TC_TX);
+	       (out & (FT_TC_TX | FT_TC_NF_TX));
 }
 
 /* Whether the entry's sibling is in the hardware for the same generation: the
@@ -3404,7 +3456,8 @@ static bool ft_tc_sibling_let_in(const struct cdx_ft_entry *entry,
 		return false;
 	ft_tc_sibling_sides(was, rule, &in_was, &out_was);
 	ft_tc_sibling_sides(now, rule, &in_now, &out_now);
-	if (!(in_was & ~in_now & ft_tc_sibling_rx(rule)) && !(out_was & ~out_now & FT_TC_TX))
+	if (!(in_was & ~in_now & ft_tc_sibling_rx(rule)) &&
+	    !(out_was & ~out_now & (FT_TC_TX | FT_TC_NF_TX)))
 		return false;
 	return !ft_tc_sibling_kept(rule, in_now, out_now) && !ft_sibling_installed(entry);
 }
