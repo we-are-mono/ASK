@@ -610,8 +610,15 @@ devices and mark known, length, payload and ECN bits not -- as later packets
 of the outer conntrack entry, which is looked up: none, one its first packet
 translated (a masquerade that chose another address or port), one with a
 helper, or a netfilter BPF program at either hook keep the offload off
-(`ask_flowtable_outer.c`, A472). Counters and log rules are not effects, as
-for the multicast walk. Only what is typed at those hooks is read --
+(`ask_flowtable_outer.c`, A472). A rule that reports the packets -- nftables'
+`log` or `meta nftrace set`, x_tables' LOG, NFLOG or TRACE -- could act on
+them, as the offloaded packets would go unreported, and keeps the offload off
+(A551), as it keeps a routed multicast group out of hardware, whose later
+copies would go unreported too. Counting is not an effect: nftables' `counter` and
+`last`, its counter and ct timeout objects and x_tables' nfacct leave the
+offload on (a quota is judged by what its rule does once spent), and the
+packets the offload sends or takes in are not counted there. Only what is
+typed at those hooks is read --
 nf_tables', x_tables' and BPF programs, with conntrack's own and NAT's, which
 a later packet of an entry meets to no effect. Anything else registered there
 is neither walked nor refused: IPVS (`ip_vs_local_request4()` and its kin,

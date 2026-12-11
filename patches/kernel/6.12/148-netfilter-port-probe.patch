@@ -15,7 +15,9 @@ forward, postrouting and netdev egress down each output's stack, in hook
 order, reading each chain's rule blob for the current generation as
 nft_do_chain() does, with everything about the stream known but its
 ports. An expression that reads the ports, a limit or quota, a lookup in
-a set that changes without a commit, all split the walk. The answer is 0
+a set that changes without a commit, all split the walk; a log
+statement or nftrace on a path makes it 1, as the stream's packets go
+unreported once an offload carries it. The answer is 0
 only when every path accepts at every hook, for every output, with the
 same effects, a conntrack helper among them, and no translation -- an
 address-keyed offload applies none, and one of the ports alone leaves
@@ -49,8 +51,9 @@ ip_tables or ip6_tables tables a forwarded copy crosses at prerouting,
 forward and postrouting as ipt_do_table() would, for all the stream's
 packets at once, inside an xt_recseq section: a rule whose header
 matches applies, one with a match may or may not, and a match that does
-more than decide, or any verdict or target but ACCEPT, RETURN to an
-accepting policy, LOG, NFLOG and TRACE on a path, makes the answer 1.
+more than decide, or any verdict or target but ACCEPT and RETURN to an
+accepting policy on a path, makes the answer 1: LOG, NFLOG and TRACE
+among them, since what an offload carries goes unreported.
 ip_tables and ip6_tables publish their walkers through RCU pointers in
 the netfilter core, so the caller depends on neither. Their hooks are
 typed NF_HOOK_OP_XTABLES, mangle running its table through a wrapper of
@@ -92,7 +95,9 @@ nothing, whose state, status and mark the nftables walk reads, so no
 NAT chain or table is asked. Both walks visit output (filter, route and
 NAT chains, the NAT ones skipped) and postrouting, with no input device
 at output and the device the packets are sent from at postrouting, and
-answer 0 only when every path accepts with no effect at all.
+answer 0 only when every path accepts with no effect at all, a log
+statement, nftrace or a LOG, NFLOG or TRACE target on one counting as
+for a forwarded stream.
 
 And for the packets the host takes in, an input stream: the outer
 packets of a tunnel it terminates -- a WireGuard peer's, an IP-in-IP
@@ -105,7 +110,7 @@ as the input at both and no output, and answer 0 on the same terms.
 Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
  include/linux/netfilter.h              |    6 +
- include/linux/netfilter/x_tables.h     |    3 +
+ include/linux/netfilter/x_tables.h     |    2 +
  include/net/netfilter/nf_nat.h         |   11 +
  include/net/netfilter/nf_port_probe.h  |  176 ++
  include/net/netfilter/nf_tables.h      |   21 +
@@ -120,7 +125,7 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  net/netfilter/core.c                   |   57 +
  net/netfilter/nf_nat_core.c            |    8 +-
  net/netfilter/nf_tables_api.c          |    1 +
- net/netfilter/nf_tables_port_probe.c   | 2521 ++++++++++++++++++++++++
+ net/netfilter/nf_tables_port_probe.c   | 2533 ++++++++++++++++++++++++
  net/netfilter/nfnetlink_hook.c         |    2 +
  net/netfilter/nft_bitwise.c            |   10 -
  net/netfilter/nft_byteorder.c          |    7 -
@@ -133,14 +138,14 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  net/netfilter/nft_objref.c             |    6 -
  net/netfilter/nft_range.c              |    8 -
  net/netfilter/nft_redir.c              |    7 +-
- net/netfilter/x_tables.c               |   65 +-
- 30 files changed, 3718 insertions(+), 81 deletions(-)
+ net/netfilter/x_tables.c               |   50 +-
+ 30 files changed, 3714 insertions(+), 81 deletions(-)
  create mode 100644 include/net/netfilter/nf_port_probe.h
  create mode 100644 include/net/netfilter/nft_nat.h
  create mode 100644 net/netfilter/nf_tables_port_probe.c
 
 diff --git a/include/linux/netfilter.h b/include/linux/netfilter.h
-index 9b3357d8d8c3e..3e625ddc60d04 100644
+index 3ca1996a6daba..f3764d88e181b 100644
 --- a/include/linux/netfilter.h
 +++ b/include/linux/netfilter.h
 @@ -92,6 +92,12 @@ enum nf_hook_ops_type {
@@ -157,15 +162,14 @@ index 9b3357d8d8c3e..3e625ddc60d04 100644
  
  struct nf_hook_ops {
 diff --git a/include/linux/netfilter/x_tables.h b/include/linux/netfilter/x_tables.h
-index 3716b42a4ad60..c30c2525ab660 100644
+index 3716b42a4ad60..d395e54e56603 100644
 --- a/include/linux/netfilter/x_tables.h
 +++ b/include/linux/netfilter/x_tables.h
-@@ -450,6 +450,9 @@ xt_get_per_cpu_counter(struct xt_counters *cnt, unsigned int cpu)
+@@ -450,6 +450,8 @@ xt_get_per_cpu_counter(struct xt_counters *cnt, unsigned int cpu)
  
  struct nf_hook_ops *xt_hook_ops_alloc(const struct xt_table *, nf_hookfn *);
  
 +bool xt_probe_pure_match(const struct xt_match *match);
-+bool xt_probe_passing_target(const struct xt_target *target);
 +
  int xt_register_template(const struct xt_table *t, int(*table_init)(struct net *net));
  void xt_unregister_template(const struct xt_table *t);
@@ -561,7 +565,7 @@ index 6de1006a48655..981ee78bdddb8 100644
  };
  #endif
 diff --git a/net/ipv4/netfilter/ip_tables.c b/net/ipv4/netfilter/ip_tables.c
-index 4320f67df7baa..b8973e8eabf4d 100644
+index 412419a249dad..e91f506b19691 100644
 --- a/net/ipv4/netfilter/ip_tables.c
 +++ b/net/ipv4/netfilter/ip_tables.c
 @@ -25,6 +25,8 @@
@@ -608,11 +612,12 @@ index 4320f67df7baa..b8973e8eabf4d 100644
 + * rest of the chain for the others.
 + *
 + * The stream is independent of its ports only when every path is accepted --
-+ * by ACCEPT, or by the end of a chain whose policy accepts -- with nothing on
-+ * the way but LOG, NFLOG and TRACE. Any other verdict or target on a path, a
-+ * drop, a queue, a mark, a translation, a conntrack template, makes it
-+ * dependent, even one every packet meets: an offload that keys the stream on
-+ * its addresses applies none of them.
++ * by ACCEPT, or by the end of a chain whose policy accepts -- with no target
++ * on the way. Any other verdict or target on a path, a drop, a queue, a mark,
++ * a translation, a conntrack template, makes it dependent, even one every
++ * packet meets: an offload that keys the stream on its addresses applies
++ * none of them. So does LOG, NFLOG or TRACE: what it carries goes
++ * unreported.
 + *
 + * A local stream, the host's own, crosses output and postrouting instead,
 + * with no input device at output and the device it is sent from, when the
@@ -753,12 +758,11 @@ index 4320f67df7baa..b8973e8eabf4d 100644
 +			continue;
 +		}
 +		t = ipt_get_target_c(e);
-+		if (t->u.kernel.target->target) {
-+			if (!xt_probe_passing_target(t->u.kernel.target))
-+				return 1;
-+			e = ipt_next_entry(e);
-+			continue;
-+		}
++		/* Any target but a standard verdict decides the packet,
++		 * changes it or reports it -- LOG, NFLOG, TRACE -- and what an
++		 * offload carries would go unreported. */
++		if (t->u.kernel.target->target)
++			return 1;
 +		v = ((const struct xt_standard_target *)t)->verdict;
 +		if (v >= 0) {
 +			/* A rule with no target goes on to the next. */
@@ -999,7 +1003,7 @@ index 625a1ca13b1ba..245b7cd1ae1c0 100644
  	kfree(repl);
  	return ret;
 diff --git a/net/ipv6/netfilter/ip6_tables.c b/net/ipv6/netfilter/ip6_tables.c
-index fb375ce7f916d..da647525e5fa4 100644
+index 9110392c83f6d..d690e8deac0ad 100644
 --- a/net/ipv6/netfilter/ip6_tables.c
 +++ b/net/ipv6/netfilter/ip6_tables.c
 @@ -29,6 +29,8 @@
@@ -1047,10 +1051,11 @@ index fb375ce7f916d..da647525e5fa4 100644
 + * dependent. A rule that may apply is followed both ways.
 + *
 + * The stream is independent of its ports only when every path is accepted --
-+ * by ACCEPT, or by the end of a chain whose policy accepts -- with nothing on
-+ * the way but LOG, NFLOG and TRACE. Any other verdict or target on a path
-+ * makes it dependent, even one every packet meets: an offload that keys the
-+ * stream on its addresses applies none of them.
++ * by ACCEPT, or by the end of a chain whose policy accepts -- with no target
++ * on the way. Any other verdict or target on a path makes it dependent, even
++ * one every packet meets: an offload that keys the stream on its addresses
++ * applies none of them, and what it carries goes unreported by LOG, NFLOG
++ * or TRACE.
 + *
 + * A local stream, the host's own, crosses output and postrouting instead,
 + * with no input device at output and the device it is sent from, when the
@@ -1224,12 +1229,11 @@ index fb375ce7f916d..da647525e5fa4 100644
 +			continue;
 +		}
 +		t = ip6t_get_target_c(e);
-+		if (t->u.kernel.target->target) {
-+			if (!xt_probe_passing_target(t->u.kernel.target))
-+				return 1;
-+			e = ip6t_next_entry(e);
-+			continue;
-+		}
++		/* Any target but a standard verdict decides the packet,
++		 * changes it or reports it -- LOG, NFLOG, TRACE -- and what an
++		 * offload carries would go unreported. */
++		if (t->u.kernel.target->target)
++			return 1;
 +		v = ((const struct xt_standard_target *)t)->verdict;
 +		if (v >= 0) {
 +			/* A rule with no target goes on to the next. */
@@ -1485,7 +1489,7 @@ index f0aa4d7ef4998..0ebadc0269480 100644
  ifdef CONFIG_X86_64
  ifndef CONFIG_UML
 diff --git a/net/netfilter/core.c b/net/netfilter/core.c
-index f8346fee36b6b..7bca3b9daa4ac 100644
+index 49694f4b1baa4..2fb211e07ea56 100644
 --- a/net/netfilter/core.c
 +++ b/net/netfilter/core.c
 @@ -23,6 +23,7 @@
@@ -1496,7 +1500,7 @@ index f8346fee36b6b..7bca3b9daa4ac 100644
  #include <net/netfilter/nf_queue.h>
  #include <net/sock.h>
  
-@@ -698,6 +699,62 @@ EXPORT_SYMBOL_GPL(nf_defrag_v4_hook);
+@@ -695,6 +696,62 @@ EXPORT_SYMBOL_GPL(nf_defrag_v4_hook);
  const struct nf_defrag_hook __rcu *nf_defrag_v6_hook __read_mostly;
  EXPORT_SYMBOL_GPL(nf_defrag_v6_hook);
  
@@ -1599,10 +1603,10 @@ index b89e425a6a496..7f7755b4f459b 100644
  					list_del(&h->list);
 diff --git a/net/netfilter/nf_tables_port_probe.c b/net/netfilter/nf_tables_port_probe.c
 new file mode 100644
-index 0000000000000..aed23d013a534
+index 0000000000000..3dc5ca5d9016c
 --- /dev/null
 +++ b/net/netfilter/nf_tables_port_probe.c
-@@ -0,0 +1,2521 @@
+@@ -0,0 +1,2533 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Whether nf_tables could tell two UDP streams apart by their ports.
@@ -1639,7 +1643,8 @@ index 0000000000000..aed23d013a534
 + * What cannot be modelled counts as dependent: an expression type this file
 + * does not know (it could read the ports and set any verdict), a queue verdict
 + * (userspace decides per packet), payload mangling, bridge family chains on a
-+ * bridged path. Sets that change without a commit -- elements that time out,
++ * bridged path. So does a statement that reports the packet -- log, nftrace:
++ * what an offload carries goes unreported. Sets that change without a commit -- elements that time out,
 + * sets the packet path updates -- are read as if their key were unknown. The
 + * work is bounded; past a bound, or when a commit ran under the walk, the
 + * answer is an error, which callers treat as dependent as well.
@@ -2606,6 +2611,17 @@ index 0000000000000..aed23d013a534
 +	return NFT_PROBE_EITHER;
 +}
 +
++/* A statement that reports the packet and lets it through -- log, nftrace.
++ * Once an offload carries the stream, its packets cross no such statement:
++ * a forwarded stream's later copies, and the packets a local or input
++ * stream's offload sends or takes in, go unreported. One on a path could
++ * act on them.
++ */
++static enum nft_probe_res nft_probe_report(struct nft_probe_ctx *ctx)
++{
++	return nft_probe_stop(ctx, 1);
++}
++
 +static enum nft_probe_res nft_probe_meta_set(struct nft_probe_ctx *ctx,
 +					     const struct nft_expr *expr,
 +					     struct nft_probe_state *st)
@@ -2615,7 +2631,7 @@ index 0000000000000..aed23d013a534
 +	u32 val;
 +
 +	if (priv->key == NFT_META_NFTRACE)
-+		return NFT_PROBE_MATCH;
++		return nft_probe_report(ctx);
 +	if (!nft_probe_known(regs, priv->sreg, sizeof(u32)))
 +		return nft_probe_opaque(ctx);
 +	val = regs->data[priv->sreg];
@@ -3214,7 +3230,7 @@ index 0000000000000..aed23d013a534
 +	if (!strcmp(name, "ct"))
 +		return nft_probe_ct(ctx, expr, st);
 +	if (!strcmp(name, "log"))
-+		return NFT_PROBE_MATCH;
++		return nft_probe_report(ctx);
 +	if (nft_probe_named(name, nft_probe_loads,
 +			    ARRAY_SIZE(nft_probe_loads))) {
 +		nft_probe_clobber(ctx);
@@ -4347,7 +4363,7 @@ index 58ae802db8f52..36864002a3c8e 100644
  static const struct nla_policy nft_redir_policy[NFTA_REDIR_MAX + 1] = {
  	[NFTA_REDIR_REG_PROTO_MIN]	= { .type = NLA_U32 },
 diff --git a/net/netfilter/x_tables.c b/net/netfilter/x_tables.c
-index fb777d2c73753..4bd6484523c48 100644
+index fb777d2c73753..41f10905c8520 100644
 --- a/net/netfilter/x_tables.c
 +++ b/net/netfilter/x_tables.c
 @@ -1534,8 +1534,13 @@ struct xt_table *xt_register_table(struct net *net,
@@ -4365,7 +4381,7 @@ index fb777d2c73753..4bd6484523c48 100644
  
  		ret = nf_register_net_hooks(net, ops, num_ops);
  		if (ret != 0) {
-@@ -1827,6 +1832,64 @@ xt_hook_ops_alloc(const struct xt_table *table, nf_hookfn *fn)
+@@ -1827,6 +1832,49 @@ xt_hook_ops_alloc(const struct xt_table *table, nf_hookfn *fn)
  }
  EXPORT_SYMBOL_GPL(xt_hook_ops_alloc);
  
@@ -4411,21 +4427,6 @@ index fb777d2c73753..4bd6484523c48 100644
 +	return false;
 +}
 +EXPORT_SYMBOL_GPL(xt_probe_pure_match);
-+
-+/**
-+ * xt_probe_passing_target - whether a target leaves the packet to the next rule
-+ * @target: an extension target
-+ *
-+ * LOG, NFLOG and TRACE report the packet and return XT_CONTINUE, changing
-+ * nothing a later rule or the packet's fate reads. Any other target decides
-+ * the packet or changes something about it.
-+ */
-+bool xt_probe_passing_target(const struct xt_target *target)
-+{
-+	return !strcmp(target->name, "LOG") || !strcmp(target->name, "NFLOG") ||
-+	       !strcmp(target->name, "TRACE");
-+}
-+EXPORT_SYMBOL_GPL(xt_probe_passing_target);
 +
  int xt_register_template(const struct xt_table *table,
  			 int (*table_init)(struct net *net))
