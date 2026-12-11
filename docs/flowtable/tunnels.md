@@ -52,6 +52,10 @@ ISATAP derive the outer destination from the inner one per packet, an NBMA
 tunnel picks it from a neighbour, a `collect_md` tunnel from metadata, and a
 FOU/GUE tunnel wraps another encapsulation the insert opcode does not build —
 the kernel hook refuses every one of these, so they never reach the adapter.
+So is an `ip6_tnl` or `sit` tunnel whose link namespace is not its device's:
+its transmit path routes the outer packet in the link namespace, while the
+adapter finds the port below by its index in `init_net`, where the flowtable
+and the tunnel device are.
 
 ## The two halves
 
