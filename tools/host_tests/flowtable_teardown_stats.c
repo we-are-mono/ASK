@@ -8,12 +8,16 @@
  * the conntrack after the flow, its table and the driver's binding are gone
  * -- in full, since a pull every few seconds can exceed 32 bits on one flow.
  * A reply the hardware counted, read or reported last, answered the
- * connection, and marks its conntrack replied as the stack would have. A
+ * connection, and marks its conntrack replied as the stack would have; and
+ * what it carried after a UDP connection's stream threshold, the connection
+ * already replied, assures it as conntrack's tracker would have, read or
+ * reported last, by when the hardware last carried the direction. A
  * deletion's reply folds nothing, and unbinding a device tears none of its
  * flows down first. The work, the per-direction command, the handle and the
  * accounting entry point are compiled from the kernel; the drivers and the
  * conntrack are simulated. */
 #include <assert.h>
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -57,25 +61,51 @@ static s64 atomic64_read(const atomic64_t *v) { return v->counter; }
 #define IP_CT_DIR_MAX 2
 struct nf_conn_counter { atomic64_t packets, bytes; };
 struct nf_conn_acct { struct nf_conn_counter counter[IP_CT_DIR_MAX]; };
-/* The conntrack's references, as the handle takes and drops one. */
+/* The conntrack's references, as the handle takes and drops one; its
+ * protocol, and a UDP connection's stream threshold, as conntrack's trackers
+ * read them. */
 struct nf_conntrack { unsigned use; };
-struct nf_conn { struct nf_conntrack ct_general; unsigned long status; struct nf_conn_acct *acct; };
+struct nf_conn {
+    struct nf_conntrack ct_general;
+    unsigned long status;
+    struct nf_conn_acct *acct;
+    u8 protonum;
+    union { struct { unsigned long stream_ts; } udp; } proto;
+};
 static struct nf_conn_acct *nf_conn_acct_find(const struct nf_conn *ct) { return ct->acct; }
 static void nf_conntrack_get(struct nf_conntrack *nfct) { assert(nfct->use); nfct->use++; }
 static void nf_ct_put(struct nf_conn *ct) { assert(ct->ct_general.use); ct->ct_general.use--; }
+static u8 __attribute__((unused)) nf_ct_protonum(const struct nf_conn *ct) { return ct->protonum; }
 #define IPS_SEEN_REPLY_BIT 1
+#define IPS_ASSURED_BIT 2
 #define IPS_DYING_BIT 9
+#define IPS_NAT_CLASH_BIT 12
 #define IPS_HW_OFFLOAD_BIT 15
+#define IPS_SEEN_REPLY (1UL << IPS_SEEN_REPLY_BIT)
+#define IPS_ASSURED (1UL << IPS_ASSURED_BIT)
+#define IPS_NAT_CLASH (1UL << IPS_NAT_CLASH_BIT)
+#define CONFIG_NF_CT_PROTO_GRE 1
 #define likely(x) (x)
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+static unsigned long jiffies = 1000000;
 static bool nf_ct_is_dying(const struct nf_conn *ct) { return (ct->status >> IPS_DYING_BIT) & 1; }
 static bool test_and_set_bit(unsigned nr, unsigned long *addr)
 { bool old = (*addr >> nr) & 1; *addr |= 1UL << nr; return old; }
 /* What conntrack's listeners hear: a reply event only for a conntrack already
- * marked replied. */
-enum ip_conntrack_events { IPCT_REPLY = 3 };
-static unsigned reply_events;
+ * marked replied, an assured one only for one already marked assured. */
+enum ip_conntrack_events { IPCT_REPLY = 3, IPCT_ASSURED = 4 };
+static unsigned reply_events, assured_events;
 static int nf_conntrack_event(enum ip_conntrack_events event, struct nf_conn *ct)
-{ assert(event == IPCT_REPLY && ((ct->status >> IPS_SEEN_REPLY_BIT) & 1)); reply_events++; return 0; }
+{
+    if (event == IPCT_ASSURED) {
+        assert((ct->status >> IPS_ASSURED_BIT) & 1);
+        assured_events++;
+        return 0;
+    }
+    assert(event == IPCT_REPLY && ((ct->status >> IPS_SEEN_REPLY_BIT) & 1));
+    reply_events++;
+    return 0;
+}
 
 enum flow_action_hw_stats { FLOW_ACTION_HW_STATS_DELAYED = 2 };
 struct flow_rule { int unused; };
@@ -221,6 +251,8 @@ static int driver(enum tc_setup_type type, void *data, void *priv)
         assert(0);
     cls->stats.pkts += report[dir].pkts;
     cls->stats.bytes += report[dir].bytes;
+    if (report[dir].lastused > cls->stats.lastused)
+        cls->stats.lastused = report[dir].lastused;
     return 0;
 }
 
@@ -321,15 +353,15 @@ int main(void)
     /* What a driver reports through the handle folds as the table counted
      * at its last command about the flow: not at all after those, and not
      * yet once the table starts counting in place, until a command says so. */
-    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_REPLY, 3, 3 * 60);
+    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_REPLY, 3, 3 * 60, jiffies);
     assert(!packets(&ct, 1) && !bytes(&ct, 1));
     table.flags = NF_FLOWTABLE_HW_OFFLOAD | NF_FLOWTABLE_COUNTER;
-    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_REPLY, 3, 3 * 60);
+    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_REPLY, 3, 3 * 60, jiffies);
     assert(!packets(&ct, 1) && !bytes(&ct, 1));
     report[0] = report[1] = (struct flow_stats){0};
     work.cmd = FLOW_CLS_STATS;
     flow_offload_work_stats(&work);
-    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_REPLY, 1, 60);
+    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_REPLY, 1, 60, jiffies);
     assert(packets(&ct, 1) == 1 && bytes(&ct, 1) == 60);
 
     /* The flow goes while its driver still holds the handle, the conntrack
@@ -342,10 +374,11 @@ int main(void)
     nf_flow_offload_handle_put(handle);
     nf_ct_put(&ct);
     assert(ct.ct_general.use == 1 && !handles_freed);
-    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_REPLY, 3, 3 * 60);
-    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_ORIGINAL, (1ULL << 32) + 1, 5 * (1ULL << 32));
-    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_ORIGINAL, 0, 0);
-    nf_flow_offload_handle_account(NULL, FLOW_OFFLOAD_DIR_ORIGINAL, 1, 1);
+    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_REPLY, 3, 3 * 60, jiffies);
+    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_ORIGINAL, (1ULL << 32) + 1,
+                                   5 * (1ULL << 32), jiffies);
+    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_ORIGINAL, 0, 0, jiffies);
+    nf_flow_offload_handle_account(NULL, FLOW_OFFLOAD_DIR_ORIGINAL, 1, 1, jiffies);
     assert(packets(&ct, 1) == 4 && bytes(&ct, 1) == 4 * 60);
     assert(packets(&ct, 0) == (1ULL << 32) + 1 && bytes(&ct, 0) == 5 * (1ULL << 32));
     nf_flow_offload_handle_put(handle);
@@ -357,11 +390,11 @@ int main(void)
     acct = (struct nf_conn_acct){};
     handle = nf_flow_offload_handle_alloc(&table, &ct);
     flow.hw_handle = handle;
-    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_ORIGINAL, 2, 200);
+    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_ORIGINAL, 2, 200, jiffies);
     table.flags = NF_FLOWTABLE_HW_OFFLOAD;
     work.cmd = FLOW_CLS_DESTROY;
     flow_offload_work_del(&work);
-    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_ORIGINAL, 2, 200);
+    nf_flow_offload_handle_account(handle, FLOW_OFFLOAD_DIR_ORIGINAL, 2, 200, jiffies);
     assert(packets(&ct, 0) == 2 && bytes(&ct, 0) == 200);
     flow.hw_handle = NULL;
     nf_flow_offload_handle_put(handle);
@@ -381,18 +414,117 @@ int main(void)
 
         assert(!(table.flags & NF_FLOWTABLE_COUNTER));
         reply_events = 0;
-        nf_flow_offload_handle_account(a, FLOW_OFFLOAD_DIR_ORIGINAL, 2, 200);
-        nf_flow_offload_handle_account(a, FLOW_OFFLOAD_DIR_REPLY, 0, 0);
+        nf_flow_offload_handle_account(a, FLOW_OFFLOAD_DIR_ORIGINAL, 2, 200, jiffies);
+        nf_flow_offload_handle_account(a, FLOW_OFFLOAD_DIR_REPLY, 0, 0, jiffies);
         assert(!test_bit(IPS_SEEN_REPLY_BIT, &answered.status) && !reply_events);
-        nf_flow_offload_handle_account(a, FLOW_OFFLOAD_DIR_REPLY, 1, 60);
+        nf_flow_offload_handle_account(a, FLOW_OFFLOAD_DIR_REPLY, 1, 60, jiffies);
         assert(test_bit(IPS_SEEN_REPLY_BIT, &answered.status) && reply_events == 1);
-        nf_flow_offload_handle_account(a, FLOW_OFFLOAD_DIR_REPLY, 1, 60);
+        nf_flow_offload_handle_account(a, FLOW_OFFLOAD_DIR_REPLY, 1, 60, jiffies);
         assert(reply_events == 1 && !packets(&answered, 1));
-        nf_flow_offload_handle_account(d, FLOW_OFFLOAD_DIR_REPLY, 1, 60);
+        nf_flow_offload_handle_account(d, FLOW_OFFLOAD_DIR_REPLY, 1, 60, jiffies);
         assert(!test_bit(IPS_SEEN_REPLY_BIT, &dying.status) && reply_events == 1);
         nf_flow_offload_handle_put(a);
         nf_flow_offload_handle_put(d);
         assert(answered.ct_general.use == 1 && dying.ct_general.use == 1 && handles_freed == 4);
+    }
+
+    /* What the hardware carried is put to the connection's tracker as well
+     * (A409), as conntrack runs it on each packet before it marks a reply:
+     * a UDP connection already replied that carries a packet once its stream
+     * threshold has passed is a stream, assured and reported once, as
+     * nf_conntrack_udp_packet() assures it; a replied GRE connection is
+     * assured outright, as nf_conntrack_gre_packet() assures it. Each delta is
+     * taken as carried when the hardware last carried the direction, never
+     * later than now. Without it a UDP flow the flowtable takes at its first
+     * reply is never assured while it is carried, and early drop, which
+     * spares only assured connections, evicts it ahead of any the stack
+     * carries. */
+    {
+        struct nf_conn_acct quiet = {};
+        unsigned long before = jiffies - 2 * HZ, after = jiffies - HZ / 2;
+        struct nf_conn udp = { .ct_general.use = 1, .acct = &quiet, .protonum = IPPROTO_UDP };
+        struct nf_conn young = udp, clash = udp, dying = udp, tcp = udp, gre = udp;
+        struct nf_flow_offload_handle *u, *h;
+
+        udp.proto.udp.stream_ts = jiffies - HZ;
+        u = nf_flow_offload_handle_alloc(&table, &udp);
+        reply_events = assured_events = 0;
+        /* Unanswered, it is no stream however late it carried. */
+        nf_flow_offload_handle_account(u, FLOW_OFFLOAD_DIR_ORIGINAL, 2, 200, after);
+        assert(!(udp.status & (IPS_SEEN_REPLY | IPS_ASSURED)));
+        /* Its first reply answers it, but is not the packet that makes a
+         * stream of it: the tracker sees it before it is a reply. */
+        nf_flow_offload_handle_account(u, FLOW_OFFLOAD_DIR_REPLY, 1, 60, after);
+        assert(udp.status & IPS_SEEN_REPLY && !(udp.status & IPS_ASSURED));
+        assert(reply_events == 1 && !assured_events);
+        /* Carried before the threshold, or nothing carried at all: no
+         * stream yet. */
+        nf_flow_offload_handle_account(u, FLOW_OFFLOAD_DIR_ORIGINAL, 1, 100, before);
+        nf_flow_offload_handle_account(u, FLOW_OFFLOAD_DIR_ORIGINAL, 0, 0, after);
+        assert(!(udp.status & IPS_ASSURED) && !assured_events);
+        /* Carried after it, either way: assured, and reported once. */
+        nf_flow_offload_handle_account(u, FLOW_OFFLOAD_DIR_REPLY, 1, 60, after);
+        assert(udp.status & IPS_ASSURED && assured_events == 1);
+        nf_flow_offload_handle_account(u, FLOW_OFFLOAD_DIR_ORIGINAL, 1, 100, after);
+        assert(assured_events == 1 && reply_events == 1);
+        nf_flow_offload_handle_put(u);
+
+        /* A stream younger than its threshold is not one yet, whatever
+         * later time a driver names; a clashing NAT entry is never assured,
+         * as conntrack never assures one; a dying one is left alone; and TCP
+         * was assured by its handshake before the flowtable took it, which
+         * nothing here stands in for. */
+        young.status = clash.status = dying.status = tcp.status = IPS_SEEN_REPLY;
+        young.proto.udp.stream_ts = jiffies + HZ;
+        clash.status |= IPS_NAT_CLASH;
+        clash.proto.udp.stream_ts = dying.proto.udp.stream_ts = jiffies - HZ;
+        dying.status |= 1UL << IPS_DYING_BIT;
+        tcp.protonum = IPPROTO_TCP;
+        assured_events = 0;
+        struct nf_conn *never[] = { &young, &clash, &dying, &tcp };
+        for (unsigned i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
+            h = nf_flow_offload_handle_alloc(&table, never[i]);
+            nf_flow_offload_handle_account(h, FLOW_OFFLOAD_DIR_ORIGINAL, 1, 100, jiffies + 2 * HZ);
+            nf_flow_offload_handle_account(h, FLOW_OFFLOAD_DIR_REPLY, 1, 60, after);
+            assert(!(never[i]->status & IPS_ASSURED));
+            nf_flow_offload_handle_put(h);
+        }
+        assert(!assured_events);
+
+        /* GRE: answered, any packet after assures it. */
+        gre.protonum = IPPROTO_GRE;
+        h = nf_flow_offload_handle_alloc(&table, &gre);
+        nf_flow_offload_handle_account(h, FLOW_OFFLOAD_DIR_REPLY, 1, 60, before);
+        assert(gre.status & IPS_SEEN_REPLY && !(gre.status & IPS_ASSURED));
+        nf_flow_offload_handle_account(h, FLOW_OFFLOAD_DIR_ORIGINAL, 1, 100, before);
+        assert(gre.status & IPS_ASSURED && assured_events == 1);
+        nf_flow_offload_handle_put(h);
+
+        /* And a counter read's reply, by each direction's last use: its
+         * first reply answers the connection, and a packet after the
+         * threshold makes a stream of it. */
+        udp.status = 0;
+        quiet = (struct nf_conn_acct){};
+        assured_events = reply_events = 0;
+        flow.ct = &udp;
+        flow.hw_handle = u = nf_flow_offload_handle_alloc(&table, &udp);
+        flow.flags = 1UL << NF_FLOW_HW_BIDIRECTIONAL;
+        work.cmd = FLOW_CLS_STATS;
+        report[0] = (struct flow_stats){ 0 };
+        report[1] = (struct flow_stats){ .pkts = 1, .bytes = 60, .lastused = after };
+        flow_offload_work_stats(&work);
+        assert(udp.status & IPS_SEEN_REPLY && !(udp.status & IPS_ASSURED));
+        report[0] = (struct flow_stats){ .pkts = 1, .bytes = 100, .lastused = before };
+        report[1] = (struct flow_stats){ 0 };
+        flow_offload_work_stats(&work);
+        assert(!(udp.status & IPS_ASSURED));
+        report[0].lastused = after;
+        flow_offload_work_stats(&work);
+        assert(udp.status & IPS_ASSURED && assured_events == 1 && reply_events == 1);
+        flow.hw_handle = NULL;
+        flow.ct = &ct;
+        nf_flow_offload_handle_put(u);
+        assert(udp.ct_general.use == 1 && gre.ct_general.use == 1);
     }
 
     /* Unbinding a device tears none of its flows down first: a nft table's

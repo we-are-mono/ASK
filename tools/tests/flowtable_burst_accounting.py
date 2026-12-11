@@ -105,9 +105,16 @@ async def conntrack(r, base, flows):
 
 async def connections(r, base, flows):
     """Each flow's conntrack by index: its id, whether it has seen a reply,
-    its flags, and the port its replies are addressed to."""
-    listing = await command(r.target, r.session, "conntrack", "-L", "-p", "udp", "-o", "id",
-                            "--orig-src", r.lan_ip, "--orig-dst", WAN_IP, "--dport", str(PORT))
+    its flags, whether it is assured, and the port its replies are addressed
+    to. Assured is read as the status bit, through conntrack's own status
+    filter: the listing prints [HW_OFFLOAD] or [OFFLOAD] in place of
+    [ASSURED], as /proc/net/nf_conntrack does, so an offloaded conntrack never
+    shows the flag."""
+    select = ["-p", "udp", "-o", "id", "--orig-src", r.lan_ip, "--orig-dst", WAN_IP,
+              "--dport", str(PORT)]
+    listing = await command(r.target, r.session, "conntrack", "-L", *select)
+    assured = await command(r.target, r.session, "conntrack", "-L", *select, "--status", "ASSURED")
+    assured_ids = {int(m) for m in re.findall(r"id=(\d+)", assured["stdout"])}
     found = {}
     for line in listing["stdout"].splitlines():
         match = re.search(rf"sport=(\d+) dport={PORT} packets=\d+ bytes=\d+ (\[UNREPLIED\] )?"
@@ -115,7 +122,7 @@ async def connections(r, base, flows):
         if match and base <= int(match[1]) < base + flows:
             found[int(match[1]) - base] = {
                 "id": int(match[4]), "replied": not match[2], "port": int(match[3]),
-                "flags": re.findall(r"\[(\w+)\]", line)}
+                "flags": re.findall(r"\[(\w+)\]", line), "assured": int(match[4]) in assured_ids}
     return found
 
 
@@ -334,3 +341,62 @@ async def test_unanswered_flows_keep_their_conntrack(rig):
         transport.close()
         await command(r.target, r.session, "iptables", "-t", "nat", "-D", *nat, check=False)
         await forget(r)
+
+
+async def test_carried_streams_are_assured(rig):
+    """Every answered UDP stream the hardware carries is assured, as
+    conntrack would have assured it from the stack: a packet of a replied
+    connection once two seconds have passed since it opened (A409). The
+    flowtable takes each flow at its second datagram, so conntrack's tracker
+    sees none of the packets that would assure it, and early drop, which
+    spares only assured connections, would evict every one of them first once
+    the table fills. Each stats pass puts what the hardware carried to the
+    tracker. Two flows are never answered: they stay unreplied and unassured,
+    as conntrack keeps an unanswered one -- in hardware all the same."""
+    r = rig
+    flows, mute, base = 12, (10, 11), 22300
+    loop = asyncio.get_running_loop()
+    transport, echo = await loop.create_datagram_endpoint(FlowEcho, local_addr=(WAN_IP, PORT))
+    # Ahead of the image's masquerade, which lives in iptables' nat table: an
+    # nftables accept elsewhere would not keep it off these flows.
+    nat = ["POSTROUTING", "-s", r.lan_ip, "-d", WAN_IP, "-p", "udp", "--dport", str(PORT), "-j", "ACCEPT"]
+    await command(r.target, r.session, "iptables", "-t", "nat", "-I", *nat)
+    seen = {}
+    try:
+        await forget(r)
+        echo.echoed = [0] * flows
+        echo.silent = {i: SECONDS * RATE * 2 for i in mute}
+        await r.nft(table(r, base, flows))
+        await r.wait(lambda s: s["bindings"] == 2)
+        peer = asyncio.create_task(lan_run_python(r.lan, stream(r.lan_ip, base, flows, RATE),
+                                                  label="carried-assured", timeout=SECONDS + 30))
+        try:
+            installed = await r.wait(lambda s: s["entries"] == 2 * flows, timeout=SECONDS / 2)
+            deadline = loop.time() + SECONDS / 2
+            while loop.time() < deadline:
+                seen = await connections(r, base, flows)
+                if all(seen.get(i, {}).get("assured") for i in range(flows) if i not in mute):
+                    break
+                await asyncio.sleep(0.5)
+            state = await r.state()
+        finally:
+            result = await peer
+        r.record("carried-assured", {"installed": installed, "state": state,
+                                     "connections": seen, "echoed": echo.echoed})
+        assert result.rc == 0, result.stdout
+        # Still the flows the table took, every one in hardware throughout.
+        assert {f["cookie"] for f in installed["flows"]} == {f["cookie"] for f in state["flows"]}, \
+            (installed, state)
+        offloaded = [i for i in range(flows) if "HW_OFFLOAD" not in seen.get(i, {}).get("flags", ())]
+        assert not offloaded, ("not in hardware", offloaded, seen)
+        unassured = [i for i in range(flows)
+                     if i not in mute and not seen.get(i, {}).get("assured")]
+        assert not unassured, ("answered and carried, yet never assured", unassured, seen)
+        wrong = [i for i in mute
+                 if seen.get(i, {}).get("replied", True) or seen[i]["assured"]]
+        assert not wrong, ("never answered, yet replied or assured", wrong, seen)
+    finally:
+        transport.close()
+        await command(r.target, r.session, "iptables", "-t", "nat", "-D", *nat, check=False)
+        await forget(r)
+        await r.delete_table(timeout=30)

@@ -74,8 +74,8 @@ Offload entry points (include/net/wg_fastpath.h):
  include/net/netfilter/nf_flow_table.h |  22 +
  include/net/wg_fastpath.h             |  91 ++++
  net/netfilter/nf_flow_table_inet.c    |  54 ++
- net/netfilter/nf_flow_table_ip.c      |  99 ++++
- 22 files changed, 1251 insertions(+), 26 deletions(-)
+ net/netfilter/nf_flow_table_ip.c      | 100 ++++
+ 22 files changed, 1252 insertions(+), 26 deletions(-)
  create mode 100644 drivers/net/wireguard/fastpath.c
  create mode 100644 include/net/wg_fastpath.h
 
@@ -1411,10 +1411,10 @@ index 090692ec3bc73..628b1e04d0143 100644
  
  static inline void poly1305_final(struct poly1305_desc_ctx *desc, u8 *digest)
 diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
-index fcd87d204ab9b..aa1044bd76f1b 100644
+index dcade786e1e7b..6965031374bec 100644
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -467,6 +467,28 @@ unsigned int nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+@@ -476,6 +476,28 @@ unsigned int nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
  unsigned int nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
  				       const struct nf_hook_state *state);
  
@@ -1606,7 +1606,7 @@ index 4bdcc4f333391..ec900574b2f42 100644
  {
  	nft_register_flowtable_type(&flowtable_ipv4);
 diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
-index 945d6f41db6ae..87a4d4d142431 100644
+index c52abbb82fe72..35c3994001f55 100644
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
 @@ -14,6 +14,7 @@
@@ -1617,7 +1617,7 @@ index 945d6f41db6ae..87a4d4d142431 100644
  #include <net/xfrm.h>
  #include <net/netfilter/nf_flow_table.h>
  #include <net/netfilter/nf_conntrack.h>
-@@ -559,6 +560,104 @@ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+@@ -585,6 +586,105 @@ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
  }
  EXPORT_SYMBOL_GPL(nf_flow_offload_ip_hook);
  
@@ -1713,6 +1713,7 @@ index 945d6f41db6ae..87a4d4d142431 100644
 +	ip_decrease_ttl(iph);
 +	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
 +		nf_ct_acct_update(flow->ct, dir, len);
++	nf_flow_ct_used(flow->ct, jiffies);
 +	if (dir == FLOW_OFFLOAD_DIR_REPLY)
 +		nf_flow_ct_seen_reply(flow->ct);
 +	return 0;

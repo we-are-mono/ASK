@@ -238,11 +238,13 @@ static bool ft_nf_owner_invalidate(struct ft_owner *owner)
 
 /* Into the flow's conntrack, which the handle holds: so a delta reaches it
  * whenever the direction leaves, after the flow, its table and the binding
- * are gone. */
+ * are gone. With when the hardware last carried the direction, which its
+ * packets reach the connection's tracker as. */
 static void ft_nf_owner_account(struct ft_owner *owner, u8 dir, u64 packets,
-				u64 bytes)
+				u64 bytes, unsigned long lastused)
 {
-	nf_flow_offload_handle_account(ft_nf_handle(owner), dir, packets, bytes);
+	nf_flow_offload_handle_account(ft_nf_handle(owner), dir, packets, bytes,
+				       lastused);
 }
 
 static void ft_nf_owner_used(struct ft_owner *owner, unsigned long lastused)
@@ -1051,7 +1053,8 @@ int ft_unlink(struct cdx_ft_entry *entry)
 		ft_invalidate();
 	}
 	if (!ft_delta_read(entry, &now, &delta) && delta.packets) {
-		ft_owner_account(entry->owner, entry->dir, delta.packets, delta.bytes);
+		ft_owner_account(entry->owner, entry->dir, delta.packets, delta.bytes,
+				 delta.lastused);
 		ft_finals++;
 	}
 	list_del(&entry->list);
@@ -3836,7 +3839,8 @@ static void ft_stats_report(struct cdx_ft_entry *entry)
 		ft_tunnel_outer_used(&entry->rule.out_tunnel);
 		ft_tunnel_outer_used(&entry->rule.in_tunnel);
 	}
-	ft_owner_account(entry->owner, entry->dir, delta.packets, delta.bytes);
+	ft_owner_account(entry->owner, entry->dir, delta.packets, delta.bytes,
+			 delta.lastused);
 	ft_owner_used(entry->owner, delta.lastused);
 	ft_reported(entry, &now);
 }

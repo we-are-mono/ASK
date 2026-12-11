@@ -69,8 +69,8 @@
 #include "cdx_wg.h"
 #include "cdx_police.h"
 
-#if !defined(FLOW_CLS_HAS_NF_CONTEXT) || FLOW_CLS_HAS_NF_CONTEXT < 16
-#error "CDX flowtable requires kernel flowtable context version 16 or later"
+#if !defined(FLOW_CLS_HAS_NF_CONTEXT) || FLOW_CLS_HAS_NF_CONTEXT < 17
+#error "CDX flowtable requires kernel flowtable context version 17 or later"
 #endif
 
 /* The bridge FDB pins a bridged flow's egress port, and this is the only
@@ -229,8 +229,10 @@ struct ft_owner_ops {
 	 * which is the one a retirement counts. */
 	bool (*invalidate)(struct ft_owner *owner);
 	/* What direction dir has counted since it last reported, in the units
-	 * Netfilter counts in (struct ft_delta). */
-	void (*account)(struct ft_owner *owner, u8 dir, u64 packets, u64 bytes);
+	 * Netfilter counts in, and when the hardware last carried it (struct
+	 * ft_delta). */
+	void (*account)(struct ft_owner *owner, u8 dir, u64 packets, u64 bytes,
+			unsigned long lastused);
 	/* When the flow was last used, said after a pass's deltas: what keeps
 	 * Netfilter from asking for them (ft_stats_workfn()). */
 	void (*used)(struct ft_owner *owner, unsigned long lastused);
@@ -271,9 +273,9 @@ static inline bool ft_owner_mark(struct ft_owner *owner)
 }
 
 static inline void ft_owner_account(struct ft_owner *owner, u8 dir,
-				    u64 packets, u64 bytes)
+				    u64 packets, u64 bytes, unsigned long lastused)
 {
-	owner->ops->account(owner, dir, packets, bytes);
+	owner->ops->account(owner, dir, packets, bytes, lastused);
 }
 
 static inline void ft_owner_used(struct ft_owner *owner, unsigned long lastused)

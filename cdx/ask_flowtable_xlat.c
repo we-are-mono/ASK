@@ -248,7 +248,8 @@ static void ft_xlat_expire(u64 cookie)
  * translator counting its sessions by their timers rather than their bytes.
  * The last delta a direction reports as it leaves comes here too, and counts
  * toward the next keepalive. */
-static void ft_xlat_owner_account(struct ft_owner *owner, u8 dir, u64 packets, u64 bytes)
+static void ft_xlat_owner_account(struct ft_owner *owner, u8 dir, u64 packets, u64 bytes,
+				  unsigned long lastused)
 {
 	if (packets)
 		ft_xlat_of(owner)->fresh = true;

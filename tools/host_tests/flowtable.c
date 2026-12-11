@@ -951,7 +951,7 @@ struct flow_stats { u64 bytes, pkts; unsigned long lastused; };
 /* With what the adapter reported through it, per direction: a direction's
  * last delta reaches the conntrack this way however the direction leaves. */
 struct nf_flow_offload_handle { unsigned refs; bool invalid; u64 packets[2], bytes[2]; unsigned reports;
-                                 unsigned long used; unsigned used_reports; };
+                                 unsigned long used, carried; unsigned used_reports; };
 static struct nf_flow_offload_handle handle;
 /* Every validity question is counted: a walk of the table for retired
  * generations asks one per entry, so a case can say no walk happened. */
@@ -971,10 +971,17 @@ static void nf_flow_offload_handle_get(struct nf_flow_offload_handle *h)
 static void nf_flow_offload_handle_put(struct nf_flow_offload_handle *h)
 { if (!h) return; assert(h->refs > 1); h->refs--; }
 /* Only while the adapter still holds the handle: the conntrack is the
- * handle's to keep, not the adapter's. */
+ * handle's to keep, not the adapter's. With when the hardware last carried
+ * the direction, which the conntrack's tracker judges a stream by. */
 static void nf_flow_offload_handle_account(struct nf_flow_offload_handle *h, unsigned dir,
-                                           u64 packets, u64 bytes)
-{ assert(h->refs > 1 && dir < 2); h->packets[dir] += packets; h->bytes[dir] += bytes; h->reports++; }
+                                           u64 packets, u64 bytes, unsigned long lastused)
+{
+    assert(h->refs > 1 && dir < 2);
+    h->packets[dir] += packets;
+    h->bytes[dir] += bytes;
+    h->reports++;
+    h->carried = lastused;
+}
 /* When the adapter's own pass says the flow was last used. */
 static void nf_flow_offload_handle_used(struct nf_flow_offload_handle *h, unsigned long lastused)
 { assert(h->refs > 1); h->used = lastused; h->used_reports++; }
@@ -6630,8 +6637,10 @@ static void test_connections(void)
         for (unsigned i = 0; i < ARRAY_SIZE(entries); i++) {
             entries[i]->hw->stats.packets += 3;
             entries[i]->hw->stats.bytes += 300;
+            entries[i]->hw->stats.lastused = (u32)jiffies - 4;
             added += 3;
         }
+        handle.carried = 0;
         retiring = FT_STATS_BATCH + 44;
         retiring_slot = &entries[retiring];
         waiter = retire_unreached;
@@ -6639,6 +6648,8 @@ static void test_connections(void)
         assert(!cdx_info->ctrl.mutex && !waiter && !retiring_slot);
         assert(entries[retiring]->pass != ft_stats_pass && !entries[retiring]->reported.packets);
         assert(handle.packets[0] + handle.packets[1] == counted + added);
+        /* Each delta with when its direction was last carried. */
+        assert(handle.carried == jiffies - 4);
         assert(handle.used_reports == used + ARRAY_SIZE(entries) - 1);
         assert(let_waiters == waits + (ARRAY_SIZE(entries) - 1) / FT_STATS_BATCH);
         /* Queued by the install while it let others in, and by its own end. */
@@ -11644,6 +11655,8 @@ static void test_teardown_delta(void)
     assert(!cls.stats.pkts && !cls.stats.bytes);
     assert(handle.packets[0] == 5 && handle.bytes[0] == 5 * 284 && !handle.packets[1]);
     assert(handle.reports == 1 && handle.refs == 1);
+    /* With when the hardware last carried it, as a read gives it. */
+    assert(handle.carried == 995);
     flush_work(&ft_settle_work);
     cls.command = FLOW_CLS_REPLACE;
     assert(ft_replace(&binding, &cls) == 0);

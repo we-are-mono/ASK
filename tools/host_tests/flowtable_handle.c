@@ -41,10 +41,28 @@ static u32 flowtable_clock = 1000;
 #define HZ 10
 #define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
 struct nf_flow_offload_handle;
-/* One count for every reference, the flow's and the handle's alike. */
+/* One count for every reference, the flow's and the handle's alike; and the
+ * protocol and UDP stream threshold a carried packet is judged by, which
+ * this test's connections never reach (flowtable_teardown_stats.c does). */
 struct nf_conntrack { int unused; };
-struct nf_conn { struct nf_conntrack ct_general; unsigned refs; bool dying; unsigned long status; };
+struct nf_conn {
+    struct nf_conntrack ct_general;
+    unsigned refs;
+    bool dying;
+    unsigned long status;
+    uint8_t protonum;
+    union { struct { unsigned long stream_ts; } udp; } proto;
+};
 enum { IPS_OFFLOAD_BIT = 14, IPS_HW_OFFLOAD_BIT = 15 };
+#define IPS_ASSURED_BIT 2
+#define IPS_SEEN_REPLY (1UL << 1)
+#define IPS_ASSURED (1UL << IPS_ASSURED_BIT)
+#define IPS_NAT_CLASH (1UL << 12)
+#define IPPROTO_UDP 17
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+static unsigned long __attribute__((unused)) jiffies = 1000;
+static uint8_t __attribute__((unused)) nf_ct_protonum(const struct nf_conn *ct)
+{ return ct->protonum; }
 static void clear_bit(unsigned bit, unsigned long *p) { *p &= ~(1UL << bit); }
 static void nf_conntrack_get(struct nf_conntrack *nfct)
 { struct nf_conn *ct = (struct nf_conn *)nfct; assert(ct->refs); ct->refs++; }
@@ -159,7 +177,7 @@ static bool nf_ct_is_dying(struct nf_conn *ct) { return ct->dying; }
 #define likely(v) (v)
 static bool __attribute__((unused)) test_and_set_bit(unsigned bit, unsigned long *p)
 { bool old = (*p >> bit) & 1; *p |= 1UL << bit; return old; }
-enum ip_conntrack_events { IPCT_REPLY = 3 };
+enum ip_conntrack_events { IPCT_REPLY = 3, IPCT_ASSURED = 4 };
 static unsigned reply_events;
 static int __attribute__((unused)) nf_conntrack_event(enum ip_conntrack_events event, struct nf_conn *ct)
 { assert(event == IPCT_REPLY && test_bit(IPS_SEEN_REPLY_BIT, &ct->status)); return ++reply_events; }
@@ -325,7 +343,7 @@ int main(void)
      * replied, as it would have marked it before the flow went. */
     grace_period(); assert(allocations == 1 && ct.refs == 1);
     assert(!test_bit(IPS_SEEN_REPLY_BIT, &ct.status));
-    nf_flow_offload_handle_account(old, FLOW_OFFLOAD_DIR_REPLY, 3, 300);
+    nf_flow_offload_handle_account(old, FLOW_OFFLOAD_DIR_REPLY, 3, 300, jiffies);
     assert(acct_packets[1] == 3 && acct_bytes[1] == 300 && !acct_packets[0]);
     assert(test_bit(IPS_SEEN_REPLY_BIT, &ct.status) && reply_events == 1);
 
@@ -352,7 +370,7 @@ int main(void)
     /* A table that does not count folds nothing, as the handle last saw it. */
     table.flags = 0;
     flow = new_flow(&ct); assert(flow_offload_add(&table, flow) == 0);
-    nf_flow_offload_handle_account(flow->hw_handle, FLOW_OFFLOAD_DIR_ORIGINAL, 5, 500);
+    nf_flow_offload_handle_account(flow->hw_handle, FLOW_OFFLOAD_DIR_ORIGINAL, 5, 500, jiffies);
     assert(!acct_packets[0]);
     flow_offload_del(&table, flow); grace_period(); assert(!allocations && !ct.refs);
     table.flags = NF_FLOWTABLE_COUNTER;

@@ -1530,6 +1530,20 @@ hands the conntrack back with its state's whole timeout, less the flowtable's
 own only if the flow expired idle (patch 142), so a flow torn down live goes on
 in the same connection.
 
+Every delta, read or reported, and every frame the software fast path forwards,
+is also put to the connection's tracker as conntrack would have put the packets
+(`nf_flow_ct_used()`, patch 175): a replied UDP connection carrying a packet
+after its stream threshold, two seconds in, is assured, and a GRE one on the
+next carried packet after the reply. The flowtable takes a UDP flow well before
+that threshold, and early drop spares only assured connections, so without it
+every offloaded UDP stream -- a VPN, a call -- was evicted first once the table
+filled (A409). A delta counts as carried when the hardware last carried its
+direction: the adapter reports that time with each delta (context version 17),
+and a statistics read's reply carries it per direction. The listing shows an
+offloaded connection `[HW_OFFLOAD]` or `[OFFLOAD]` in place of `[ASSURED]`, in
+`/proc/net/nf_conntrack` and `conntrack -L` alike; the status bit is read with
+`conntrack -L --status ASSURED`.
+
 Deleting a table needs nothing more, and must not tear its flows down before
 the unbind. nftables unbinds a deleted table's devices while its chains still
 run -- `nft_flush_table()` queues the flowtable's deletion ahead of its

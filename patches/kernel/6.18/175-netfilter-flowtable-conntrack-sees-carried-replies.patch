@@ -23,43 +23,87 @@ the last delta, after a teardown has handed the conntrack back: it goes back
 with the unreplied timeout, which no longer has the flowtable's taken off a
 flow torn down live, and is marked as the delta arrives.
 
+Nor does any packet the flowtable carries reach the connection's tracker,
+which assures a UDP stream: a packet of a replied connection once two
+seconds have passed since it opened (nf_conntrack_udp_packet()), or any
+packet of a replied GRE one. The flowtable takes a UDP flow before then,
+so a stream it carries is never assured, and conntrack's early drop, which
+spares only assured connections, offloaded or not, evicts it ahead of every
+stream the stack carries once the table fills. Put each frame the software
+path forwards to the tracker as carried now, and each count a driver hands
+back as carried when the hardware last carried its direction: a statistics
+read's reply has it per direction, and a driver now reports it with each
+delta (context version 17). As in nf_conntrack_in(), the tracker sees a
+packet before a reply marks the connection replied, so the reply that
+answers a stream does not assure it, and a clashing NAT entry is never
+assured.
+
 act_ct does not need this: it keeps a UDP flow's replies in conntrack until
 the connection is assured, which takes a reply. The bpf flow lookup, built
 only with BTF, still forwards replies without it.
 
 Signed-off-by: Tomaz Zaman <tomaz@mono.si>
 ---
- include/net/netfilter/nf_flow_table.h |  5 ++++-
- net/netfilter/nf_flow_table_core.c    | 30 ++++++++++++++++++++++++++-
- net/netfilter/nf_flow_table_ip.c      | 10 ++++++---
- net/netfilter/nf_flow_table_offload.c |  2 ++
- 4 files changed, 42 insertions(+), 5 deletions(-)
+ include/net/flow_offload.h            |  7 ++-
+ include/net/netfilter/nf_flow_table.h | 13 ++++-
+ net/netfilter/nf_flow_table_core.c    | 75 ++++++++++++++++++++++++++-
+ net/netfilter/nf_flow_table_ip.c      | 12 +++--
+ net/netfilter/nf_flow_table_offload.c |  8 +++
+ 5 files changed, 106 insertions(+), 9 deletions(-)
 
+diff --git a/include/net/flow_offload.h b/include/net/flow_offload.h
+index 4dde68e417a1b..dafe1b3e141a0 100644
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -738,8 +738,11 @@ struct nf_flow_tunnel;
+  * when it was released had nowhere to report to.
+  * Version 16 lets a driver that reads its counters on its own say when a flow
+  * was last used (nf_flow_offload_handle_used()): while it keeps saying so,
+- * Netfilter keeps the flow alive from that and sends it no FLOW_CLS_STATS. */
+-#define FLOW_CLS_HAS_NF_CONTEXT 16
++ * Netfilter keeps the flow alive from that and sends it no FLOW_CLS_STATS.
++ * Version 17 has a driver say, with each delta it reports through
++ * nf_flow_offload_handle_account(), when the hardware last carried the
++ * direction, which is when its packets reach the connection's tracker. */
++#define FLOW_CLS_HAS_NF_CONTEXT 17
+ struct flow_cls_offload {
+ 	const struct nf_conn *nf_ct;
+ 	struct dst_entry *nf_dst;
 diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
-index c733e490b32a1..44df191892097 100644
+index 75335a0e16609..23ba28b4b65eb 100644
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -344,7 +344,8 @@ void nf_flow_offload_handle_watch(struct nf_flow_offload_handle *handle);
+@@ -347,10 +347,15 @@ void nf_flow_offload_handle_watch(struct nf_flow_offload_handle *handle);
   * asked of it any more. The handle holds the conntrack, so the count reaches
   * it after the flow, the table and the driver's binding are gone; the
   * conntrack's table entry still expires as before, only its memory waits for
 - * the handle. */
 + * the handle. Reply packets in it mark the conntrack replied whether the
-+ * table counts or not (nf_flow_ct_seen_reply()). */
++ * table counts or not (nf_flow_ct_seen_reply()). lastused is when the
++ * hardware last carried the direction, in jiffies, as a counter read's reply
++ * gives it: the delta's packets are put to the connection's tracker as
++ * carried then (nf_flow_ct_used()). */
  void nf_flow_offload_handle_account(struct nf_flow_offload_handle *handle,
  				    enum flow_offload_tuple_dir dir,
- 				    u64 packets, u64 bytes);
-@@ -372,6 +373,8 @@ void nf_flow_offload_handle_used(struct nf_flow_offload_handle *handle,
+-				    u64 packets, u64 bytes);
++				    u64 packets, u64 bytes,
++				    unsigned long lastused);
+ /* A driver that reads its directions' counters on its own, reporting each
+  * delta through nf_flow_offload_handle_account() as it reads it, says here
+  * when the flow was last used, after the deltas. For as long as it says so at
+@@ -375,6 +380,10 @@ void nf_flow_offload_handle_used(struct nf_flow_offload_handle *handle,
  /* Netfilter's own reading of the above; not for drivers. */
  bool nf_flow_offload_handle_reported(struct nf_flow_offload_handle *handle,
  				     u32 period, u32 *used, u32 *covered);
-+/* The flowtable's own: what a reply it carried tells the conntrack. */
++/* The flowtable's own: what a reply it carried tells the conntrack, and what
++ * a packet it carried tells the connection's tracker. */
 +void nf_flow_ct_seen_reply(struct nf_conn *ct);
++void nf_flow_ct_used(struct nf_conn *ct, unsigned long when);
  /* Netfilter's own sampling of the counter mode; not for drivers. */
  void nf_flow_offload_handle_counting(struct nf_flow_offload_handle *handle,
  				     bool counter);
 diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
-index 485958c7c5488..8b5045686010e 100644
+index fae9c6cca4eff..832d6e64bc1be 100644
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
 @@ -13,6 +13,7 @@
@@ -70,7 +114,7 @@ index 485958c7c5488..8b5045686010e 100644
  #include <net/netfilter/nf_conntrack_l4proto.h>
  #include <net/netfilter/nf_conntrack_tuple.h>
  
-@@ -85,11 +86,38 @@ void nf_flow_offload_handle_counting(struct nf_flow_offload_handle *handle,
+@@ -85,11 +86,81 @@ void nf_flow_offload_handle_counting(struct nf_flow_offload_handle *handle,
  		WRITE_ONCE(handle->counter, counter);
  }
  
@@ -97,13 +141,57 @@ index 485958c7c5488..8b5045686010e 100644
 +		nf_conntrack_event(IPCT_REPLY, ct);
 +}
 +
++/* What a packet the flowtable carried tells the connection's tracker, which
++ * nf_conntrack_in() runs on every packet before it marks a reply: a UDP
++ * connection already replied that carries a packet once its stream threshold
++ * has passed is a stream, and assured (nf_conntrack_udp_packet()); a replied
++ * GRE connection is assured outright (nf_conntrack_gre_packet()); and
++ * conntrack's listeners hear of it. The flowtable takes a UDP flow at its
++ * first reply or its second datagram, well before that threshold, and carries
++ * every packet after it around the tracker, in software and in hardware: a
++ * flow it carries would never be assured, and early drop, which spares only
++ * assured connections, would evict it ahead of any the stack carries. @when
++ * is when the packet was carried, in jiffies, and taken as no later than now.
++ * A clashing NAT entry is never assured, as conntrack never assures one; a
++ * dying conntrack is left alone.
++ */
++void nf_flow_ct_used(struct nf_conn *ct, unsigned long when)
++{
++	unsigned long status = READ_ONCE(ct->status);
++
++	if (likely(status & IPS_ASSURED) ||
++	    (status & (IPS_SEEN_REPLY | IPS_NAT_CLASH)) != IPS_SEEN_REPLY ||
++	    nf_ct_is_dying(ct))
++		return;
++
++	switch (nf_ct_protonum(ct)) {
++	case IPPROTO_UDP:
++		if (time_after(when, jiffies))
++			when = jiffies;
++		if (!time_after(when, ct->proto.udp.stream_ts))
++			return;
++		break;
++#ifdef CONFIG_NF_CT_PROTO_GRE
++	case IPPROTO_GRE:
++		break;
++#endif
++	default:
++		return;
++	}
++	if (!test_and_set_bit(IPS_ASSURED_BIT, &ct->status))
++		nf_conntrack_event(IPCT_ASSURED, ct);
++}
++
  void nf_flow_offload_handle_account(struct nf_flow_offload_handle *handle,
  				    enum flow_offload_tuple_dir dir,
- 				    u64 packets, u64 bytes)
+-				    u64 packets, u64 bytes)
++				    u64 packets, u64 bytes,
++				    unsigned long lastused)
  {
 -	if (handle && packets && READ_ONCE(handle->counter))
 +	if (!handle || !packets)
 +		return;
++	nf_flow_ct_used(handle->ct, lastused);
 +	if (dir == FLOW_OFFLOAD_DIR_REPLY)
 +		nf_flow_ct_seen_reply(handle->ct);
 +	if (READ_ONCE(handle->counter))
@@ -111,25 +199,27 @@ index 485958c7c5488..8b5045686010e 100644
  }
  EXPORT_SYMBOL_GPL(nf_flow_offload_handle_account);
 diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
-index 78f2fcc5b6c30..e515522baebee 100644
+index f0d86ac950dce..2d45efc9beadc 100644
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -301,7 +301,9 @@ static inline bool nf_flow_dst_check(const struct nf_flowtable *flowtable,
+@@ -301,7 +301,10 @@ static inline bool nf_flow_dst_check(const struct nf_flowtable *flowtable,
   * drops it when it is freed. Nothing is counted: the flowtable accounts the
   * frame itself, and no hook between here and the wire updates conntrack
   * accounting. A conntrack the frame arrived with -- one it carried out of a
 - * tunnel, say -- describes some other connection and is dropped first.
-+ * tunnel, say -- describes some other connection and is dropped first. A
-+ * reply also marks the connection replied, as reaching the stack would have
-+ * (nf_flow_ct_seen_reply()).
++ * tunnel, say -- describes some other connection and is dropped first. The
++ * frame is put to the connection's tracker, and a reply then marks the
++ * connection replied, as reaching the stack would have (nf_flow_ct_used(),
++ * nf_flow_ct_seen_reply()).
   */
  static void nf_flow_ct_set(struct sk_buff *skb, struct flow_offload *flow,
  			   enum flow_offload_tuple_dir dir)
-@@ -309,11 +311,13 @@ static void nf_flow_ct_set(struct sk_buff *skb, struct flow_offload *flow,
+@@ -309,11 +312,14 @@ static void nf_flow_ct_set(struct sk_buff *skb, struct flow_offload *flow,
  	struct nf_conn *ct = flow->ct;
  	enum ip_conntrack_info ctinfo;
  
 -	if (dir == FLOW_OFFLOAD_DIR_ORIGINAL)
++	nf_flow_ct_used(ct, jiffies);
 +	if (dir == FLOW_OFFLOAD_DIR_ORIGINAL) {
  		ctinfo = test_bit(IPS_SEEN_REPLY_BIT, &ct->status) ?
  			 IP_CT_ESTABLISHED : IP_CT_NEW;
@@ -142,15 +232,21 @@ index 78f2fcc5b6c30..e515522baebee 100644
  	nf_reset_ct(skb);
  	nf_conntrack_get(&ct->ct_general);
 diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
-index ec56982ebf841..033b07e6f7870 100644
+index ec56982ebf841..1c41b4ae7a1ca 100644
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
-@@ -1150,6 +1150,8 @@ static void flow_offload_work_stats(struct flow_offload_work *offload)
+@@ -1150,6 +1150,14 @@ static void flow_offload_work_stats(struct flow_offload_work *offload)
  	offload->flow->timeout = max_t(u64, offload->flow->timeout,
  				       lastused + flow_offload_get_timeout(offload->flow));
  
-+	if (stats[1].pkts)
++	/* Each direction's packets as carried when it was last used, both before
++	 * the reply marks the connection replied, as the read gives no order. */
++	if (stats[0].pkts)
++		nf_flow_ct_used(offload->flow->ct, stats[0].lastused);
++	if (stats[1].pkts) {
++		nf_flow_ct_used(offload->flow->ct, stats[1].lastused);
 +		nf_flow_ct_seen_reply(offload->flow->ct);
++	}
  	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER) {
  		if (stats[0].pkts)
  			nf_ct_acct_add(offload->flow->ct,

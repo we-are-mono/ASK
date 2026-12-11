@@ -10,7 +10,10 @@
  * the stack, or a second accounting update fails here. A reply forwarded here
  * never reaches conntrack, so the forward step marks the connection replied
  * itself; without that, a connection answered only through the flowtable
- * stays unanswered to conntrack.
+ * stays unanswered to conntrack. Nor does any frame forwarded here reach the
+ * connection's tracker, which assures a UDP stream, so the forward step puts
+ * each to it, before a reply marks the connection replied, as conntrack
+ * would have.
  */
 #include <assert.h>
 #include <stdbool.h>
@@ -125,6 +128,19 @@ static void __attribute__((unused)) nf_flow_ct_seen_reply(struct nf_conn *ct)
         marked++;
     }
 }
+/* And what it tells the connection's tracker, which conntrack runs before it
+ * marks a reply (nf_conntrack_in()): every carried frame is put to it, as
+ * carried now, and the first reply finds the connection not yet replied. */
+static unsigned long __attribute__((unused)) jiffies = 7340;
+static unsigned used;
+static unsigned long used_at;
+static bool used_replied;
+static void __attribute__((unused)) nf_flow_ct_used(struct nf_conn *ct, unsigned long when)
+{
+    used++;
+    used_at = when;
+    used_replied = test_bit(IPS_SEEN_REPLY_BIT, &ct->status);
+}
 
 #include "flowtable_ct_production.inc"
 
@@ -153,7 +169,7 @@ static void family(forward_fn fn)
     struct flow_offload flow = { .ct = &ct };
     struct sk_buff skb = { 0 };
 
-    accounted = rewritten = 0;
+    accounted = rewritten = used = 0;
     flow.tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.dir = FLOW_OFFLOAD_DIR_ORIGINAL;
     flow.tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.dir = FLOW_OFFLOAD_DIR_REPLY;
     flow.tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.mtu = 1500;
@@ -166,6 +182,9 @@ static void family(forward_fn fn)
     assert(skb_nfct(&skb) == &ct.ct_general && ct.ct_general.use == 2);
     assert((skb._nfct & 7) == IP_CT_ESTABLISHED);
     assert(accounted == 1 && ct.acct_packets[FLOW_OFFLOAD_DIR_ORIGINAL] == 1);
+    /* Put to the connection's tracker too, as carried now: what assures a
+     * UDP stream that conntrack no longer sees (A409). */
+    assert(used == 1 && used_at == jiffies);
     nf_reset_ct(&skb);            /* the skb is freed */
     assert(ct.ct_general.use == 1);
 
@@ -173,6 +192,7 @@ static void family(forward_fn fn)
     assert(skb_nfct(&skb) == &ct.ct_general && ct.ct_general.use == 2);
     assert((skb._nfct & 7) == IP_CT_ESTABLISHED_REPLY);
     assert(accounted == 2 && ct.acct_packets[FLOW_OFFLOAD_DIR_REPLY] == 1);
+    assert(used == 2 && used_at == jiffies);
     nf_reset_ct(&skb);
 
     /* An original-direction frame before any reply is a new connection's,
@@ -186,15 +206,19 @@ static void family(forward_fn fn)
      * here answers the connection as the stack would have seen it do, so
      * the conntrack is marked replied and the original direction's next
      * frame is an established connection's. */
-    unsigned counted = accounted, rewrites = rewritten;
+    unsigned counted = accounted, rewrites = rewritten, carried = used;
     marked = 0;
     too_big = true;
     assert(forward(fn, &table, &flow, FLOW_OFFLOAD_DIR_REPLY, &skb) == 0);
     too_big = false;
     assert(!skb._nfct && !test_bit(IPS_SEEN_REPLY_BIT, &ct.status) && !marked);
+    assert(used == carried);
     assert(forward(fn, &table, &flow, FLOW_OFFLOAD_DIR_REPLY, &skb) == 1);
     assert((skb._nfct & 7) == IP_CT_ESTABLISHED_REPLY);
     assert(test_bit(IPS_SEEN_REPLY_BIT, &ct.status) && marked == 1);
+    /* The tracker saw the first reply before it was marked one, as
+     * conntrack's would: a reply does not assure the stream it answers. */
+    assert(used == carried + 1 && !used_replied);
     nf_reset_ct(&skb);
     assert(forward(fn, &table, &flow, FLOW_OFFLOAD_DIR_ORIGINAL, &skb) == 1);
     assert((skb._nfct & 7) == IP_CT_ESTABLISHED);
@@ -226,6 +250,7 @@ static void family(forward_fn fn)
      * gives it a conntrack of its own, and a reference taken here would be
      * one nothing puts. */
     unsigned before = accounted;
+    carried = used;
     bool *exits[] = { &too_big, &closing, &stale_route, &unwritable };
     for (unsigned i = 0; i < sizeof(exits) / sizeof(exits[0]); i++) {
         *exits[i] = true;
@@ -233,6 +258,7 @@ static void family(forward_fn fn)
                (exits[i] == &unwritable ? -1 : 0));
         *exits[i] = false;
         assert(!skb._nfct && ct.ct_general.use == 1 && accounted == before);
+        assert(used == carried);
     }
     assert(flow.torn_down && rewritten == 5);
     assert(ct.ct_general.use == 1 && other.ct_general.use == 1);

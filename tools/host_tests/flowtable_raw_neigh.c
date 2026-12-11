@@ -104,7 +104,13 @@ struct neighbour {
 	seqlock_t ha_lock;
 	unsigned char ha[MAX_ADDR_LEN];
 };
-struct nf_conn { u64 packets[2], bytes[2]; unsigned int seen_reply; };
+/* The conntrack's counters, how often a reply marked it replied, and how
+ * often a carried packet was put to its tracker and when the last was. */
+struct nf_conn {
+	u64 packets[2], bytes[2];
+	unsigned int seen_reply, used;
+	unsigned long used_at;
+};
 struct nf_flowtable { bool use_hw_handles, use_neigh; unsigned int flags; };
 struct flow_offload_tuple {
 	struct in_addr src_v4, dst_v4;
@@ -249,6 +255,13 @@ static inline void nf_ct_acct_update(struct nf_conn *ct, u32 dir, unsigned int b
 static inline void nf_flow_ct_seen_reply(struct nf_conn *ct)
 {
 	ct->seen_reply++;
+}
+
+static inline void __attribute__((unused)) nf_flow_ct_used(struct nf_conn *ct,
+							   unsigned long when)
+{
+	ct->used++;
+	ct->used_at = when;
 }
 
 /* The neighbour layer's state machine behind neigh_event_send(): a stale
@@ -425,6 +438,8 @@ static void forward(unsigned int s)
 		expect(ret == -EHOSTUNREACH, "the raw path answered %d, not -EHOSTUNREACH", ret);
 		expect(packet.ip.ttl == before && !seen.refreshes && !xmit.dev,
 		       "the packet was refused, but not untouched");
+		expect(!conntrack.used, "a packet given back to the stack was put to the "
+		       "conntrack's tracker, which the stack puts it to itself");
 		expect(!seen.event_sends,
 		       "resolution was started here (__neigh_event_send()) for a packet given "
 		       "back to the stack, whose output starts it with the packet queued");
@@ -440,6 +455,13 @@ static void forward(unsigned int s)
 	       "the packet goes out to %s, not the entry's address", mac(xmit.h_dest));
 	expect(packet.ip.ttl == before - 1 && seen.refreshes == 1,
 	       "the forwarded packet's TTL or the flow's refresh is wrong");
+	/* The packet goes around conntrack, which would have put it to the
+	 * connection's tracker -- what assures a UDP stream -- so it is put
+	 * there here, as carried now (A409). */
+	expect(conntrack.used == 1 && conntrack.used_at == jiffies,
+	       "the carried packet was put to the conntrack's tracker %u times, the last at "
+	       "%lu, not once at %lu (nf_flow_ct_used())", conntrack.used, conntrack.used_at,
+	       jiffies);
 	if (states[s].nud & NUD_CONNECTED) {
 		expect(!seen.event_sends,
 		       "a confirmed entry was handed to the neighbour layer's state machine "
