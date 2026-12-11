@@ -30,11 +30,22 @@ passed it over until then or only carried a link-down flag its device does
 not ignore, and the report shows the flags as they are left. It now says
 which (fib_nh_notifier_info.revived), so that a driver need not take a
 carrier coming back where no lookup saw it go for a route change; the
-reports themselves are made as before, for those who depend on them. In
-either family a multipath member the last rebalance left without a share
-counts as passed over, whatever the setting says by then: multipath
-lookups pick members by those shares, and only the rebalance that follows
-its return gives it one.
+reports themselves are made as before, for those who depend on them. A
+multipath member the last rebalance left without a share counts as passed
+over, whatever the setting says by then: multipath lookups pick members by
+those shares. And a rebalance a sync makes that gives any member a share or
+takes one away moves the route's lookups, whichever member's transition ran
+it and whatever that member reports: IPv4's syncs then announce every IPv4
+route changed (0/0, the route's prefix being unknown there), IPv6's the
+route's prefix.
+
+A change to ignore_routes_with_linkdown moves every lookup whose route has
+its link down, and neither family told anyone but user space. Each sysctl,
+and an IPv4 interface's IFLA_INET_CONF, now raises its family's route event
+for the whole family, 0/0 or ::/0, once every cached route is invalid
+(rt_cache_flush(), rt_genid_bump_ipv6()), whenever the value lookups read
+changes: an IPv4 interface's own or the default while all's is clear, or
+all's; an IPv6 interface's, all's counting where it changed one.
 
 Each flow records the XFRM policy generation it was created under. While
 any policy or blocking default exists, a table whose driver uses handles
@@ -117,18 +128,21 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  include/net/flow.h                        |   2 +
  include/net/flow_offload.h                |  47 ++++
  include/net/ip6_fib.h                     |   1 +
+ include/net/ip6_route.h                   |   2 +-
  include/net/ip_fib.h                      |   6 +
- include/net/netevent.h                    |  32 +++
+ include/net/netevent.h                    |  36 +++
  include/net/netfilter/nf_conntrack_acct.h |   3 +-
  include/net/netfilter/nf_flow_table.h     | 122 +++++++++
  include/net/netns/xfrm.h                  |   2 +
  include/net/xfrm.h                        | 106 +++++++-
  net/core/dev.c                            |   2 +-
- net/ipv4/fib_semantics.c                  |  36 ++-
+ net/ipv4/devinet.c                        |  35 ++-
+ net/ipv4/fib_semantics.c                  |  84 ++++++-
  net/ipv4/fib_trie.c                       |  20 ++
  net/ipv4/route.c                          |   3 +-
+ net/ipv6/addrconf.c                       |  29 ++-
  net/ipv6/ip6_fib.c                        |  25 ++
- net/ipv6/route.c                          |  22 ++
+ net/ipv6/route.c                          |  53 +++-
  net/netfilter/nf_conntrack_core.c         |   3 +-
  net/netfilter/nf_flow_table_core.c        | 291 +++++++++++++++++++++-
  net/netfilter/nf_flow_table_inet.c        |   3 +
@@ -141,7 +155,7 @@ Signed-off-by: Tomaz Zaman <tomaz@mono.si>
  net/xfrm/xfrm_policy.c                    | 127 +++++++++-
  net/xfrm/xfrm_state.c                     |  26 +-
  net/xfrm/xfrm_user.c                      |   3 +
- 29 files changed, 1402 insertions(+), 123 deletions(-)
+ 32 files changed, 1530 insertions(+), 144 deletions(-)
 
 diff --git a/drivers/net/bonding/bond_main.c b/drivers/net/bonding/bond_main.c
 index 9b46eabf2ebaa..36032d1e3a712 100644
@@ -468,6 +482,19 @@ index 9f8b6814a96a0..94ab5c45c8c62 100644
  
  void fib6_metric_set(struct fib6_info *f6i, int metric, u32 val);
  static inline bool fib6_metric_locked(struct fib6_info *f6i, int metric)
+diff --git a/include/net/ip6_route.h b/include/net/ip6_route.h
+index 956ebbebd53cf..00b914b42e481 100644
+--- a/include/net/ip6_route.h
++++ b/include/net/ip6_route.h
+@@ -210,7 +210,7 @@ void rt6_clean_tohost(struct net *net, struct in6_addr *gateway);
+ void rt6_sync_up(struct net_device *dev, unsigned char nh_flags);
+ void rt6_disable_ip(struct net_device *dev, unsigned long event);
+ void rt6_sync_down_dev(struct net_device *dev, unsigned long event);
+-void rt6_multipath_rebalance(struct fib6_info *f6i);
++bool rt6_multipath_rebalance(struct fib6_info *f6i);
+ 
+ void rt6_uncached_list_add(struct rt6_info *rt);
+ void rt6_uncached_list_del(struct rt6_info *rt);
 diff --git a/include/net/ip_fib.h b/include/net/ip_fib.h
 index 040eed88fc672..388ba0bc1a66f 100644
 --- a/include/net/ip_fib.h
@@ -486,7 +513,7 @@ index 040eed88fc672..388ba0bc1a66f 100644
  
  int call_fib4_notifier(struct notifier_block *nb,
 diff --git a/include/net/netevent.h b/include/net/netevent.h
-index 1be3757a8b7f0..a98d45128798e 100644
+index 1be3757a8b7f0..3defd8a3855f4 100644
 --- a/include/net/netevent.h
 +++ b/include/net/netevent.h
 @@ -2,6 +2,9 @@
@@ -507,14 +534,17 @@ index 1be3757a8b7f0..a98d45128798e 100644
  struct dst_entry;
  struct neighbour;
  struct notifier_block ;
-@@ -23,6 +27,29 @@ struct netevent_redirect {
+@@ -23,6 +27,33 @@ struct netevent_redirect {
  	const void *daddr;
  };
  
 +/* A committed IPv4 FIB alias change, including aliases omitted from the
-+ * selected-route FIB notifier. Called under RTNL, with borrowed stack data.
-+ * Consumers must not veto the change or retain the event. Match all tables
-+ * conservatively unless the complete policy lookup context is available.
++ * selected-route FIB notifier. Called under RTNL, with borrowed stack data;
++ * a change to ignore_routes_with_linkdown, which moves lookups without
++ * changing an alias, is raised as 0/0 from its sysctl, without RTNL but once
++ * every cached route is invalid. Consumers must not veto the change or retain
++ * the event. Match all tables conservatively unless the complete policy
++ * lookup context is available.
 + */
 +struct netevent_ipv4_route {
 +	struct net *net;
@@ -526,7 +556,8 @@ index 1be3757a8b7f0..a98d45128798e 100644
 + * Unlike IPv4 this is emitted under the table's tb6_lock and not always under
 + * RTNL: router advertisements install and withdraw routes from softirq. A
 + * consumer must therefore be safe in atomic context, and must not assume RTNL
-+ * excludes a change while it validates a route it looked up earlier.
++ * excludes a change while it validates a route it looked up earlier. A change
++ * to ignore_routes_with_linkdown is raised as ::/0, under RTNL.
 + */
 +struct netevent_ipv6_route {
 +	struct net *net;
@@ -537,7 +568,7 @@ index 1be3757a8b7f0..a98d45128798e 100644
  enum netevent_notif_type {
  	NETEVENT_NEIGH_UPDATE = 1, /* arg is struct neighbour ptr */
  	NETEVENT_REDIRECT,	   /* arg is struct netevent_redirect ptr */
-@@ -30,6 +57,11 @@ enum netevent_notif_type {
+@@ -30,6 +61,11 @@ enum netevent_notif_type {
  	NETEVENT_IPV4_MPATH_HASH_UPDATE, /* arg is struct net ptr */
  	NETEVENT_IPV6_MPATH_HASH_UPDATE, /* arg is struct net ptr */
  	NETEVENT_IPV4_FWD_UPDATE_PRIORITY_UPDATE, /* arg is struct net ptr */
@@ -975,11 +1006,140 @@ index f81c35b1e5132..4bc83181cafcc 100644
  
  		if (WARN_ON_ONCE(last_dev == ctx.dev))
  			return -1;
+diff --git a/net/ipv4/devinet.c b/net/ipv4/devinet.c
+index 5374aa7e1ffa1..59f741402666b 100644
+--- a/net/ipv4/devinet.c
++++ b/net/ipv4/devinet.c
+@@ -59,6 +59,7 @@
+ #include <net/ip.h>
+ #include <net/route.h>
+ #include <net/ip_fib.h>
++#include <net/netevent.h>
+ #include <net/rtnetlink.h>
+ #include <net/net_namespace.h>
+ #include <net/addrconf.h>
+@@ -2093,11 +2094,34 @@ static int inet_validate_link_af(const struct net_device *dev,
+ 	return 0;
+ }
+ 
++/* Every lookup reads ignore_routes_with_linkdown as it runs
++ * (ip_ignore_linkdown()), so a change to it moves the lookups whose routes
++ * have their link down, with no route added or deleted to say so. Have those
++ * who follow the routes take it as a change to every IPv4 route, as a route's
++ * own is announced (NETEVENT_IPV4_ROUTE_UPDATE, a 0/0 prefix), once every
++ * cached route is invalid: what was routed before is then routed again,
++ * whoever validates it, with no lock held across the two. A value is an
++ * interface's or the default's, which interfaces not set on their own take,
++ * or-ed with all's: with all's set, neither changes what lookups do. Set by
++ * the sysctl (devinet_conf_proc()) or an interface's IFLA_INET_CONF.
++ */
++static void devinet_linkdown_changed(struct net *net, struct ipv4_devconf *cnf)
++{
++	struct netevent_ipv4_route event = { .net = net };
++
++	if (cnf != net->ipv4.devconf_all &&
++	    IPV4_DEVCONF_ALL_RO(net, IGNORE_ROUTES_WITH_LINKDOWN))
++		return;
++	rt_cache_flush(net);
++	call_netevent_notifiers(NETEVENT_IPV4_ROUTE_UPDATE, &event);
++}
++
+ static int inet_set_link_af(struct net_device *dev, const struct nlattr *nla,
+ 			    struct netlink_ext_ack *extack)
+ {
+ 	struct in_device *in_dev = __in_dev_get_rtnl(dev);
+ 	struct nlattr *a, *tb[IFLA_INET_MAX+1];
++	bool linkdown = false;
+ 	int rem;
+ 
+ 	if (!in_dev)
+@@ -2107,9 +2131,17 @@ static int inet_set_link_af(struct net_device *dev, const struct nlattr *nla,
+ 		return -EINVAL;
+ 
+ 	if (tb[IFLA_INET_CONF]) {
+-		nla_for_each_nested(a, tb[IFLA_INET_CONF], rem)
++		nla_for_each_nested(a, tb[IFLA_INET_CONF], rem) {
++			int old = in_dev->cnf.data[nla_type(a) - 1];
++
+ 			ipv4_devconf_set(in_dev, nla_type(a), nla_get_u32(a));
++			if (nla_type(a) == IPV4_DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN &&
++			    old != in_dev->cnf.data[nla_type(a) - 1])
++				linkdown = true;
++		}
+ 	}
++	if (linkdown)
++		devinet_linkdown_changed(dev_net(dev), &in_dev->cnf);
+ 
+ 	return 0;
+ }
+@@ -2510,6 +2542,7 @@ static int devinet_conf_proc(const struct ctl_table *ctl, int write,
+ 			inet_netconf_notify_devconf(net, RTM_NEWNETCONF,
+ 						    NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN,
+ 						    ifindex, cnf);
++			devinet_linkdown_changed(net, cnf);
+ 		}
+ 	}
+ 
 diff --git a/net/ipv4/fib_semantics.c b/net/ipv4/fib_semantics.c
-index d194701fe0adf..7640deef2d2b5 100644
+index d194701fe0adf..d1d28a184ceae 100644
 --- a/net/ipv4/fib_semantics.c
 +++ b/net/ipv4/fib_semantics.c
-@@ -1875,12 +1875,36 @@ int fib_sync_down_addr(struct net_device *dev, __be32 local)
+@@ -47,6 +47,7 @@
+ #include <net/lwtunnel.h>
+ #include <net/fib_notifier.h>
+ #include <net/addrconf.h>
++#include <net/netevent.h>
+ 
+ #include "fib_lookup.h"
+ 
+@@ -856,14 +857,18 @@ static int fib_get_nhs(struct fib_info *fi, struct rtnexthop *rtnh,
+ 	return ret;
+ }
+ 
+-/* only called when fib_nh is integrated into fib_info */
+-static void fib_rebalance(struct fib_info *fi)
++/* only called when fib_nh is integrated into fib_info. Whether a member
++ * gained a share or lost its own: the route's lookups move then, whichever
++ * member's transition rebalanced it.
++ */
++static bool fib_rebalance(struct fib_info *fi)
+ {
++	bool moved = false;
+ 	int total;
+ 	int w;
+ 
+ 	if (fib_info_num_path(fi) < 2)
+-		return;
++		return false;
+ 
+ 	total = 0;
+ 	for_nexthops(fi) {
+@@ -892,8 +897,12 @@ static void fib_rebalance(struct fib_info *fi)
+ 							    total) - 1;
+ 		}
+ 
++		if ((atomic_read(&nexthop_nh->fib_nh_upper_bound) == -1) !=
++		    (upper_bound == -1))
++			moved = true;
+ 		atomic_set(&nexthop_nh->fib_nh_upper_bound, upper_bound);
+ 	} endfor_nexthops(fi);
++	return moved;
+ }
+ #else /* CONFIG_IP_ROUTE_MULTIPATH */
+ 
+@@ -906,7 +915,10 @@ static int fib_get_nhs(struct fib_info *fi, struct rtnexthop *rtnh,
+ 	return -EINVAL;
+ }
+ 
+-#define fib_rebalance(fi) do { } while (0)
++static inline bool fib_rebalance(struct fib_info *fi)
++{
++	return false;
++}
+ 
+ #endif /* CONFIG_IP_ROUTE_MULTIPATH */
+ 
+@@ -1875,12 +1887,52 @@ int fib_sync_down_addr(struct net_device *dev, __be32 local)
  	return ret;
  }
  
@@ -1003,6 +1163,22 @@ index d194701fe0adf..7640deef2d2b5 100644
 +#endif
 +}
 +
++/* A sync's rebalance gave a multipath member a share or took one away
++ * (fib_rebalance()): the route's lookups moved, though the member that moved
++ * them may report nothing -- one device's transition rebalances every member
++ * by the setting as it reads now, which a member's own report does not
++ * follow. The route's prefix and aliases are unknown here, so every IPv4
++ * route is announced changed, as a route's change is
++ * (NETEVENT_IPV4_ROUTE_UPDATE, here 0/0), in the sync's RTNL hold.
++ */
++static void fib_notify_rebalanced(struct net *net)
++{
++	struct netevent_ipv4_route event = { .net = net };
++
++	ASSERT_RTNL();
++	call_netevent_notifiers(NETEVENT_IPV4_ROUTE_UPDATE, &event);
++}
++
 +/* @revived, for FIB_EVENT_NH_ADD: whether lookups passed the nexthop over
 + * until the flags just taken off it (fib_nh_notifier_info).
 + */
@@ -1017,7 +1193,15 @@ index d194701fe0adf..7640deef2d2b5 100644
  	};
  
  	switch (event_type) {
-@@ -1985,7 +2009,7 @@ int fib_sync_down_dev(struct net_device *dev, unsigned long event, bool force)
+@@ -1954,6 +2006,7 @@ int fib_sync_down_dev(struct net_device *dev, unsigned long event, bool force)
+ 	struct hlist_head *head = fib_nh_head(dev);
+ 	struct fib_info *prev_fi = NULL;
+ 	int scope = RT_SCOPE_NOWHERE;
++	bool rebalanced = false;
+ 	struct fib_nh *nh;
+ 	int ret = 0;
+ 
+@@ -1985,7 +2038,7 @@ int fib_sync_down_dev(struct net_device *dev, unsigned long event, bool force)
  					break;
  				}
  				call_fib_nh_notifiers(nexthop_nh,
@@ -1026,7 +1210,29 @@ index d194701fe0adf..7640deef2d2b5 100644
  				dead++;
  			}
  #ifdef CONFIG_IP_ROUTE_MULTIPATH
-@@ -2131,6 +2155,8 @@ int fib_sync_up(struct net_device *dev, unsigned char nh_flags)
+@@ -2009,9 +2062,12 @@ int fib_sync_down_dev(struct net_device *dev, unsigned long event, bool force)
+ 			ret++;
+ 		}
+ 
+-		fib_rebalance(fi);
++		if (fib_rebalance(fi))
++			rebalanced = true;
+ 	}
+ 
++	if (rebalanced)
++		fib_notify_rebalanced(dev_net(dev));
+ 	return ret;
+ }
+ 
+@@ -2100,6 +2156,7 @@ static void fib_select_default(const struct flowi4 *flp, struct fib_result *res)
+  */
+ int fib_sync_up(struct net_device *dev, unsigned char nh_flags)
+ {
++	bool rebalanced = false;
+ 	struct fib_info *prev_fi;
+ 	struct hlist_head *head;
+ 	struct fib_nh *nh;
+@@ -2131,6 +2188,8 @@ int fib_sync_up(struct net_device *dev, unsigned char nh_flags)
  		prev_fi = fi;
  		alive = 0;
  		change_nexthops(fi) {
@@ -1035,7 +1241,7 @@ index d194701fe0adf..7640deef2d2b5 100644
  			if (!(nexthop_nh->fib_nh_flags & nh_flags)) {
  				alive++;
  				continue;
-@@ -2142,8 +2168,12 @@ int fib_sync_up(struct net_device *dev, unsigned char nh_flags)
+@@ -2142,8 +2201,12 @@ int fib_sync_up(struct net_device *dev, unsigned char nh_flags)
  			    !__in_dev_get_rtnl(dev))
  				continue;
  			alive++;
@@ -1049,6 +1255,20 @@ index d194701fe0adf..7640deef2d2b5 100644
  		} endfor_nexthops(fi)
  
  		if (alive > 0) {
+@@ -2151,9 +2214,12 @@ int fib_sync_up(struct net_device *dev, unsigned char nh_flags)
+ 			ret++;
+ 		}
+ 
+-		fib_rebalance(fi);
++		if (fib_rebalance(fi))
++			rebalanced = true;
+ 	}
+ 
++	if (rebalanced)
++		fib_notify_rebalanced(dev_net(dev));
+ 	return ret;
+ }
+ 
 diff --git a/net/ipv4/fib_trie.c b/net/ipv4/fib_trie.c
 index ebf26aae32d50..6f5fd9c536184 100644
 --- a/net/ipv4/fib_trie.c
@@ -1118,6 +1338,84 @@ index ef1a3395be44b..ef39e31e069d7 100644
  		    (ipv4_is_multicast(fl4->daddr) || !fl4->flowi4_l3mdev)) {
  			/* Apparently, routing tables are wrong. Assume,
  			 * that the destination is on link.
+diff --git a/net/ipv6/addrconf.c b/net/ipv6/addrconf.c
+index 8f651cafcb2a5..fa4af6342858d 100644
+--- a/net/ipv6/addrconf.c
++++ b/net/ipv6/addrconf.c
+@@ -75,6 +75,7 @@
+ #include <net/ndisc.h>
+ #include <net/ip6_route.h>
+ #include <net/addrconf.h>
++#include <net/netevent.h>
+ #include <net/tcp.h>
+ #include <net/ip.h>
+ #include <net/netlink.h>
+@@ -916,10 +917,12 @@ static int addrconf_fixup_forwarding(const struct ctl_table *table, int *p, int
+ 	return 0;
+ }
+ 
+-static void addrconf_linkdown_change(struct net *net, __s32 newf)
++/* Whether any interface's setting changed. */
++static bool addrconf_linkdown_change(struct net *net, __s32 newf)
+ {
+ 	struct net_device *dev;
+ 	struct inet6_dev *idev;
++	bool any = false;
+ 
+ 	for_each_netdev(net, dev) {
+ 		idev = __in6_dev_get_rtnl_net(dev);
+@@ -927,14 +930,32 @@ static void addrconf_linkdown_change(struct net *net, __s32 newf)
+ 			int changed = (!idev->cnf.ignore_routes_with_linkdown) ^ (!newf);
+ 
+ 			WRITE_ONCE(idev->cnf.ignore_routes_with_linkdown, newf);
+-			if (changed)
++			if (changed) {
+ 				inet6_netconf_notify_devconf(dev_net(dev),
+ 							     RTM_NEWNETCONF,
+ 							     NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN,
+ 							     dev->ifindex,
+ 							     &idev->cnf);
++				any = true;
++			}
+ 		}
+ 	}
++	return any;
++}
++
++/* Every lookup reads an interface's ignore_routes_with_linkdown as it runs
++ * (ip6_ignore_linkdown()), so a change to it moves the lookups whose routes
++ * have their link down, with no route added or deleted to say so. Have those
++ * who follow the routes take it as a change to every IPv6 route, as a route's
++ * own is announced (NETEVENT_IPV6_ROUTE_UPDATE, a ::/0 prefix), once every
++ * cached route is invalid: what was routed before is then routed again.
++ */
++static void addrconf_linkdown_changed(struct net *net)
++{
++	struct netevent_ipv6_route event = { .net = net };
++
++	rt_genid_bump_ipv6(net);
++	call_netevent_notifiers(NETEVENT_IPV6_ROUTE_UPDATE, &event);
+ }
+ 
+ static int addrconf_fixup_linkdown(const struct ctl_table *table, int *p, int newf)
+@@ -957,7 +978,8 @@ static int addrconf_fixup_linkdown(const struct ctl_table *table, int *p, int ne
+ 						     net->ipv6.devconf_dflt);
+ 	} else if (p == &net->ipv6.devconf_all->ignore_routes_with_linkdown) {
+ 		WRITE_ONCE(net->ipv6.devconf_dflt->ignore_routes_with_linkdown, newf);
+-		addrconf_linkdown_change(net, newf);
++		if (addrconf_linkdown_change(net, newf))
++			addrconf_linkdown_changed(net);
+ 		if ((!newf) ^ (!old))
+ 			inet6_netconf_notify_devconf(net,
+ 						     RTM_NEWNETCONF,
+@@ -973,6 +995,7 @@ static int addrconf_fixup_linkdown(const struct ctl_table *table, int *p, int ne
+ 						     NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN,
+ 						     idev->dev->ifindex,
+ 						     &idev->cnf);
++			addrconf_linkdown_changed(net);
+ 		}
+ 	}
+ 
 diff --git a/net/ipv6/ip6_fib.c b/net/ipv6/ip6_fib.c
 index 5914d050252ba..35c0c5b0fe851 100644
 --- a/net/ipv6/ip6_fib.c
@@ -1176,40 +1474,113 @@ index 5914d050252ba..35c0c5b0fe851 100644
  }
  
 diff --git a/net/ipv6/route.c b/net/ipv6/route.c
-index f5917775009af..65cf597409694 100644
+index f5917775009af..9bdca134bb0cf 100644
 --- a/net/ipv6/route.c
 +++ b/net/ipv6/route.c
-@@ -4868,9 +4868,21 @@ static int fib6_ifup(struct fib6_info *rt, void *p_arg)
+@@ -4812,32 +4812,43 @@ static int rt6_multipath_total_weight(const struct fib6_info *rt)
+ 	return total;
+ }
+ 
+-static void rt6_upper_bound_set(struct fib6_info *rt, int *weight, int total)
++/* Whether the member gained a share or lost its own. */
++static bool rt6_upper_bound_set(struct fib6_info *rt, int *weight, int total)
+ {
+ 	int upper_bound = -1;
++	bool moved;
+ 
+ 	if (total && !rt6_is_dead(rt)) {
+ 		*weight += rt->fib6_nh->fib_nh_weight;
+ 		upper_bound = DIV_ROUND_CLOSEST_ULL((u64) (*weight) << 31,
+ 						    total) - 1;
+ 	}
++	moved = (atomic_read(&rt->fib6_nh->fib_nh_upper_bound) == -1) !=
++		(upper_bound == -1);
+ 	atomic_set(&rt->fib6_nh->fib_nh_upper_bound, upper_bound);
++	return moved;
+ }
+ 
+-static void rt6_multipath_upper_bound_set(struct fib6_info *rt, int total)
++static bool rt6_multipath_upper_bound_set(struct fib6_info *rt, int total)
+ {
+ 	struct fib6_info *iter;
+ 	int weight = 0;
++	bool moved;
+ 
+-	rt6_upper_bound_set(rt, &weight, total);
++	moved = rt6_upper_bound_set(rt, &weight, total);
+ 
+ 	list_for_each_entry(iter, &rt->fib6_siblings, fib6_siblings)
+-		rt6_upper_bound_set(iter, &weight, total);
++		if (rt6_upper_bound_set(iter, &weight, total))
++			moved = true;
++	return moved;
+ }
+ 
+-void rt6_multipath_rebalance(struct fib6_info *rt)
++/* Whether a member gained a share or lost its own: the route's lookups move
++ * then, whichever member's transition rebalanced it. */
++bool rt6_multipath_rebalance(struct fib6_info *rt)
+ {
+ 	struct fib6_info *first;
++	bool moved;
+ 	int total;
+ 
+ 	/* In case the entire multipath route was marked for flushing,
+@@ -4845,7 +4856,7 @@ void rt6_multipath_rebalance(struct fib6_info *rt)
+ 	 * sibling route.
+ 	 */
+ 	if (!rt->fib6_nsiblings || rt->should_flush)
+-		return;
++		return false;
+ 
+ 	/* During lookup routes are evaluated in order, so we need to
+ 	 * make sure upper bounds are assigned from the first sibling
+@@ -4853,12 +4864,13 @@ void rt6_multipath_rebalance(struct fib6_info *rt)
+ 	 */
+ 	first = rt6_multipath_first_sibling(rt);
+ 	if (WARN_ON_ONCE(!first))
+-		return;
++		return false;
+ 
+ 	rcu_read_lock();
+ 	total = rt6_multipath_total_weight(first);
+-	rt6_multipath_upper_bound_set(first, total);
++	moved = rt6_multipath_upper_bound_set(first, total);
+ 	rcu_read_unlock();
++	return moved;
+ }
+ 
+ static int fib6_ifup(struct fib6_info *rt, void *p_arg)
+@@ -4868,9 +4880,19 @@ static int fib6_ifup(struct fib6_info *rt, void *p_arg)
  
  	if (rt != net->ipv6.fib6_null_entry && !rt->nh &&
  	    rt->fib6_nh->fib_nh_dev == arg->dev) {
-+		/* A multipath member is picked by the share the last
-+		 * rebalance gave it, which read the setting as it was then:
-+		 * one left with none is passed over, whatever the setting
-+		 * says now, until the rebalance below. */
-+		bool dead = rt6_is_dead(rt) ||
-+			    (rt->fib6_nsiblings &&
-+			     atomic_read(&rt->fib6_nh->fib_nh_upper_bound) == -1);
++		bool dead = rt6_is_dead(rt);
++		bool moved;
 +
  		rt->fib6_nh->fib_nh_flags &= ~arg->nh_flags;
  		fib6_update_sernum_upto_root(net, rt);
- 		rt6_multipath_rebalance(rt);
-+		/* Lookups take the route again, or its member: tell those
-+		 * who follow the routes, as a route added would. */
-+		if (dead && !rt6_is_dead(rt))
+-		rt6_multipath_rebalance(rt);
++		moved = rt6_multipath_rebalance(rt);
++		/* Lookups take the route again, or a member gained a share
++		 * or lost its own -- a multipath member is picked by its
++		 * share, which the rebalance sets by the setting as it reads
++		 * now, for every member: tell those who follow the routes,
++		 * as a route added would. */
++		if ((dead && !rt6_is_dead(rt)) || moved)
 +			fib6_notify_route_change(net, rt);
  	}
  
  	return 0;
-@@ -4951,6 +4963,7 @@ static int fib6_ifdown(struct fib6_info *rt, void *p_arg)
+@@ -4951,6 +4973,7 @@ static int fib6_ifdown(struct fib6_info *rt, void *p_arg)
  	const struct arg_netdev_event *arg = p_arg;
  	const struct net_device *dev = arg->dev;
  	struct net *net = dev_net(dev);
-+	bool dead;
++	bool dead, moved;
  
  	if (rt == net->ipv6.fib6_null_entry || rt->nh)
  		return 0;
-@@ -4975,14 +4988,23 @@ static int fib6_ifdown(struct fib6_info *rt, void *p_arg)
+@@ -4975,14 +4998,24 @@ static int fib6_ifdown(struct fib6_info *rt, void *p_arg)
  						   RTNH_F_LINKDOWN);
  			fib6_update_sernum(net, rt);
  			rt6_multipath_rebalance(rt);
@@ -1225,10 +1596,12 @@ index f5917775009af..65cf597409694 100644
  			break;
 +		dead = rt6_is_dead(rt);
  		rt->fib6_nh->fib_nh_flags |= RTNH_F_LINKDOWN;
- 		rt6_multipath_rebalance(rt);
+-		rt6_multipath_rebalance(rt);
++		moved = rt6_multipath_rebalance(rt);
 +		/* Passed over from now on, where the device ignores routes
-+		 * with their link down: lookups go another way. */
-+		if (!dead && rt6_is_dead(rt))
++		 * with their link down, or a member's share given or taken
++		 * by the rebalance: lookups go another way. */
++		if ((!dead && rt6_is_dead(rt)) || moved)
 +			fib6_notify_route_change(net, rt);
  		break;
  	}

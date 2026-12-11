@@ -18,10 +18,16 @@ from _kernel_source import kernel_source
 
 def test_link_transitions_report_routes(tmp_path):
     source = (kernel_source() / "net/ipv6/route.c").read_text()
-    names = ["rt6_is_dead", "fib6_ifup", "rt6_multipath_uses_dev", "rt6_multipath_flush",
+    header = (kernel_source() / "include/net/ip6_route.h").read_text()
+    # The rebalance the sync runs is the line's own, as is what decides which
+    # routes are members of one multipath route.
+    names = ["rt6_multipath_first_sibling", "rt6_is_dead", "rt6_multipath_total_weight",
+             "rt6_upper_bound_set", "rt6_multipath_upper_bound_set", "rt6_multipath_rebalance",
+             "fib6_ifup", "rt6_multipath_uses_dev", "rt6_multipath_flush",
              "rt6_multipath_dead_count", "rt6_multipath_nh_flags_set", "fib6_ifdown"]
     (tmp_path / "ipv6_link_production.inc").write_text(
         re.search(r"^struct arg_netdev_event \{.*?^\};\n", source, re.M | re.S).group()
+        + function(header, "rt6_qualify_for_ecmp")
         + "".join(function(source, name) for name in names))
     binary = tmp_path / "ipv6_link_routes"
     run_process([

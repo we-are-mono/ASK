@@ -103,6 +103,22 @@ struct fib_info {
 static int fib_info_num_path(const struct fib_info *fi) { return fi->fib_nhs; }
 struct fib_notifier_info { int family; void *extack; };
 
+/* The route events a sync raised for every IPv4 route (patch 140's
+ * NETEVENT_IPV4_ROUTE_UPDATE, 0/0), as a rebalance that gave a member a share
+ * or took one away does. */
+#define ASSERT_RTNL()
+enum { NETEVENT_IPV4_ROUTE_UPDATE = 6 };
+struct netevent_ipv4_route { struct net *net; uint32_t dst; u8 prefixlen; };
+static unsigned rebalanced;
+static int __attribute__((unused)) call_netevent_notifiers(unsigned long val, void *v)
+{
+    const struct netevent_ipv4_route *event = v;
+
+    assert(val == NETEVENT_IPV4_ROUTE_UPDATE && !event->dst && !event->prefixlen);
+    rebalanced++;
+    return 0;
+}
+
 /* What the chain was handed: each report, as the nexthop stood. */
 struct report {
     enum fib_event_type event;
@@ -259,10 +275,14 @@ int main(void)
     device(&wan, false);
     nexthop(&multi, 0, &lan, RT_SCOPE_LINK);
     nexthop(&multi, 1, &wan, RT_SCOPE_LINK);
+    fib_rebalance(&multi);
+    rebalanced = 0;
     carrier(&lan, false);
     assert(!nreports && !(multi.fib_flags & RTNH_F_LINKDOWN));
     carrier(&lan, true);
     assert(nreports == 2);
+    /* Neither moved a share: no member's lookups changed. */
+    assert(!rebalanced);
     for (unsigned i = 0; i < nreports; i++) {
         assert(reports[i].event == FIB_EVENT_NH_ADD && !reports[i].revived);
         assert(reports[i].nh == &route.fib_nh[0] || reports[i].nh == &multi.fib_nh[0]);
@@ -309,5 +329,32 @@ int main(void)
     carrier(&mlan, true);
     r = only(FIB_EVENT_NH_ADD, &mp.fib_nh[0]);
     assert(r->revived && atomic_read(&mp.fib_nh[0].fib_nh_upper_bound) >= 0);
+
+    /* And another member's transition rebalances it. X is link-down with
+     * no share, the setting turned off since; Y's carrier then goes and
+     * comes back where its device does not ignore link-down routes, which
+     * Y reports as nothing and as no revival. The first rebalance gives X
+     * its share, as the setting reads now -- multipath lookups move onto X
+     * -- and that sync announces every IPv4 route changed; the second
+     * moves no share and announces nothing. */
+    struct net_device xdev, ydev;
+    struct fib_info xy = { 0 };
+    device(&xdev, true);
+    device(&ydev, false);
+    nexthop(&xy, 0, &xdev, RT_SCOPE_LINK);
+    nexthop(&xy, 1, &ydev, RT_SCOPE_LINK);
+    fib_rebalance(&xy);
+    nreports = rebalanced = 0;
+    carrier(&xdev, false);
+    only(FIB_EVENT_NH_DEL, &xy.fib_nh[0]);
+    assert(atomic_read(&xy.fib_nh[0].fib_nh_upper_bound) == -1 && rebalanced == 1);
+    xdev.ignore_linkdown = false;
+    rebalanced = 0;
+    carrier(&ydev, false);
+    assert(!nreports && rebalanced == 1);
+    assert(atomic_read(&xy.fib_nh[0].fib_nh_upper_bound) >= 0);
+    carrier(&ydev, true);
+    r = only(FIB_EVENT_NH_ADD, &xy.fib_nh[1]);
+    assert(!r->revived && rebalanced == 1);
     return 0;
 }

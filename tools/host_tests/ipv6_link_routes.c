@@ -1,11 +1,12 @@
 /* IPv6's link sync, compiled from the line's kernel tree: fib6_ifdown() and
- * fib6_ifup() over a modelled FIB. Each change to a route that lookups see
- * -- a nexthop passed over or taken again -- is reported as the route's
- * prefix (patch 140), which is the only thing that tells a flowtable driver
- * the lookups under it moved; a change no lookup sees, and a route the walk
- * deletes, which reports itself as it goes, are not. A multipath member the
- * last rebalance gave no share is passed over whatever the setting says now,
- * and its return is reported too. */
+ * fib6_ifup(), with the multipath rebalance they run, over a modelled FIB.
+ * Each change to a route that lookups see -- a nexthop passed over or taken
+ * again -- is reported as the route's prefix (patch 140), which is the only
+ * thing that tells a flowtable driver the lookups under it moved; a change no
+ * lookup sees, and a route the walk deletes, which reports itself as it goes,
+ * are not. A rebalance that gives a multipath member a share or takes one
+ * away moves the route's lookups whichever member's transition ran it, and
+ * is reported too. */
 #include <arpa/inet.h>
 #include <assert.h>
 #include <stdbool.h>
@@ -13,11 +14,20 @@
 #include <stdint.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define RTNH_F_DEAD 1
 #define RTNH_F_LINKDOWN 16
+#define RTF_ADDRCONF 0x00040000
 #define RTF_ANYCAST 0x00100000
 #define RTF_LOCAL 0x80000000
+#define DIV_ROUND_CLOSEST_ULL(x, d) (((x) + (d) / 2) / (d))
+#define WARN_ON_ONCE(c) ({ bool __c = (c); assert(!__c); __c; })
+#define rcu_dereference_protected(p, c) (p)
+#define lockdep_is_held(l) 1
+#define rcu_read_lock()
+#define rcu_read_unlock()
 enum { NETDEV_DOWN = 2, NETDEV_CHANGE = 4, NETDEV_UNREGISTER = 6 };
 
 struct list_head { struct list_head *next, *prev; };
@@ -34,32 +44,41 @@ struct net_device { struct net *net; bool ignore_linkdown; };
 static struct net *dev_net(const struct net_device *dev) { return dev->net; }
 static bool ip6_ignore_linkdown(const struct net_device *dev) { return dev->ignore_linkdown; }
 struct rt6key { struct in6_addr addr; int plen; };
-/* A nexthop, with its share of a multipath route as the last rebalance set
- * it: -1 for one multipath lookups pass over. */
+/* A nexthop: a gateway's, so its route may be a multipath member, its weight,
+ * and its share of a multipath route as the last rebalance set it, -1 for
+ * one multipath lookups pass over. */
 typedef struct { int counter; } atomic_t;
 static __attribute__((unused)) int atomic_read(const atomic_t *v) { return v->counter; }
+static void atomic_set(atomic_t *v, int i) { v->counter = i; }
 struct fib6_nh {
     struct net_device *fib_nh_dev;
     unsigned char fib_nh_flags;
+    u8 fib_nh_gw_family;
+    int fib_nh_weight;
     atomic_t fib_nh_upper_bound;
 };
+/* The tree node a route hangs off, and its table. A multipath route's
+ * members are leaves of one node, chained in order. */
+struct fib6_node { struct fib6_info *leaf; };
+struct fib6_table { int tb6_lock; };
 struct fib6_info {
     struct rt6key fib6_dst;
+    struct fib6_node *fib6_node;
+    struct fib6_table *fib6_table;
+    struct fib6_info *fib6_next;
+    u32 fib6_metric;
     struct list_head fib6_siblings;
     unsigned int fib6_nsiblings;
     u32 fib6_flags;
     void *nh;
     unsigned int should_flush:1;
     struct fib6_nh fib6_nh[1];
+    /* The node a route not yet joined to another hangs off. */
+    struct fib6_node own_node;
 };
 
-static unsigned rebalances;
 static void fib6_update_sernum(struct net *net, struct fib6_info *rt) { }
 static void fib6_update_sernum_upto_root(struct net *net, struct fib6_info *rt) { }
-/* What rt6_multipath_rebalance() decides of each member, as the setting is
- * when it runs: no share for one lookups pass over, some for the rest. */
-static bool rt6_is_dead(const struct fib6_info *rt);
-static void rt6_multipath_rebalance(struct fib6_info *rt);
 
 /* The route events raised, as patch 140's notifier hands them on. */
 static const struct fib6_info *reported[8];
@@ -73,22 +92,12 @@ void fib6_notify_route_change(struct net *net, const struct fib6_info *rt)
 
 #include "ipv6_link_production.inc"
 
-static void rt6_multipath_rebalance(struct fib6_info *rt)
-{
-    struct fib6_info *iter;
-
-    rebalances++;
-    if (!rt->fib6_nsiblings)
-        return;
-    rt->fib6_nh->fib_nh_upper_bound.counter = rt6_is_dead(rt) ? -1 : 1;
-    list_for_each_entry(iter, &rt->fib6_siblings, fib6_siblings)
-        iter->fib6_nh->fib_nh_upper_bound.counter = rt6_is_dead(iter) ? -1 : 1;
-}
-
 static struct net net;
 static struct fib6_info null_entry;
+static struct fib6_table table;
 static struct net_device wan1 = { .net = &net }, wan2 = { .net = &net };
 
+/* A route through a gateway on @dev, alone on its node. */
 static void route(struct fib6_info *rt, struct net_device *dev, u32 prefix, int plen)
 {
     memset(rt, 0, sizeof(*rt));
@@ -96,13 +105,23 @@ static void route(struct fib6_info *rt, struct net_device *dev, u32 prefix, int 
     rt->fib6_dst.plen = plen;
     rt->fib6_siblings.next = rt->fib6_siblings.prev = &rt->fib6_siblings;
     rt->fib6_nh->fib_nh_dev = dev;
+    rt->fib6_nh->fib_nh_gw_family = AF_INET6;
+    rt->fib6_nh->fib_nh_weight = 1;
+    rt->own_node.leaf = rt;
+    rt->fib6_node = &rt->own_node;
+    rt->fib6_table = &table;
 }
 
-/* @rt joins @first's multipath route. */
+/* @rt joins @first's multipath route, after its last member. */
 static void sibling(struct fib6_info *first, struct fib6_info *rt)
 {
     struct list_head *tail = first->fib6_siblings.prev;
+    struct fib6_info *last = first;
 
+    while (last->fib6_next)
+        last = last->fib6_next;
+    last->fib6_next = rt;
+    rt->fib6_node = first->fib6_node;
     rt->fib6_dst = first->fib6_dst;
     rt->fib6_siblings.next = &first->fib6_siblings;
     rt->fib6_siblings.prev = tail;
@@ -176,9 +195,10 @@ int main(void)
     route(&m3, &wan2, 0, 0);
     sibling(&m1, &m2);
     sibling(&m1, &m3);
-    rebalances = 0;
     assert(ifdown(&m1, &wan1, NETDEV_DOWN) == -2);
-    assert(m1.fib6_nh->fib_nh_flags & RTNH_F_DEAD && !m2.fib6_nh->fib_nh_flags && rebalances);
+    assert(m1.fib6_nh->fib_nh_flags & RTNH_F_DEAD && !m2.fib6_nh->fib_nh_flags);
+    assert(m1.fib6_nh->fib_nh_upper_bound.counter == -1 &&
+           m2.fib6_nh->fib_nh_upper_bound.counter >= 0);
     assert(reports == 1 && reported[0] == &m1);
     assert(ifup(&m1, &wan1, RTNH_F_DEAD | RTNH_F_LINKDOWN) == 0 && !m1.fib6_nh->fib_nh_flags);
     assert(ifup(&m2, &wan1, RTNH_F_DEAD | RTNH_F_LINKDOWN) == 0);
@@ -221,5 +241,28 @@ int main(void)
     assert(ifup(&solo, &wan4, RTNH_F_LINKDOWN) == 0 && reports == 2);
     assert(ifup(&s1, &wan3, RTNH_F_LINKDOWN) == 0);
     assert(reports == 3 && reported[2] == &s1 && s1.fib6_nh->fib_nh_upper_bound.counter >= 0);
+
+    /* And another member's transition rebalances it. X is link-down with no
+     * share, the setting turned off since; Y's carrier then goes and comes
+     * back where its device does not ignore link-down routes, which changes
+     * nothing about Y that lookups read. The first rebalance gives X its
+     * share, as the setting reads now -- multipath lookups move onto X --
+     * and is reported as the group's prefix; the second moves no share and
+     * reports nothing. */
+    struct fib6_info x, y;
+    struct net_device wan5 = { .net = &net, .ignore_linkdown = true },
+        wan6 = { .net = &net };
+    route(&x, &wan5, 0x20010dbc, 48);
+    route(&y, &wan6, 0, 0);
+    sibling(&x, &y);
+    rt6_multipath_rebalance(&x);
+    reports = 0;
+    assert(ifdown(&x, &wan5, NETDEV_CHANGE) == 0);
+    assert(reports == 1 && x.fib6_nh->fib_nh_upper_bound.counter == -1);
+    wan5.ignore_linkdown = false;
+    reports = 0;
+    assert(ifdown(&y, &wan6, NETDEV_CHANGE) == 0);
+    assert(reports == 1 && reported[0] == &y && x.fib6_nh->fib_nh_upper_bound.counter >= 0);
+    assert(ifup(&y, &wan6, RTNH_F_LINKDOWN) == 0 && reports == 1);
     return 0;
 }

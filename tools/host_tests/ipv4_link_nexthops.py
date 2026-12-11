@@ -30,6 +30,8 @@ def test_link_transitions_report_revivals(tmp_path):
     # A multipath route's shares (fib_rebalance()), which multipath lookups
     # pick a member by, are the real ones.
     names = ["fib_rebalance", "call_fib_nh_notifiers", "fib_sync_down_dev", "fib_sync_up"]
+    if "fib_notify_rebalanced(" in source:
+        names.insert(1, "fib_notify_rebalanced")
     if "fib_nh_passed_over(" in source:
         names.insert(0, "fib_nh_passed_over")
     (tmp_path / "ipv4_link_production.inc").write_text(

@@ -274,18 +274,21 @@ async def test_retirement_failure(routes):
             await r.delete_table()
 
 
-# A device with an IPv4 route of its own and nothing of the flows': its
-# carrier is the test's to drop and raise (dummy's ndo_change_carrier).
+# Devices with an IPv4 route of their own and nothing of the flows': their
+# carrier is the test's to drop and raise (dummy's ndo_change_carrier). A
+# multipath route has a member through each.
 CARRIER_DEV = "askftnh0"
 CARRIER_ADDRESS = "198.18.40.1/24"
+SHARE_DEV = "askftnh1"
+SHARE_ADDRESS = "198.18.41.1/24"
+MULTIPATH_ROUTE = "198.18.42.0/24"
 IGNORE_LINKDOWN = "net.ipv4.conf.{}.ignore_routes_with_linkdown"
 
 
-async def set_carrier(r, state):
+async def set_carrier(r, state, dev=CARRIER_DEV):
     """The device's carrier to `state`, as link watch then reports it: a
     carrier change reaches the netdev and FIB notifiers up to a second later."""
-    await command(r.target, r.session, "ip", "link", "set", "dev", CARRIER_DEV,
-                  "carrier", state)
+    await command(r.target, r.session, "ip", "link", "set", "dev", dev, "carrier", state)
     await asyncio.sleep(2)
 
 
@@ -304,27 +307,40 @@ async def test_carrier_return(routes):
     devices stays in hardware: same cookies, no link invalidation, still
     carried. Where the device does ignore them, the carrier loss passes its
     route over and the return takes it again, a move any lookup can see:
-    each retires every IPv4 direction, which the traffic then readmits."""
+    each retires every IPv4 direction, which the traffic then readmits. So
+    does the setting changed while the carrier is gone, either way (A546).
+
+    A multipath route has a member through the device and one through
+    another. Its lookups pick members by the shares the last rebalance gave
+    them, so a rebalance another device's transition runs moves them as well
+    when it gives a member back its share or takes one away, though that
+    device reports nothing of its own (A511): that too retires every IPv4
+    flow, and a rebalance that moves no share retires none."""
     r = routes
     links = json.loads((await command(r.target, r.session, "ip", "-j", "link", "show"))["stdout"])
-    assert CARRIER_DEV not in {link["ifname"] for link in links}, links
+    assert not {CARRIER_DEV, SHARE_DEV} & {link["ifname"] for link in links}, links
+    existing = await command(r.target, r.session, "ip", "-j", "route", "show", "root", MULTIPATH_ROUTE)
+    assert json.loads(existing["stdout"]) == [], existing
     ignore_all = IGNORE_LINKDOWN.format("all")
     previous = (await command(r.target, r.session, "sysctl", "-n", ignore_all))["stdout"].strip()
     await command(r.target, r.session, "modprobe", "dummy", "numdummies=0")
     await command(r.target, r.session, "ip", "link", "add", CARRIER_DEV, "type", "dummy")
+    await command(r.target, r.session, "ip", "link", "add", SHARE_DEV, "type", "dummy")
     try:
         # Whether lookups ignore a link-down route is the device's setting
         # or'd with all's.
         await command(r.target, r.session, "sysctl", "-w", f"{ignore_all}=0")
-        await command(r.target, r.session, "sysctl", "-w",
-                      f"{IGNORE_LINKDOWN.format(CARRIER_DEV)}=0")
-        # IPv4 only: an IPv6 link-local address would bring DAD and route
-        # events of its own into the window.
-        await command(r.target, r.session, "sysctl", "-w",
-                      f"net.ipv6.conf.{CARRIER_DEV}.disable_ipv6=1")
-        await command(r.target, r.session, "ip", "addr", "add", CARRIER_ADDRESS,
-                      "dev", CARRIER_DEV)
-        await command(r.target, r.session, "ip", "link", "set", "dev", CARRIER_DEV, "up")
+        for dev, address in ((CARRIER_DEV, CARRIER_ADDRESS), (SHARE_DEV, SHARE_ADDRESS)):
+            await command(r.target, r.session, "sysctl", "-w", f"{IGNORE_LINKDOWN.format(dev)}=0")
+            # IPv4 only: an IPv6 link-local address would bring DAD and route
+            # events of its own into the window.
+            await command(r.target, r.session, "sysctl", "-w",
+                          f"net.ipv6.conf.{dev}.disable_ipv6=1")
+            await command(r.target, r.session, "ip", "addr", "add", address, "dev", dev)
+            await command(r.target, r.session, "ip", "link", "set", "dev", dev, "up")
+        await command(r.target, r.session, "ip", "route", "add", MULTIPATH_ROUTE,
+                      "nexthop", "via", "198.18.40.2", "dev", CARRIER_DEV,
+                      "nexthop", "via", "198.18.41.2", "dev", SHARE_DEV)
         async with peer(r, FLOWS) as p:
             await warm(r, p, ALL, "routes-carrier-admission")
             before = await hardware(r, p, "routes-carrier-hardware")
@@ -342,19 +358,52 @@ async def test_carrier_return(routes):
             # And still carried in hardware, every direction.
             await hardware(r, p, "routes-carrier-unignored-hardware")
 
-            # Ignored: the loss passes the route over, and the return takes
-            # it again; each retires every IPv4 flow, the device's or not.
-            await command(r.target, r.session, "sysctl", "-w",
-                          f"{IGNORE_LINKDOWN.format(CARRIER_DEV)}=1")
-            for state, label in (("off", "lost"), ("on", "revived")):
+            async def retires(counter, label, *argv):
+                """Run `argv`, and wait for it to retire every IPv4 flow,
+                counted under `counter`; readmitted first."""
                 settled = await warm(r, p, ALL, f"routes-carrier-{label}-admission")
                 old = cookies(settled)
-                await command(r.target, r.session, "ip", "link", "set", "dev", CARRIER_DEV,
-                              "carrier", state)
-                moved = await r.wait(lambda s: s["link_invalidations"] > settled["link_invalidations"]
+                await command(r.target, r.session, *argv)
+                moved = await r.wait(lambda s: s[counter] > settled[counter]
                                      and not old & cookies(s), timeout=15)
                 r.record(f"routes-carrier-{label}", {"before": settled, "after": moved})
+
+            # The setting changed with the carrier gone (A546): turned on, the
+            # device's link-down route is passed over from then on; turned
+            # off, taken again. No route changes either time, and each is
+            # announced as a change to every IPv4 route.
+            ignore = IGNORE_LINKDOWN.format(CARRIER_DEV)
+            await set_carrier(r, "off")
+            await retires("route_invalidations", "ignored", "sysctl", "-w", f"{ignore}=1")
+            await retires("route_invalidations", "unignored", "sysctl", "-w", f"{ignore}=0")
+
+            # Ignored: the return takes the route again, and the loss passes
+            # it over; each retires every IPv4 flow, the device's or not.
+            await retires("route_invalidations", "ignored-down", "sysctl", "-w", f"{ignore}=1")
+            await retires("link_invalidations", "revived",
+                          "ip", "link", "set", "dev", CARRIER_DEV, "carrier", "on")
+            await retires("link_invalidations", "lost",
+                          "ip", "link", "set", "dev", CARRIER_DEV, "carrier", "off")
+
+            # The loss took the device's multipath member's share away, and
+            # turning the setting off gives it none back: lookups pass the
+            # member over until a rebalance. The other member's carrier lost,
+            # where its device does not ignore link-down routes, is one, and
+            # gives the first member its share again; back, it moves none.
+            await retires("route_invalidations", "share-stale", "sysctl", "-w", f"{ignore}=0")
+            await retires("route_invalidations", "share-given",
+                          "ip", "link", "set", "dev", SHARE_DEV, "carrier", "off")
+            await warm(r, p, ALL, "routes-carrier-share-admission")
+            settled = await hardware(r, p, "routes-carrier-share-hardware")
+            await set_carrier(r, "on", SHARE_DEV)
+            kept = await r.state()
+            r.record("routes-carrier-share-kept", {"before": settled, "after": kept})
+            unchanged(settled, kept, ALL)
+            assert kept["link_invalidations"] == settled["link_invalidations"], (settled, kept)
+            assert kept["route_invalidations"] == settled["route_invalidations"], (settled, kept)
             await warm(r, p, ALL, "routes-carrier-readmitted")
     finally:
-        await command(r.target, r.session, "ip", "link", "del", CARRIER_DEV, check=False)
+        await command(r.target, r.session, "ip", "route", "del", MULTIPATH_ROUTE, check=False)
+        for dev in (CARRIER_DEV, SHARE_DEV):
+            await command(r.target, r.session, "ip", "link", "del", dev, check=False)
         await command(r.target, r.session, "sysctl", "-w", f"{ignore_all}={previous}")
