@@ -52,9 +52,12 @@ STEER_FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_find_gone", "cdx_w
                    "cdx_wg_steer_note", "cdx_wg_may_receive", "cdx_wg_steer_unlinked",
                    "cdx_wg_rxq_tear",
                    "cdx_wg_steer_unlink", "cdx_wg_steer_take", "cdx_wg_steer_clear",
-                   "cdx_wg_steer_hold", "cdx_wg_steer_install",
+                   "cdx_wg_steer_hold", "cdx_wg_punt_meter", "cdx_wg_rxq_meter",
+                   "cdx_wg_rx_tripped", "cdx_wg_steer_install",
                    "cdx_wg_steer_backoff", "cdx_wg_steer_owned", "cdx_wg_steer_hooks",
-                   "cdx_wg_steer_failed", "cdx_wg_steer_say_held", "cdx_wg_steer_late", "cdx_wg_steer_kick",
+                   "cdx_wg_steer_failed", "cdx_wg_steer_say_held", "cdx_wg_rx_authenticated",
+                   "cdx_wg_rx_rate_now", "cdx_wg_steer_quarantine",
+                   "cdx_wg_steer_late", "cdx_wg_steer_kick",
                    "cdx_wg_steer_tick_fn", "cdx_wg_steer_work_fn", "cdx_wg_steers_take")
 
 
@@ -95,38 +98,54 @@ def test_steers_stand_only_past_hooks_that_let_the_peer_through(tmp_path):
     steers = re.search(r"^enum \{\n\tCDX_WG_STEER_EMPTY,.*?^\} cdx_wg_steers\[CDX_WG_STEERS\];\n",
                        source, re.M | re.S)
     assert steers, "the steer slots"
-    defines = "".join(re.findall(r"^#define CDX_WG_STEER_(?:RETRY_MAX|TICK)\s.*\n", source, re.M))
-    assert defines.count("#define") == 2, defines
+    defines = "".join(re.findall(
+        r"^#define CDX_WG_STEER_(?:RETRY_MAX|TICK|REFUSED_WINDOW|QUARANTINE)\s.*\n", source, re.M))
+    assert defines.count("#define") == 4, defines
+    # What /proc/cdx_wireguard shows of a device's steers, as cdx sums it.
+    stats = re.search(r"^struct cdx_wg_rx_stats \{\n.*?^\};\n", source, re.M | re.S)
+    assert stats, "the steers' statistics"
     (tmp_path / "wireguard_rx_hooks_types.inc").write_text(_tx() + declared.group())
     (tmp_path / "wireguard_rx_hooks_production.inc").write_text(
         slots.group() + answers.group()
         + "".join(function(source, name) for name in OUTER_FUNCTIONS)
         + steers.group() + defines
-        + "".join(function(source, name) for name in STEER_FUNCTIONS))
-    binary = tmp_path / "wireguard_rx_hooks"
-    run_process([
-        os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
-        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
-        # As the kernel builds the production code: its round-robin CPU pick
-        # mixes the registration's signed CPU with an unsigned one.
-        "-Wno-sign-compare",
-        "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
-        str(Path(__file__).with_name("wireguard_rx_hooks.c")), "-o", str(binary),
-    ], check=True)
-    result = run_process([str(binary)], text=True, capture_output=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "steers stand only past hooks that let the peer through" in result.stdout
+        + "".join(function(source, name) for name in STEER_FUNCTIONS)
+        + stats.group() + function(source, "cdx_wg_steers_stats"))
+    # At the harness's own HZ, the image's (1000) and a common other (250):
+    # a tripped queue's meter caps its bucket by a tick's worth of the rate.
+    for hz in (None, 1000, 250):
+        binary = tmp_path / f"wireguard_rx_hooks{'' if hz is None else f'_hz{hz}'}"
+        run_process([
+            os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
+            # As the kernel builds the production code: its round-robin CPU pick
+            # mixes the registration's signed CPU with an unsigned one.
+            "-Wno-sign-compare",
+            *([] if hz is None else [f"-DHZ={hz}"]),
+            "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(tmp_path),
+            str(Path(__file__).with_name("wireguard_rx_hooks.c")), "-o", str(binary),
+        ], check=True)
+        result = run_process([str(binary)], text=True, capture_output=True, timeout=30)
+        assert result.returncode == 0, (hz, result.stdout + result.stderr)
+        assert "steers stand only past hooks that let the peer through" in result.stdout, hz
 
 
 def test_the_steer_queue_asks_of_every_frame():
     """The steer queue's dequeue asks cdx_wg_may_receive() of every frame,
     which the first test proves, before the raw forward and WireGuard, and a
-    frame it declines takes the port's own receive; the queue carries the
-    steer's outer header from its install; /proc/cdx_wireguard counts the
-    tuples held."""
+    frame it declines takes the port's own receive -- and so does every frame
+    of a queue past its burst of refusals, before anything is asked (A535);
+    the queue carries the steer's outer header from its install;
+    /proc/cdx_wireguard counts the tuples held."""
     source = _code(SOURCE.read_text())
     rx = function(source, "cdx_wg_rxq_rx")
-    assert "port_rx = cdx_wg_rx_tc(port) || !cdx_wg_may_receive(q);" in rx
+    assert ("port_rx = READ_ONCE(q->quarantined) || cdx_wg_rx_tc(port) || "
+            "!cdx_wg_may_receive(q);") in rx
+    # Only the meter drops a tripped queue's frame (cdx_wg_rx_tripped()).
+    tripped = rx[rx.index("dpa_rx_spill("):rx.index("port_rx = ")]
+    assert tripped.count("goto release") == 1
+    assert re.search(r"if \(unlikely\(READ_ONCE\(q->quarantined\)\) && "
+                     r"!cdx_wg_rx_tripped\(q, dpa_fd_length\(fd\)\)\)\s*goto release;", tripped)
     assert re.search(r"if \(!port_rx && cdx_wg_rx_raw\(q, fd, s\)\)", rx)
     assert re.search(r"if \(port_rx\) \{\s*netif_receive_skb\(skb\);", rx)
     assert rx.index("cdx_wg_may_receive(q)") < rx.index("o->receive(wg, skb);")

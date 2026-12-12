@@ -868,6 +868,72 @@ once, naming the port, that a port outside init_net keeps its seal and steers
 in software, as the first frame is held for one, and again after a port has
 moved since.
 
+A steered tuple skips the exception policer (`CDX_EXPT_ETH_RATELIMIT`), and
+WireGuard checks a datagram's tag before anything else, so the check is the
+cost: anyone who sends from a peer's tuple on the port, with a receiver index
+they saw, had a full ChaCha20-Poly1305 tag check made per frame at port rate.
+Each datagram `wg_fastpath_open()` refuses once it found the keypair its
+receiver index names (`WG_FP_CONSUMED`: a forged tag, a replay, an inner
+packet it cannot take or whose source AllowedIPs refuses) now counts against
+the steer's queue, counted as `refused` in `/proc/cdx_wireguard`; an accepted
+datagram costs one extra flag read. At 8192 refusals in a second
+(`CDX_WG_STEER_REFUSED_BURST`, `cdx_wg_rx_refused()`), and at least four times
+what the queue authenticated -- counted as WireGuard accepts each datagram,
+before any send can fail -- in that second or the one before, as the inline
+tick records it once a second (`cdx_wg_rx_rate()`), the tick, kicked at once,
+removes the entry and the queue; the tuple goes back to the policed miss path
+for ten seconds (`CDX_WG_STEER_QUARANTINE`, QUARANTINED). One log line says so,
+and the device counts it (`steers_quarantined`, cumulative;
+`steers_quarantined_now`). Until the tick gets the transaction -- however long
+a contended one keeps it waiting -- the tripped queue hands what it holds to
+the port's own receive without asking WireGuard, at the exception policer's
+rate, the excess dropped (`cdx_wg_rx_tripped()`): the rate and burst are the
+punt profile's as configured, read at the queue's install and again each
+second, in packets, or in bytes when the profile meters bytes. The bucket
+refills by the monotonic clock in nanoseconds, read under the queue's lock
+and credited only forward, and holds the burst or a tick's worth of the
+rate, whichever is more, so NAPI's batches get the rate whatever HZ is. The
+real peer keeps its share of the policer's rate, and the wait costs about
+another policer's worth of CPU -- a second passes at most the rate and
+max(burst, rate / HZ) more: it is bounded by the policer's rate, not by how
+long the transaction is held. With no punt profile there
+is no rate to meter by, and the tripped queue drops all it holds, said once
+in the log: failing closed, as passing everything would bring back the
+unbounded wait.
+
+The slot keeps the tuple for the quarantine, so the seal does not note it
+meanwhile, and keeps the tunnel's authenticated rate too. When the quarantine
+ends the tuple goes through the normal install checks again (a hold still in
+place keeps it out) and gets a new queue seeded with the kept rate, until its
+first full second measures its own (A535). A queue starting at zero would
+weigh the first window of a sustained flood against no traffic at all, and a
+busy tunnel that a flood tripped once would be tripped again by a far smaller
+one at every quarantine's end. While a quarantine lasts it ignores the holds
+above and logs nothing about them; when it ends, a hold still standing -- a
+VRF, the port outside init_net, a receive handler on the port, a policy
+covering the peer's packets -- keeps the tuple out, logged once as for any
+new tuple, until it goes.
+
+A real tunnel almost never trips this: frames on a rekey's next or previous
+keypair are not opened here, so they are never counted, and what is left --
+frames the network duplicated, or older than the replay window's 8128, or
+with a bad inner version or size -- stays under the burst even for a whole
+window's worth at once. To trip it, a forger has to send four times what the
+tunnel authenticated in the last second. A forger at port rate trips it
+within a few milliseconds. Keeping it tripped costs one burst of tag checks
+per quarantine -- 8192 at about 3 us each for a full frame, about 25 ms of
+CPU per 10 s -- plus, while the tick waits, what the exception policer's
+rate lets through for that long; against a light tunnel it keeps the peer's
+traffic on the policed path while it goes on: the trade for bounding the CPU
+a forger can take. One who stays under the burst costs at most about 25 ms of
+CPU a second, about what the exception policer lets reach the CPU. With the
+default knobs what is counted is a contiguous, option-free, unfragmented,
+non-CE data message of 52 bytes or more on the current keypair. A forged frame with a CE mark, IP options, a
+fragment, a payload under 52 bytes, scatter/gather, or a non-current
+keypair's index -- and any frame a queue gives WireGuard's own receive
+(`wg_rx_raw=0`, or `2` with `wg_rx_spread=0` and one tunnel) -- is checked
+there, which tells cdx nothing, and is not counted (issue A535).
+
 No WireGuard queue is held active (`cdx_wg_fq_opts()`). A held queue is in no
 work queue while its portal holds an entry of it, and the portals' prioritized
 dequeue never picks it there: it gets at most three of the ring's fifteen

@@ -92,6 +92,7 @@ static struct module this_module = { MODULE_STATE_LIVE };
 #define BIT(n)			(1UL << (n))
 #define ARRAY_SIZE(a)		(sizeof(a) / sizeof((a)[0]))
 #define min(a, b)		((a) < (b) ? (a) : (b))
+#define min_t(t, a, b)		((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define max(a, b)		((a) > (b) ? (a) : (b))
 #define container_of(p, t, m)	((t *)((char *)(p) - offsetof(t, m)))
 #define READ_ONCE(x)		(*(volatile __typeof__(x) *)&(x))
@@ -198,6 +199,8 @@ static void synchronize_rcu(void);
 static void synchronize_rcu_expedited(void);
 static u64 now_ns;
 static u64 ktime_get_ns(void) { return now_ns; }
+/* What a queue's window of refused datagrams starts at (cdx_wg_rxq_create()). */
+static unsigned long jiffies;
 /* The CPUs: which runs the code now, with what masked. */
 static int current_cpu;
 static bool irqs_off[NCPU];
@@ -367,6 +370,7 @@ static int cdx_ehash_steer4_add(struct net_device *in, __be32 saddr, __be32 dadd
 				__be16 dport, u32 fqid, struct hw_ct **out);
 static int cdx_ehash_steer_del(struct hw_ct *ct);
 
+#include "wireguard_punt_meter.h"
 #include "wgst_cdx.inc"
 
 /* ======================================================================== */

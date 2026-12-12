@@ -32,8 +32,11 @@ FUNCTIONS = ("cdx_wg_live", "cdx_wg_find_open", "cdx_wg_find_gone", "cdx_wg_stee
              "cdx_wg_steer_outer",
              "cdx_wg_steer_note", "cdx_wg_steer_unlinked", "cdx_wg_rxq_tear", "cdx_wg_steer_unlink",
              "cdx_wg_steer_take", "cdx_wg_steer_clear",
-             "cdx_wg_steer_hold", "cdx_wg_steer_install", "cdx_wg_steer_backoff",
+             "cdx_wg_steer_hold", "cdx_wg_punt_meter", "cdx_wg_rxq_meter",
+             "cdx_wg_steer_install", "cdx_wg_steer_backoff",
              "cdx_wg_steer_owned", "cdx_wg_steer_failed", "cdx_wg_steer_say_held", "cdx_wg_steer_late",
+             "cdx_wg_rx_authenticated", "cdx_wg_rx_rate", "cdx_wg_rx_rate_now", "cdx_wg_rx_refused",
+             "cdx_wg_steer_quarantine",
              "cdx_wg_steer_work_fn", "cdx_wg_steer_tick_fn", "cdx_wg_steers_take")
 
 
@@ -75,11 +78,17 @@ def test_steers_go_with_their_peer_and_failures_are_retried(tmp_path):
     steers = re.search(r"^enum \{\n\tCDX_WG_STEER_EMPTY,.*?^\} cdx_wg_steers\[CDX_WG_STEERS\];\n",
                        source, re.M | re.S)
     assert steers, "the steer slots"
-    defines = "".join(re.findall(r"^#define CDX_WG_STEER_(?:RETRY_MAX|TICK)\s.*\n", source, re.M))
-    assert defines.count("#define") == 2, defines
+    defines = "".join(re.findall(
+        r"^#define CDX_WG_STEER_(?:RETRY_MAX|TICK|REFUSED_\w+|QUARANTINE)\s.*\n", source, re.M))
+    assert defines.count("#define") == 7, defines
+    # The queue's abandonment to a restart, as cdx has it, under a name of its
+    # own: the harness's stand-in calls it, reads what it left, and frees.
+    abandon = function(source, "cdx_wg_rxq_abandon").replace(
+        "cdx_wg_rxq_abandon(", "cdx_wg_rxq_abandon_production(", 1)
     (tmp_path / "wireguard_steer_reclaim_types.inc").write_text(_tx() + _outer())
     (tmp_path / "wireguard_steer_reclaim_production.inc").write_text(
-        steers.group() + defines + "".join(function(source, name) for name in FUNCTIONS))
+        steers.group() + defines + "".join(function(source, name) for name in FUNCTIONS)
+        + abandon)
     binary = tmp_path / "wireguard_steer_reclaim"
     run_process([
         os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
@@ -93,6 +102,39 @@ def test_steers_go_with_their_peer_and_failures_are_retried(tmp_path):
     result = run_process([str(binary)], text=True, capture_output=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "a steer goes once no peer sends on it" in result.stdout
+
+
+def test_a_refused_datagram_counts_against_its_steer():
+    """A steered tuple skips the exception policer, so a forger sending from
+    a peer's tuple with its receiver index had WireGuard check a tag per
+    frame at port rate (A535). What wg_fastpath_open() refuses once it found
+    the keypair -- WG_FP_CONSUMED -- is counted against the steer's queue, on
+    that branch alone; a queue past its burst hands what it still holds to
+    the port's own receive before WireGuard is asked anything, until the tick
+    takes its entry out; and /proc/cdx_wireguard says so.
+    wireguard_steer_reclaim.c runs the counting and the quarantine, and
+    dpaa_rx_truesize.c a tripped queue's frame."""
+    source = _code(SOURCE.read_text())
+    raw = function(source, "cdx_wg_rx_raw")
+    consumed = raw[raw.index("case WG_FP_CONSUMED:"):]
+    consumed = consumed[:consumed.index("return true;")]
+    assert "cdx_wg_rx_refused(q);" in consumed
+    assert raw.count("cdx_wg_rx_refused(") == 1
+    # What the refusals are weighed against: every datagram WireGuard
+    # authenticated, counted before a send can fail, and the rate of it the
+    # inline tick records for each installed queue once a second.
+    assert raw.count("cdx_wg_count(q, authenticated);") == 1
+    assert raw.index("cdx_wg_count(q, authenticated);") < raw.index("cdx_wg_orp_enqueue(")
+    inline = function(source, "cdx_wg_inline_fn")
+    assert "cdx_wg_rx_rate(q);" in inline
+    assert inline.index("!= CDX_WG_STEER_INSTALLED") < inline.index("cdx_wg_rx_rate(q);")
+    rx = function(source, "cdx_wg_rxq_rx")
+    assert rx.index("READ_ONCE(q->quarantined)") < rx.index("cdx_wg_rx_raw(q, fd, s)")
+    assert "q->refused_since = jiffies;" in function(source, "cdx_wg_rxq_create")
+    show = function(source, "cdx_wg_show")
+    assert "refused %lu" in show and "steers_quarantined %lu" in show
+    assert "steers_quarantined_now %u" in show
+    assert "w->steers_quarantined" in show and "st.refused" in show and "st.quarantined" in show
 
 
 def test_the_tick_is_armed_and_stopped():

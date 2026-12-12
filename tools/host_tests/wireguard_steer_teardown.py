@@ -123,7 +123,8 @@ WG_FUNCTIONS = (
     "cdx_wg_rxq_tear", "cdx_wg_rxq_release", "cdx_wg_rxq_destroy", "cdx_wg_rxqs_release",
     "cdx_wg_steer_unlinked",
     "cdx_wg_rxq_abandon", "cdx_wg_steer_unlink", "cdx_wg_steer_take", "cdx_wg_steer_clear",
-    "cdx_wg_steer_hold", "cdx_wg_steer_install", "cdx_wg_steers_take", "cdx_wg_holes_destroy",
+    "cdx_wg_steer_hold", "cdx_wg_punt_meter", "cdx_wg_rxq_meter",
+    "cdx_wg_steer_install", "cdx_wg_steers_take", "cdx_wg_holes_destroy",
     "cdx_wg_holes_create",
 )
 WG_DEFINES = ("CDX_WG_WQ", "CDX_WG_ORP_WAIT_NS", "CDX_WG_ENQ_WAIT_NS", "CDX_WG_ORP_WINDOW",
