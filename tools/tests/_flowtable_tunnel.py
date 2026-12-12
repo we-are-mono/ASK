@@ -10,10 +10,12 @@ import struct
 import subprocess
 import time
 from contextlib import asynccontextmanager
+from functools import partial
 
 import _flowtable_rig as ft
 import pytest
 import pytest_asyncio
+from _dut_capture import Tap, dut_captures
 from _flowtable_qos import (COUNT, FLOW_LABEL, IPV6_FLOWINFO_SEND, IPV6_FLOWLABEL_MGR,
                             flowlabel_lease, marked_echo)
 from _flowtable_rig import Rig, artifact_dir, assert_undisturbed, command, read
@@ -398,34 +400,24 @@ def _ip_checksum(header):
     return (~total) & 0xffff
 
 
-OUTER_TABLE = "ask_tunnel_outer"
-
-
-async def _outer_counter_add(r):
-    """Count the tunnel's received outer packets where Linux would first see
-    them: a netdev ingress chain on the WAN port, which a frame the hardware
-    strips and forwards never reaches. The port's software receive total would
-    also count the control channel and whatever else shares the segment."""
+@asynccontextmanager
+async def _outer_seen(r):
+    """Count the tunnel's received outer packets where Linux first sees them,
+    for the body: what reads how many it has. Captured on the WAN port's
+    receive, which a frame the hardware strips and forwards never reaches --
+    not by a netdev chain there, which, ahead of the flowtable's hook or after
+    it, every outer packet meets and so keeps the strip in software (A534).
+    The port's software receive total would also count the control channel
+    and whatever else shares the segment."""
     dut, orch = r.shape.outer
     if r.shape.mode == "6o4":
-        match = f"ip saddr {orch} ip daddr {dut} ip protocol 41"
+        match = f"ip src {orch} and ip dst {dut} and ip proto 41"
     else:
-        # l4proto looks past the destination options ip6tnl adds.
-        match = f"ip6 saddr {orch} ip6 daddr {dut} meta l4proto 4"
-    await command(r.target, r.session, "nft", "delete", "table", "netdev", OUTER_TABLE,
-                  check=False)
-    await command(r.target, r.session, "nft", f"""table netdev {OUTER_TABLE} {{
- chain ingress {{ type filter hook ingress device {TARGET_WAN_IF} priority 10; policy accept;
- {match} counter;
- }}
-}}""")
-
-
-async def _outer_counter(r):
-    listing = json.loads((await command(r.target, r.session, "nft", "-j", "list", "table",
-                                        "netdev", OUTER_TABLE))["stdout"])
-    return sum(expr["counter"]["packets"] for item in listing["nftables"] if "rule" in item
-               for expr in item["rule"]["expr"] if "counter" in expr)
+        # Past the destination options header ip6tnl adds, whose first byte
+        # names the header after it.
+        match = f"ip6 src {orch} and ip6 dst {dut} and (ip6 proto 4 or (ip6 proto 60 and ip6[40] == 4))"
+    async with dut_captures(r, [Tap("tunnel_outer", TARGET_WAN_IF, "in", match)]) as captures:
+        yield partial(captures.count, "tunnel_outer")
 
 
 async def _established(r, count=64, payload_size=64, name="routed"):
@@ -438,15 +430,11 @@ async def _established(r, count=64, payload_size=64, name="routed"):
     before = {f["cookie"]: int(f["packets"]) for f in flows}
     record0 = _tunnel_record(r, installed)
     tun0 = await _tunnel_counters(r)
-    await _outer_counter_add(r)
-    try:
-        sw0 = await _outer_counter(r)
+    async with _outer_seen(r) as outer_seen:
+        sw0 = await outer_seen()
         async with Capture(r, name) as capture:
             report = await _udp_exchange(r, count, payload_size)
-        sw1 = await _outer_counter(r)
-    finally:
-        await command(r.target, r.session, "nft", "delete", "table", "netdev", OUTER_TABLE,
-                      check=False)
+        sw1 = await outer_seen()
     tun1 = await _tunnel_counters(r)
     state = await r.state()
     after = {f["cookie"]: int(f["packets"]) for f in state["flows"]}
@@ -546,18 +534,16 @@ async def _stripped(r, tos, name, hardware=True):
     installed = await r.state()
     strip = _directions(r, installed["flows"])[1] if hardware else None
     record = _tunnel_record(r, installed)
-    await _outer_counter_add(r)
-    _mark_replies(r, tos)
     try:
-        outer = await _outer_counter(r)
-        async with Capture(r, name) as capture, Capture(r, f"{name}-replies", True) as replies:
-            answered = await marked_echo(r.lan, r.lan_address, shape.sport, shape.inner_orch,
-                                         shape.dport, COUNT)
-        outer = await _outer_counter(r) - outer
+        async with _outer_seen(r) as outer_seen:
+            _mark_replies(r, tos)
+            outer = await outer_seen()
+            async with Capture(r, name) as capture, Capture(r, f"{name}-replies", True) as replies:
+                answered = await marked_echo(r.lan, r.lan_address, shape.sport, shape.inner_orch,
+                                             shape.dport, COUNT)
+            outer = await outer_seen() - outer
     finally:
         r.echo.prepare = None
-        await command(r.target, r.session, "nft", "delete", "table", "netdev", OUTER_TABLE,
-                      check=False)
     state = await r.state()
     record = {k: v - record[k] for k, v in _tunnel_record(r, state).items()}
     moved = {f["cookie"]: int(f["packets"]) for f in state["flows"]}
@@ -597,26 +583,25 @@ async def _congested(r, count, name):
     strip = _directions(r, installed["flows"])[1]
     record = _tunnel_record(r, installed)
     errors = await _frame_errors(r)
-    await _outer_counter_add(r)
-    _mark_replies(r, 0)
     await command(r.wan, r.session, "nft", "delete", "table", family, CE_TABLE, check=False)
     try:
-        await command(r.wan, r.session, "nft", f"""table {family} {CE_TABLE} {{
+        async with _outer_seen(r) as outer_seen:
+            _mark_replies(r, 0)
+            await command(r.wan, r.session, "nft", f"""table {family} {CE_TABLE} {{
  chain postrouting {{ type filter hook postrouting priority 300; policy accept; {mark}; }}
 }}""")
-        outer = await _outer_counter(r)
-        async with Capture(r, f"{name}-replies", True) as replies:
-            # A reply comes back in a millisecond; a Not-ECT one never does,
-            # and the whole burst has to end well inside the flow's idle
-            # timeout, which nothing refreshes while the strip sees none of it.
-            answered = await marked_echo(r.lan, r.lan_address, shape.sport, shape.inner_orch,
-                                         shape.dport, count, wait=0.3)
-        outer = await _outer_counter(r) - outer
+            outer = await outer_seen()
+            async with Capture(r, f"{name}-replies", True) as replies:
+                # A reply comes back in a millisecond; a Not-ECT one never
+                # does, and the whole burst has to end well inside the flow's
+                # idle timeout, which nothing refreshes while the strip sees
+                # none of it.
+                answered = await marked_echo(r.lan, r.lan_address, shape.sport, shape.inner_orch,
+                                             shape.dport, count, wait=0.3)
+            outer = await outer_seen() - outer
     finally:
         r.echo.prepare = None
         await command(r.wan, r.session, "nft", "delete", "table", family, CE_TABLE, check=False)
-        await command(r.target, r.session, "nft", "delete", "table", "netdev", OUTER_TABLE,
-                      check=False)
     state = await r.state()
     # Still the strip that was installed, not one retired and readmitted since,
     # whose count would start again from nothing.

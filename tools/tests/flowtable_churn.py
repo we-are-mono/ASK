@@ -35,6 +35,7 @@ from _flowtable_capacity import (
     unchanged,
     wait_entries,
 )
+from _dut_capture import Tap, dut_captures
 from _flowtable_connections import (healthy, peer)
 from _flowtable_rig import (DPORT, TABLE, WAN_IP, Echo, command, read)
 from _flowtable_tcp import cpu_delta, transfer_counters
@@ -48,7 +49,6 @@ SURVIVORS = GROUP
 # Connections never opened before the last round, which retires one group for
 # good and admits these into exactly the directions it freed.
 FRESH = GROUP
-EGRESS_TABLE = "ask_churn_egress"
 # Linux owns flow lifetime. A hardware-owned flow keeps its deadline only
 # through a stats round trip, which becomes eligible after the first tenth
 # of the flow timeout and is skipped while any offload work for that flow is
@@ -178,16 +178,34 @@ print(json.dumps({'kib': {line.split()[0].rstrip(':'): int(line.split()[1])
                                          "/proc/sys/net/netfilter/nf_conntrack_count"))}
 
 
-async def control_counters(r):
+async def forward_counters(r):
     result = await command(r.target, r.session, "nft", "-j", "list", "counters", "table", "inet", TABLE)
     return {obj["counter"]["name"]: obj["counter"]["packets"]
             for obj in json.loads(result["stdout"])["nftables"] if "counter" in obj}
 
 
-async def egress_counters(r):
-    result = await command(r.target, r.session, "nft", "-j", "list", "counters", "table", "netdev", EGRESS_TABLE)
-    return {obj["counter"]["name"]: obj["counter"]["packets"]
-            for obj in json.loads(result["stdout"])["nftables"] if "counter" in obj}
+def observation_taps(path, survivor_ports, churned_ports):
+    """What the run watches Linux carry, by capture rather than netdev chains,
+    which would keep every direction they could see in software (A534): the
+    survivors' frames Linux sends out of each port -- its software flowtable's
+    as well as the ordinary routed path's, none the hardware forwards -- and
+    the closes as they reach Linux on the LAN port, which a flowtable keeping
+    its flow on FIN or RST forwards past the forward chain."""
+    ip, lan, wan, public = path.selector, path.lan, path.wan, path.public
+    # TCP's flags byte, behind a fixed IPv6 header: the generator sends no
+    # extension headers.
+    closes = ("tcp[tcpflags] & (tcp-fin|tcp-rst) != 0" if ip == "ip" else "ip6[53] & 0x05 != 0")
+    return [
+        Tap("survivor_lan", TARGET_LAN_IF, "out",
+            f"{ip} src {wan} and {ip} dst {lan} and (tcp or udp) and src port {DPORT} "
+            f"and dst portrange {survivor_ports}"),
+        Tap("survivor_wan", TARGET_WAN_IF, "out",
+            f"{ip} src {public} and {ip} dst {wan} and (tcp or udp) and src portrange {survivor_ports} "
+            f"and dst port {DPORT}"),
+        Tap("closes", TARGET_LAN_IF, "in",
+            f"{ip} src {lan} and {ip} dst {wan} and tcp src portrange {churned_ports} "
+            f"and tcp dst port {DPORT} and {closes}"),
+    ]
 
 
 def transfer_summary(p, reports):
@@ -244,7 +262,7 @@ async def sustained_churn(r, path):
     ids = list(range(CONNECTIONS))
     fresh = list(range(CONNECTIONS, CONNECTIONS + FRESH))
     groups = [ids[offset:offset + GROUP] for offset in range(SURVIVORS, CONNECTIONS, GROUP)]
-    lan, wan, public, ip = path.lan, path.wan, path.public, path.selector
+    lan, wan, ip = path.lan, path.wan, path.selector
     survivor_ports = f"{BASE}-{BASE + SURVIVORS // 2 - 1}"
     cleanup, samples = [], []
     totals = {"udp_sent": 0, "udp_lost": 0, "tcp_records": 0, "late": 0}
@@ -277,39 +295,28 @@ async def sustained_churn(r, path):
             await command(r.target, r.session, "sysctl", "-w", f"{name}={timeout}")
             await command(r.target, r.session, "conntrack", "-D", "-f", path.family, "-p", proto,
                           "--orig-src", lan, "--orig-dst", wan, "--dport", str(DPORT), check=False, quiet=True)
-        existing = await command(r.target, r.session, "nft", "list", "table", "netdev", EGRESS_TABLE, check=False)
-        assert existing["rc"] != 0, "churn egress table already exists"
-        await r.nft(f'''table netdev {EGRESS_TABLE} {{
- counter lan {{ }}
- counter wan {{ }}
- chain lan {{ type filter hook egress device {TARGET_LAN_IF} priority 0; policy accept;
- {ip} saddr {wan} {ip} daddr {lan} meta l4proto {{ tcp, udp }} th sport {DPORT} th dport {survivor_ports} counter name lan
- }}
- chain wan {{ type filter hook egress device {TARGET_WAN_IF} priority 0; policy accept;
- {ip} saddr {public} {ip} daddr {wan} meta l4proto {{ tcp, udp }} th sport {survivor_ports} th dport {DPORT} counter name wan
- }}
-}}''')
-        cleanup.append(["nft", "delete", "table", "netdev", EGRESS_TABLE])
         churned_ports = f"{BASE}-{BASE + CONNECTIONS // 2 - 1}"
         await r.nft(f'''table inet {TABLE} {{
  flowtable fast {{ hook ingress priority 0; devices = {{ {TARGET_LAN_IF}, {TARGET_WAN_IF} }}; flags offload; }}
- counter fin {{ }}
- counter rst {{ }}
  counter survivor_forward {{ }}
  chain forward {{ type filter hook forward priority 0; policy accept;
  {ip} saddr {lan} {ip} daddr {wan} meta l4proto {{ tcp, udp }} th sport {survivor_ports} th dport {DPORT} counter name survivor_forward
  {ip} saddr {wan} {ip} daddr {lan} meta l4proto {{ tcp, udp }} th sport {DPORT} th dport {survivor_ports} counter name survivor_forward
  {ip} saddr {lan} {ip} daddr {wan} meta l4proto {{ tcp, udp }} th sport {BASE}-{BASE + len(specs) // 2 - 1} th dport {DPORT} flow add @fast
  }}
- # A close is counted as it reaches Linux, on ingress: a flowtable that keeps
- # its flow on FIN or RST forwards them past the forward chain.
- chain control {{ type filter hook ingress device {TARGET_LAN_IF} priority -10; policy accept;
- {ip} saddr {lan} {ip} daddr {wan} tcp sport {churned_ports} tcp dport {DPORT} tcp flags & fin == fin counter name fin
- {ip} saddr {lan} {ip} daddr {wan} tcp sport {churned_ports} tcp dport {DPORT} tcp flags & rst == rst counter name rst
- }}
 }}''')
-        async with peer(r, specs, initial_ids=[], lease=max(duration + 600, 3600), tcp_size=1024, reconnect=True,
-                        listen_addresses=path.listen) as p:
+        async with dut_captures(r, observation_taps(path, survivor_ports, churned_ports),
+                                lifetime=duration + 3600) as captures, \
+                peer(r, specs, initial_ids=[], lease=max(duration + 600, 3600), tcp_size=1024, reconnect=True,
+                     listen_addresses=path.listen) as p:
+
+            async def control_counters(r):
+                closes = await captures.flags("closes")
+                return {**await forward_counters(r), "fin": closes["fin"], "rst": closes["rst"]}
+
+            async def egress_counters(r):
+                return {dev: await captures.count(f"survivor_{dev}") for dev in ("lan", "wan")}
+
             warmup = {}
             for offset in range(0, CONNECTIONS, GROUP):
                 group = ids[offset:offset + GROUP]

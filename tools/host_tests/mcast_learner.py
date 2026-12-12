@@ -548,13 +548,24 @@ def test_a_bridge_filter_hook_keeps_bridged_multicast_in_software(tmp_path):
     (tmp_path / "mcast_bridge_filter.inc").write_text(
         function(source, "ft_bridge_hook_kinds") + function(source, "ft_bridge_hooked")
         + function(source, "ft_bridge_hooked_routed") + function(source, "ft_mc_bridge_filtered")
-        + function(source, "ft_mc_brnf_hooked")
-        + function(source, "ft_dev_nf_ingress_hooked"))
+        + function(source, "ft_mc_brnf_hooked") + function(source, "ft_nf_hook_is_table")
+        + function(source, "ft_nf_chains_run")
+        + function(source, "ft_dev_nf_ingress") + function(source, "ft_dev_nf_ingress_hooked")
+        + function(source, "ft_dev_nf_ingress_ahead") + function(source, "ft_dev_nf_egress_hooked")
+        # Which netdev hooks are worth reading, by the tc sample's bits, as
+        # defined.
+        + "".join(re.findall(r"^#define FT_TC_(?:NF_)?(?:TX|RX\w*)\s.*\n",
+                             (ROOT / "cdx/ask_flowtable_internal.h").read_text(), re.M))
+        + function(source, "ft_nf_hooks_live"))
     binary = tmp_path / "mcast_bridge_filter"
+    # The run's kernel line, which decides how a flowtable's hook is told
+    # apart from a chain.
+    major, minor = (int(part) for part in kernel_line.current().split("."))
     run_process([
         os.environ.get("HOSTCC", "cc"), "-std=gnu11", "-g", "-O1",
         "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
         "-fno-pie", "-no-pie", "-I", str(tmp_path),
+        f"-DLINUX_VERSION_CODE={(major << 16) + (minor << 8)}",
         str(Path(__file__).with_name("mcast_bridge_filter.c")), "-o", str(binary),
     ], check=True)
     run_process([str(binary)], check=True, timeout=30, env={
@@ -673,12 +684,28 @@ def test_tc_and_netdev_chains_keep_bridged_multicast_in_software():
     for name in ("ft_dev_tc_soft", "ft_dev_stack_tc_soft"):
         assert f"\nbool {name}(struct net_device *dev, bool ingress);" in header, name
         assert f"\nbool {name}(struct net_device *dev, bool ingress)\n{{" in probes, name
-    # A flowtable's hook is not a chain: chains and BPF programs are asked
-    # for by type, which this kernel gives a flowtable none of.
-    hooked = function(source, "ft_dev_nf_ingress_hooked")
+    # A flowtable's hook is not a chain. From 6.17, which labels it, only
+    # its label marks one, and anything else is a chain; before, which does
+    # not, chains and BPF programs are asked for by type. At egress, where no
+    # flowtable hooks, any entry counts, an untyped one included (A534). The
+    # learners count a chain anywhere at ingress, ahead of a flowtable's hook
+    # or after it: a bridged or replicated frame never meets the fast path.
+    table = function(source, "ft_nf_hook_is_table")
+    labelled, unlabelled = table.split("#else")
+    assert "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)" in labelled
+    assert "return ops->hook_ops_type == NF_HOOK_OP_NFT_FT;" in labelled
     for kind in ("NF_HOOK_OP_NF_TABLES", "NF_HOOK_OP_BPF"):
-        assert f"ops[i]->hook_ops_type == {kind}" in hooked, kind
-    assert "NF_HOOK_OP_UNDEFINED" not in hooked and "!=" not in hooked
+        assert f"ops->hook_ops_type != {kind}" in unlabelled, kind
+    assert "NF_HOOK_OP_UNDEFINED" not in table
+    hooked = function(source, "ft_nf_chains_run")
+    assert "if (!ft_nf_hook_is_table(ops[i])) {" in hooked and "hook_ops_type" not in hooked
+    assert "ft_nf_chains_run(rcu_dereference(dev->nf_hooks_ingress), ahead)" in \
+        function(source, "ft_dev_nf_ingress")
+    assert "return ft_dev_nf_ingress(dev, false);" in function(source, "ft_dev_nf_ingress_hooked")
+    for learner in ("cdx/ask_flowtable_mc.c", "cdx/ask_flowtable_l2.c"):
+        assert "ft_dev_nf_ingress_ahead" not in (ROOT / learner).read_text(), learner
+    egress = function(source, "ft_dev_nf_egress_hooked")
+    assert "hooked = e && e->num_hook_entries;" in egress and "hook_ops_type" not in egress
     for name in ("ft_mc_installable", "ft_mc_discardable"):
         body = function(source, name)
         assert "!f->tc_soft" in body and "!f->nf_hooked" in body, name

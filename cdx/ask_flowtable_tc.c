@@ -7,7 +7,12 @@
  * software -- a shaper such as SQM's cake, a filter, a tcx or XDP program --
  * and only the hardware's own scheduler (`htb offload`) and the filters it
  * applies itself let one through (ft_dev_tc_soft()). The bridged unicast
- * learner asks the same of a pair's ports.
+ * learner asks the same of a pair's ports. A netdev chain is no different:
+ * nftables at a device's ingress hook ahead of the flowtable's -- a rate limit
+ * at priority -10, say -- or at its egress hook, or a netfilter BPF program
+ * there, runs on every frame of the direction in software and on none the
+ * classifier forwards. So each pass notes those too, beside tc's answer
+ * (FT_TC_NF_RX, FT_TC_NF_TX), and they keep out, retire and let in as tc does.
  *
  * Both decide inside the backend transaction, and tc cannot be asked there:
  * walking a filter block can run a classifier's destroy, which can drain a
@@ -65,6 +70,10 @@
 /* How often every device is asked again while anything could use it. */
 #define FT_TC_INTERVAL	HZ
 
+/* What a bridged pair meets: every filter tc runs each way, and a netdev
+ * chain at either hook. */
+#define FT_TC_PAIR	(FT_TC_TX | FT_TC_RX | FT_TC_NF_RX | FT_TC_NF_TX)
+
 /* One device with something to say. Named by its pointer, which a lookup
  * compares and never follows, and by its index, which a rule keeps for a
  * device it names only that way. A device that went and one that took its
@@ -87,6 +96,20 @@ struct ft_tc_sample {
 static struct ft_tc_sample __rcu *ft_tc_sample;
 static void ft_tc_workfn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ft_tc_work, ft_tc_workfn);
+
+/* Netdev chains a direct read refused for that the published sample did not
+ * show (ft_tc_unseen()), by device, for the next pass to judge what it lets go
+ * of against: a chain gone before any pass saw it lets go of something all the
+ * same, and the sibling scan runs for it. Past FT_TC_UNSEEN devices, that pass
+ * takes every device to have had a chain at each hook. */
+#define FT_TC_UNSEEN	8
+static struct ft_tc_dev ft_tc_unseen_dev[FT_TC_UNSEEN];
+static unsigned int ft_tc_unseen_n;
+static bool ft_tc_unseen_all;
+static DEFINE_SPINLOCK(ft_tc_unseen_lock);
+/* The last pass could not allocate its sample (ft_tc_unseen()). Written by
+ * the worker alone. */
+static bool ft_tc_starved;
 
 bool ft_tc_known(void)
 {
@@ -181,9 +204,10 @@ static u8 ft_tc_was(const struct ft_tc_sample *old, const struct net_device *dev
 	return 0;
 }
 
-/* What tc runs in software on one device. The routed answers on the way in can
- * only be narrower than the plain one, so they are asked only when it is yes.
- * Under RTNL, outside the transaction. */
+/* What tc runs in software on one device, and whether a netdev chain runs at
+ * either of its hooks. The routed answers on the way in can only be narrower
+ * than the plain one, so they are asked only when it is yes. Under RTNL,
+ * outside the transaction. */
 static u8 ft_tc_ask(struct net_device *dev)
 {
 	u8 soft = 0;
@@ -202,6 +226,13 @@ static u8 ft_tc_ask(struct net_device *dev)
 		if (soft & FT_TC_RX_L4)
 			soft |= FT_TC_RX_ESP;
 	}
+	if (ft_dev_nf_ingress_hooked(dev)) {
+		soft |= FT_TC_NF_RX;
+		if (ft_dev_nf_ingress_ahead(dev))
+			soft |= FT_TC_NF_RX_AHEAD;
+	}
+	if (ft_dev_nf_egress_hooked(dev))
+		soft |= FT_TC_NF_TX;
 	return soft;
 }
 
@@ -210,7 +241,23 @@ static u8 ft_tc_ask(struct net_device *dev)
 static void ft_tc_report(const struct net_device *dev, u8 was, u8 soft)
 {
 	const u8 rx = FT_TC_RX | FT_TC_RX_L4 | FT_TC_RX_ESP;
+	const u8 nf_rx = FT_TC_NF_RX | FT_TC_NF_RX_AHEAD;
 
+	if ((was ^ soft) & nf_rx) {
+		if (soft & FT_TC_NF_RX_AHEAD)
+			pr_info("cdx flowtable: %s runs a netdev chain ahead of the flowtable on what it receives; flows Linux receives through it stay in software\n",
+				netdev_name(dev));
+		else if (soft & FT_TC_NF_RX)
+			pr_info("cdx flowtable: %s runs a netdev chain after the flowtable on what it receives; flows the software fast path carries may be offloaded, other flows Linux receives through it stay in software\n",
+				netdev_name(dev));
+		else
+			pr_info("cdx flowtable: %s no longer runs a netdev chain on what it receives; flows Linux receives through it may be offloaded again\n",
+				netdev_name(dev));
+	}
+	if ((was ^ soft) & FT_TC_NF_TX)
+		pr_info("cdx flowtable: %s %s a netdev chain on what it sends; flows leaving through it %s\n",
+			netdev_name(dev), soft & FT_TC_NF_TX ? "runs" : "no longer runs",
+			soft & FT_TC_NF_TX ? "stay in software" : "may be offloaded again");
 	if ((was ^ soft) & FT_TC_TX)
 		pr_info("cdx flowtable: %s %s tc in software on what it sends; flows leaving through it %s\n",
 			netdev_name(dev), soft & FT_TC_TX ? "runs" : "no longer runs",
@@ -265,13 +312,80 @@ static bool ft_tc_wanted(void)
 	       READ_ONCE(ft_wg_registered);
 }
 
+/* Record that a direct read refused for netdev chains @soft on @dev that the
+ * published sample does not show yet (ft_nf_dev_bits()), and ask for a pass
+ * now -- unless the last pass could not allocate its sample: a refusal comes
+ * once a second per flow for as long as a chain stands, and asking each time
+ * would take RTNL at that rate for passes that fail alike. The next pass due
+ * reads the record then. Any context. */
+void ft_tc_unseen(const struct net_device *dev, u8 soft)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&ft_tc_unseen_lock, flags);
+	for (i = 0; i < ft_tc_unseen_n; i++)
+		if (ft_tc_unseen_dev[i].dev == dev && ft_tc_unseen_dev[i].ifindex == dev->ifindex)
+			break;
+	if (i < ft_tc_unseen_n)
+		ft_tc_unseen_dev[i].soft |= soft;
+	else if (i < FT_TC_UNSEEN)
+		ft_tc_unseen_dev[ft_tc_unseen_n++] = (struct ft_tc_dev){
+			.dev = dev, .ifindex = dev->ifindex, .soft = soft,
+		};
+	else
+		ft_tc_unseen_all = true;
+	spin_unlock_irqrestore(&ft_tc_unseen_lock, flags);
+	if (!READ_ONCE(ft_tc_starved))
+		ft_tc_kick();
+}
+
+/* The pass's own copy of the notes, taken off the record, or forgotten. */
+struct ft_tc_unseen_notes {
+	struct ft_tc_dev dev[FT_TC_UNSEEN];
+	unsigned int n;
+	bool all;
+};
+
+static void ft_tc_unseen_take(struct ft_tc_unseen_notes *notes)
+{
+	spin_lock_irq(&ft_tc_unseen_lock);
+	if (notes) {
+		memcpy(notes->dev, ft_tc_unseen_dev, sizeof(notes->dev));
+		notes->n = ft_tc_unseen_n;
+		notes->all = ft_tc_unseen_all;
+	}
+	ft_tc_unseen_n = 0;
+	ft_tc_unseen_all = false;
+	spin_unlock_irq(&ft_tc_unseen_lock);
+}
+
+static bool ft_tc_unseen_pending(void)
+{
+	return READ_ONCE(ft_tc_unseen_n) || READ_ONCE(ft_tc_unseen_all);
+}
+
+/* What the notes say a direct read saw on a registered device. */
+static u8 ft_tc_unseen_bits(const struct ft_tc_unseen_notes *notes, const struct net_device *dev)
+{
+	unsigned int i;
+
+	if (notes->all)
+		return FT_TC_NF_RX | FT_TC_NF_RX_AHEAD | FT_TC_NF_TX;
+	for (i = 0; i < notes->n; i++)
+		if (notes->dev[i].dev == dev && notes->dev[i].ifindex == dev->ifindex)
+			return notes->dev[i].soft;
+	return 0;
+}
+
 static void ft_tc_workfn(struct work_struct *work)
 {
-	struct ft_tc_sample *old, *new;
+	struct ft_tc_sample *old, *new, *gone_from = NULL;
+	struct ft_tc_unseen_notes notes = {};
 	struct net_device *dev;
 	unsigned int n = 0;
 	bool tighter = false, looser = false, let_go = false, changed = false;
-	u8 soft, was;
+	u8 soft, was, gone;
 
 	old = rcu_dereference_protected(ft_tc_sample, true);
 	if (!ft_tc_wanted()) {
@@ -281,6 +395,7 @@ static void ft_tc_workfn(struct work_struct *work)
 		 * so does the WireGuard fast path. */
 		RCU_INIT_POINTER(ft_tc_sample, NULL);
 		cdx_wg_tc_forget();
+		ft_tc_unseen_take(NULL);
 		if (old)
 			kfree_rcu(old, rcu);
 		return;
@@ -293,36 +408,53 @@ static void ft_tc_workfn(struct work_struct *work)
 		/* The last answer stands for admission, and the next pass asks
 		 * again. Not for the WireGuard fast path, which decides every
 		 * frame by it and would go on by it for as long as memory stays
-		 * short: it keeps off every port until a pass is published. */
+		 * short: it keeps off every port until a pass is published. A
+		 * refusal for a chain this pass would have seen waits for the
+		 * next pass due rather than ask for one now. */
+		WRITE_ONCE(ft_tc_starved, true);
 		rtnl_unlock();
 		cdx_wg_tc_forget();
 		goto again;
 	}
+	WRITE_ONCE(ft_tc_starved, false);
+	/* The answer before, with what a direct read saw since added, is what
+	 * this pass's let-go is judged against. Kept for the next pass if there
+	 * is no memory for it. It names only the devices registered now: one in
+	 * the answer before, or noted, that has unregistered since lets nothing
+	 * go here, the directions through it having gone with it. */
+	if (ft_tc_unseen_pending()) {
+		gone_from = kzalloc(struct_size(gone_from, dev, n), GFP_KERNEL);
+		if (gone_from)
+			ft_tc_unseen_take(&notes);
+	}
 	for_each_netdev(&init_net, dev) {
 		soft = ft_tc_ask(dev);
 		was = ft_tc_was(old, dev);
+		gone = was | ft_tc_unseen_bits(&notes, dev);
+		if (gone_from && gone)
+			gone_from->dev[gone_from->n++] = (struct ft_tc_dev){
+				.dev = dev, .ifindex = dev->ifindex, .soft = gone,
+			};
 		if (soft != was) {
 			ft_tc_report(dev, was, soft);
 			changed = true;
 			tighter |= !!(soft & ~was);
-			/* Any answer that went, the routed ones included: a
-			 * police the hardware applies going can let in a
-			 * direction only the plain answer kept out, a tunnel's
-			 * strip among them. */
-			let_go |= !!(was & ~soft);
-			/* A bridged pair meets the plain answers alone. Every
-			 * pair through a device whose answer tightened is
-			 * retired and asked again, which asks every refusal
-			 * again too. One that only loosened keeps out nothing a
-			 * pair was admitted by, so none is retired -- each would
-			 * leave the hardware for nothing -- and only the pairs
-			 * refused lately, perhaps for what went, are asked
-			 * again (below). */
-			if (soft & ~was & (FT_TC_TX | FT_TC_RX))
-				ft_l2_dev_changed(dev);
-			else if (was & ~soft & (FT_TC_TX | FT_TC_RX))
-				looser = true;
 		}
+		/* Any answer that went, the routed ones included: a police the
+		 * hardware applies going can let in a direction only the plain
+		 * answer kept out, a tunnel's strip among them. */
+		let_go |= !!(gone & ~soft);
+		/* A bridged pair meets the plain answers and the netdev chains
+		 * alone. Every pair through a device whose answer tightened is
+		 * retired and asked again, which asks every refusal again too.
+		 * One that only loosened keeps out nothing a pair was admitted
+		 * by, so none is retired -- each would leave the hardware for
+		 * nothing -- and only the pairs refused lately, perhaps for what
+		 * went, are asked again (below). */
+		if (soft & ~was & FT_TC_PAIR)
+			ft_l2_dev_changed(dev);
+		else if (gone & ~soft & FT_TC_PAIR)
+			looser = true;
 		/* RTNL held since the count: the same devices, no more. */
 		if (soft)
 			new->dev[new->n++] = (struct ft_tc_dev){
@@ -348,9 +480,11 @@ static void ft_tc_workfn(struct work_struct *work)
 	/* And so is an offer the sibling scan's retirements bring. Last, the
 	 * learners woken first: the scan waits for the transaction and holds
 	 * it. The old answer goes after the scan, which judges by it what was
-	 * let go of. */
+	 * let go of -- by it and what a direct read saw since, where that adds
+	 * something. */
 	if (let_go)
-		ft_tc_loosened(old, new);
+		ft_tc_loosened(gone_from ?: old, new);
+	kfree(gone_from);
 	if (old)
 		kfree_rcu(old, rcu);
 again:

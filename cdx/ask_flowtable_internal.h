@@ -1253,6 +1253,9 @@ struct list_head *ft_l2_row(unsigned int bucket, unsigned int *skip);
 struct list_head *ft_l2_row_next(struct list_head *row);
 void ft_l2_show_row(struct seq_file *seq, struct list_head *row);
 bool ft_dev_nf_ingress_hooked(const struct net_device *dev);
+bool ft_dev_nf_ingress_ahead(const struct net_device *dev);
+bool ft_dev_nf_egress_hooked(const struct net_device *dev);
+u8 ft_nf_hooks_live(u8 want);
 bool ft_mc_bridge_filtered(void);
 bool ft_mc_brnf_hooked(void);
 void ft_mc_hook_sync(bool wanted);
@@ -1308,11 +1311,20 @@ enum ft_mr_state ft_mr_admit(struct ft_mr_group *g,
  * FT_TC_RX counts every filter on the way in, as a multicast stream or a
  * bridged pair meets them; the two after it count the same less the police
  * filters the hardware applies to a routed TCP or UDP direction, or an ESP
- * one (cdx_police_reaches()). */
+ * one (cdx_police_reaches()). Beside them, whether a netdev chain runs at the
+ * device's ingress hook (ft_dev_nf_ingress_hooked()), whether one runs there
+ * ahead of the last flowtable's hook -- all a direction the software fast
+ * path carries meets (ft_dev_nf_ingress_ahead()) -- and whether one runs at
+ * its egress hook (ft_dev_nf_egress_hooked()): every routed direction meets
+ * one, whatever it is, as the bridged and multicast learners already ask of
+ * their ports. */
 #define FT_TC_TX	BIT(0)
 #define FT_TC_RX	BIT(1)
 #define FT_TC_RX_L4	BIT(2)
 #define FT_TC_RX_ESP	BIT(3)
+#define FT_TC_NF_RX	BIT(4)
+#define FT_TC_NF_TX	BIT(5)
+#define FT_TC_NF_RX_AHEAD	BIT(6)
 struct ft_tc_sample;
 bool ft_tc_known(void);
 bool ft_tc_any(void);
@@ -1323,6 +1335,7 @@ u8 ft_tc_sample_bits(const struct ft_tc_sample *s, const struct net_device *dev,
 const struct net_device *ft_tc_let_go(const struct ft_tc_sample *was,
 				      const struct ft_tc_sample *now, unsigned int *i);
 void ft_tc_kick(void);
+void ft_tc_unseen(const struct net_device *dev, u8 soft);
 void ft_tc_exit(void);
 /* ask_flowtable_core.c, against that sample; and the sibling scan its worker
  * asks for after an answer let go of something. */

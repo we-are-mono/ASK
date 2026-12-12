@@ -565,6 +565,77 @@ scan retires the generation or Linux deletes it; past those, the oldest of the
 256 goes first. While none is held, which is always where no such refusal is
 made, admission and deletion search nothing.
 
+A netdev chain counts the same as tc here. An nftables chain at a device's ingress
+hook ahead of the flowtable's (priority 0, `flowtable/src/render.c`) -- a rate
+limit dropping at -10, say -- or at its egress hook, or a netfilter BPF program
+at either, runs on every frame of a direction Linux carries and on none the
+classifier forwards. So each pass also asks every device what its netdev hooks
+hold, as the bridged and multicast learners ask of their ports, and publishes
+it beside tc's answer: at ingress any entry but a flowtable's
+(`ft_dev_nf_ingress_hooked()`, `FT_TC_NF_RX`), and whether one sits ahead of
+the last flowtable's hook (`ft_dev_nf_ingress_ahead()`,
+`FT_TC_NF_RX_AHEAD`); at egress, where no flowtable hooks, any entry at all
+(`ft_dev_nf_egress_hooked()`, `FT_TC_NF_TX`, as `cdx_wg_can_tx()` asks it).
+A flowtable's entry is told apart by type (`ft_nf_hook_is_table()`): from
+6.17 on, which labels it `NF_HOOK_OP_NFT_FT`, only that label marks one, and
+an untyped entry or one of a type added later counts as a chain; before, which
+labels it nothing, only an nftables chain or a netfilter BPF program counts
+as a chain, the types `nfnetlink_hook` tells apart.
+
+Where the chain sits matters at ingress only. The hook runs its entries in
+priority order, and the flowtable's takes every packet of a flow it forwards,
+so a chain after it never sees a packet of a direction the software fast path
+carries: for that direction's way in only a chain ahead of the last
+flowtable's hook on the device counts. ASK declares one flowtable; where a
+port carries more, a chain between two of them counts, as the flow may be the
+later one's, which the earlier one passes on. Every other direction -- one
+arriving through a tunnel, whose outer packets pass the flowtable's hook to
+the stack; one an SA decrypts; any while an xfrm policy keeps the fast path
+out of use; a translated one -- meets a chain anywhere on the hook, and so do
+the bridged and multicast learners' frames, which never meet the fast path.
+At egress nothing is skipped: every frame Linux sends through the device,
+the fast path's own transmissions among them, crosses the hook, so any entry
+there counts whatever its priority.
+
+Admission, its refusal before RTNL (for the arriving port) and the recheck
+also read those hooks off the devices directly (`ft_nf_side()`), not only
+from the sample: the sample is retaken about once a second, and not at all
+while its allocation fails, so a chain registered since would otherwise go
+unseen meanwhile. Such a read refusing for a chain the sample does not show
+records the device and asks the sample's worker for a pass at once
+(`ft_tc_unseen()`): the pass judges what it lets go of against the answer it
+replaces with those records added, so a chain removed before any pass saw it
+still lets go of something, and the sibling scan retires the installed
+sibling of a direction nothing else offers again. Past eight recorded devices
+the pass takes every device to have had one; a device unregistered since lets
+nothing go, the directions through it having gone with it. While the last
+pass could not allocate its sample, a refusal records but asks for no pass,
+which would take RTNL at the refusals' rate; the pass already due reads the
+record.
+
+A device's hooks are read directly only for a hook whose netfilter static
+key is on (`ft_nf_hooks_live()`). On a bound port the flowtable's own hook
+keeps the ingress key on, so the way in of a direction the fast path carries
+costs one read of the port's ingress hook list, and the way out costs nothing
+while no device has an egress hook. The core publishes a new hook's entries
+before it turns its key on, so a chain registering at a hook nothing else
+uses -- in practice an egress chain -- is missed by the direct read for that
+moment, and seen by the worker's next pass, which reads every device whatever
+the keys say, about a second on. The retire and sibling scans and the log
+go by the sample. An ingress chain keeps every direction arriving on the
+device that meets it in software, whatever its protocol: no hardware police
+replaces it. An egress chain keeps every direction leaving through the device
+there. A chain added under an installed direction retires it within a second,
+and every bridged pair through the device with it; once removed, the next
+offer is admitted. Both count as `tc_refused` and `tc_invalidations`, and the
+log says which device runs or no longer runs one, and whether an ingress one
+is ahead of the flowtable or after it.
+
+A chain used only to count on a port the rig offloads through therefore takes
+the flows it counts out of hardware. The rig tests count what Linux receives
+or sends on a port with a capture on the DUT instead
+(`tools/tests/_dut_capture.py`), whose tap registers no hook.
+
 Three costs are accepted. The retire scan walks every installed direction with
 bottom halves off, but only after an answer tightened. The sibling scan holds
 the backend transaction across the directions through a device whose answer
