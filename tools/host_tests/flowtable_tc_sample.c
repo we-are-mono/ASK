@@ -21,6 +21,7 @@ typedef long long atomic64_t;
 #define HZ 100
 #define GFP_KERNEL 0
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define struct_size(p, member, n) (sizeof(*(p)) + (n) * sizeof((p)->member[0]))
 
@@ -44,9 +45,17 @@ static void rtnl_lock(void) { assert(!rtnl); rtnl = true; }
 static void rtnl_unlock(void) { assert(rtnl); rtnl = false; }
 
 static bool alloc_fails;
+/* Fail every allocation after the next this many, once. */
+static int alloc_fails_after = -1;
 static void *kzalloc(size_t size, int gfp)
 {
     (void)gfp;
+    if (alloc_fails_after == 0) {
+        alloc_fails_after = -1;
+        return NULL;
+    }
+    if (alloc_fails_after > 0)
+        alloc_fails_after--;
     return alloc_fails ? NULL : calloc(1, size);
 }
 
@@ -77,6 +86,13 @@ static char report[256];
 static int ft_watch_lock, ft_l2_lock;
 static void spin_lock_bh(int *lock) { assert(!*lock); *lock = 1; }
 static void spin_unlock_bh(int *lock) { assert(*lock); *lock = 0; }
+/* The record of chains a direct read saw, taken from any context. */
+#define DEFINE_SPINLOCK(n) int n
+static void spin_lock_irq(int *lock) { assert(!*lock); *lock = 1; }
+static void spin_unlock_irq(int *lock) { assert(*lock); *lock = 0; }
+#define spin_lock_irqsave(l, f) ((void)(f), spin_lock_irq(l))
+#define spin_unlock_irqrestore(l, f) ((void)(f), spin_unlock_irq(l))
+#define kfree(p) free(p)
 
 static unsigned walks;
 static void walked(void)
@@ -138,15 +154,40 @@ bool ft_dev_tc_soft_routed(struct net_device *dev, unsigned int reach)
     assert(reach == CDX_POLICE_L4 || reach == CDX_POLICE_ESP);
     return dev->answer & (reach == CDX_POLICE_L4 ? FT_TC_RX_L4 : FT_TC_RX_ESP);
 }
+/* A netdev chain at the device's own ingress or egress hook, by the type test
+ * ask_flowtable_mc_hook.c makes (mcast_bridge_filter.c runs it): asked under
+ * RTNL like the rest. */
+bool ft_dev_nf_ingress_hooked(const struct net_device *dev);
+bool ft_dev_nf_ingress_ahead(const struct net_device *dev);
+bool ft_dev_nf_egress_hooked(const struct net_device *dev);
+bool ft_dev_nf_ingress_hooked(const struct net_device *dev)
+{
+    walked();
+    return dev->answer & FT_TC_NF_RX;
+}
+bool ft_dev_nf_ingress_ahead(const struct net_device *dev)
+{
+    walked();
+    return dev->answer & FT_TC_NF_RX_AHEAD;
+}
+bool ft_dev_nf_egress_hooked(const struct net_device *dev)
+{
+    walked();
+    return dev->answer & FT_TC_NF_TX;
+}
 
-/* Installed directions, each leaving by one device, which the sample keeps
- * out while that device runs tc on what it sends. */
+/* Installed directions, each arriving by one device and leaving by another,
+ * which the sample keeps out while the one they leave by runs tc or a netdev
+ * chain on what it sends, or a chain runs ahead of the flowtable on what the
+ * one they arrive by receives -- routed directions the fast path carries, as
+ * far as the sample's retire scan needs a recheck: the real one, and every
+ * tc answer it weighs, is flowtable.c's to prove. */
 struct list_head { struct list_head *next, *prev; };
 #define list_for_each_entry(pos, head, member) \
     for (pos = container_of((head)->next, __typeof__(*pos), member); \
          &pos->member != (head); \
          pos = container_of(pos->member.next, __typeof__(*pos), member))
-struct cdx_ft_rule { const struct net_device *out; };
+struct cdx_ft_rule { const struct net_device *out, *in; };
 /* What a direction is in the hardware on behalf of, as far as the sample sees
  * one: something a retirement marks. The flowtable's own, over the flow's
  * handle, is flowtable.c's to prove. */
@@ -162,7 +203,8 @@ u8 ft_tc_dev_bits(const struct net_device *dev);
 bool ft_rule_tc_soft(const struct cdx_ft_rule *rule);
 bool ft_rule_tc_soft(const struct cdx_ft_rule *rule)
 {
-    return ft_tc_dev_bits(rule->out) & FT_TC_TX;
+    return (ft_tc_dev_bits(rule->out) & (FT_TC_TX | FT_TC_NF_TX)) ||
+           (ft_tc_dev_bits(rule->in) & FT_TC_NF_RX_AHEAD);
 }
 static void ft_owner_invalidate(struct ft_owner *owner, atomic64_t *counter)
 {
@@ -256,6 +298,9 @@ static unsigned noted(const struct net_device *dev)
  * it is handed, which the worker frees after the call. */
 struct ft_tc_sample;
 void ft_tc_loosened(const struct ft_tc_sample *was, const struct ft_tc_sample *now);
+/* As ask_flowtable_internal.h declares them. */
+void ft_tc_kick(void);
+void ft_tc_unseen(const struct net_device *dev, u8 soft);
 static unsigned loosened;
 static unsigned loose_was[NDEV], loose_now[NDEV];
 /* The devices the worker's own iterator names as having let go of something,
@@ -325,8 +370,8 @@ static unsigned now_of(const struct net_device *dev)
 /* ---- cases ---------------------------------------------------------------- */
 
 static struct ft_owner up_owner, down_owner;
-static struct cdx_ft_entry upload = { .rule = { &wan }, .owner = &up_owner },
-                           download = { .rule = { &lan }, .owner = &down_owner };
+static struct cdx_ft_entry upload = { .rule = { &wan, &lan }, .owner = &up_owner },
+                           download = { .rule = { &lan, &wan }, .owner = &down_owner };
 
 static void install(struct cdx_ft_entry *e)
 {
@@ -476,6 +521,116 @@ int main(void)
     assert(noted(&lan) == CDX_WG_TC_RX);
     assert(loosened == 1 && was_of(&lan) == tx && now_of(&lan) == rx && only_let_go(&lan));
 
+    /* A netdev chain on the WAN port's ingress -- a rate limit dropping at
+     * priority -10, ahead of the flowtable's hook -- with no tc anywhere:
+     * published beside tc's answer, by pointer and by index, said in the
+     * log, and a tighter answer. The download, which arrives by the port, is
+     * retired by the same pass and counted; the upload is not. cdx's
+     * WireGuard fast path, which asks the port's chains itself, is told
+     * nothing new. Every bridged pair through the port is retired within
+     * the same pass, as for tc: a pair meets the chain too. */
+    const unsigned ahead = FT_TC_NF_RX | FT_TC_NF_RX_AHEAD;
+
+    wan.answer = lan.answer = 0;
+    pass();
+    up_owner.invalid = down_owner.invalid = false;
+    wan.answer = ahead;
+    retired = ft_tc_invalidations;
+    pass();
+    assert(ft_tc_any() && ft_tc_dev_bits(&wan) == ahead && ft_tc_index_bits(wan.ifindex) == ahead);
+    assert(down_owner.invalid && !up_owner.invalid && ft_tc_invalidations == retired + 1);
+    assert(reports && strstr(report, "eth4") && strstr(report, "netdev chain ahead"));
+    assert(!loosened && changed(&wan) && devs_changed == 1 && !noted(&wan));
+    /* The chain goes: nothing is retired, the sibling scan is asked for
+     * what it let go of, and the pairs refused lately are asked again; the
+     * next offer of the download comes in. */
+    down_owner.invalid = false;
+    wan.answer = 0;
+    pass();
+    assert(!up_owner.invalid && !down_owner.invalid && ft_tc_invalidations == retired + 1);
+    assert(!ft_tc_dev_bits(&wan) && reports && strstr(report, "no longer"));
+    assert(loosened == 1 && was_of(&wan) == ahead && !now_of(&wan) && only_let_go(&wan));
+    assert(!devs_changed && refusal_resets == 1);
+    /* One after the flowtable's hook: published, said in the log as one only
+     * what the fast path does not carry meets, a tighter answer for what
+     * does meet it -- every bridged pair through the port -- and none for the
+     * routed download. Moved ahead, it retires that too; moved back, the
+     * sibling scan is asked for what went. */
+    wan.answer = FT_TC_NF_RX;
+    pass();
+    assert(ft_tc_dev_bits(&wan) == FT_TC_NF_RX && strstr(report, "after the flowtable"));
+    assert(!down_owner.invalid && ft_tc_invalidations == retired + 1);
+    assert(!loosened && changed(&wan) && devs_changed == 1);
+    wan.answer = ahead;
+    pass();
+    assert(down_owner.invalid && ft_tc_invalidations == retired + 2);
+    assert(strstr(report, "netdev chain ahead") && !loosened);
+    down_owner.invalid = false;
+    wan.answer = FT_TC_NF_RX;
+    pass();
+    assert(loosened == 1 && was_of(&wan) == ahead && now_of(&wan) == FT_TC_NF_RX &&
+           only_let_go(&wan) && strstr(report, "after the flowtable"));
+    wan.answer = 0;
+    pass();
+    assert(loosened == 1 && only_let_go(&wan));
+
+    /* A chain a direct read refused for and no pass saw: noted, a pass asked
+     * for at once. Gone by that pass, it lets go of something all the same --
+     * the scan is handed it as the answer before -- and the note is spent.
+     * Still there, it is a tighter answer like any, and its removal a later
+     * pass's let-go. */
+    ft_tc_work.queued = false;
+    ft_tc_unseen(&wan, ahead);
+    ft_tc_unseen(&wan, FT_TC_NF_TX);
+    assert(ft_tc_work.queued && !ft_tc_work.delay);
+    pass();
+    assert(loosened == 1 && only_let_go(&wan) && was_of(&wan) == (ahead | FT_TC_NF_TX) &&
+           !now_of(&wan) && !ft_tc_dev_bits(&wan));
+    assert(!reports && !devs_changed && refusal_resets == 1);
+    pass();
+    assert(!loosened);
+    ft_tc_unseen(&wan, ahead);
+    wan.answer = ahead;
+    retired = ft_tc_invalidations;
+    pass();
+    assert(!loosened && down_owner.invalid && ft_tc_invalidations == retired + 1);
+    down_owner.invalid = false;
+    wan.answer = 0;
+    pass();
+    assert(loosened == 1 && was_of(&wan) == ahead && only_let_go(&wan));
+    /* With no memory for the scan's copy, the note waits for the next pass. */
+    ft_tc_unseen(&lan, ahead);
+    alloc_fails_after = 1;
+    pass();
+    assert(!loosened);
+    pass();
+    assert(loosened == 1 && only_let_go(&lan) && was_of(&lan) == ahead);
+    /* Past what the record holds, every device counts as having had one. */
+    for (unsigned i = 0; i <= 8; i++) {
+        struct net_device gone = { .ifindex = 100 + i };
+
+        ft_tc_unseen(&gone, ahead);
+    }
+    pass();
+    assert(loosened == 1 && lets_go == NDEV);
+    pass();
+    assert(!loosened);
+    /* One at the port's egress: the upload, which leaves by it. */
+    wan.answer = FT_TC_NF_TX;
+    retired = ft_tc_invalidations;
+    pass();
+    assert(up_owner.invalid && !down_owner.invalid && ft_tc_invalidations == retired + 1);
+    assert(ft_tc_dev_bits(&wan) == FT_TC_NF_TX && reports && strstr(report, "netdev chain"));
+    assert(!loosened && changed(&wan) && devs_changed == 1 && !noted(&wan));
+    up_owner.invalid = false;
+    wan.answer = 0;
+    pass();
+    assert(loosened == 1 && was_of(&wan) == FT_TC_NF_TX && only_let_go(&wan));
+    /* Back to where the cases below start. */
+    wan.answer = rx | l4 | esp;
+    lan.answer = rx;
+    pass();
+
     /* No memory for a new sample: the last answer stands for admission, and
      * the next pass asks again. cdx, which decides every frame by it and is
      * told nothing new while memory is short, is told to forget it instead:
@@ -489,11 +644,25 @@ int main(void)
     /* Nothing published, nothing walked: what was let go of is still the
      * difference from the answer standing, which the next pass finds. */
     assert(!loosened);
+    /* A refusal for a chain the sample lacks, meanwhile, as one comes once a
+     * second per flow: recorded, but no pass asked for now, which would
+     * retake RTNL at the refusals' rate for passes that fail alike; the pass
+     * already due a second on reads the record. */
+    assert(ft_tc_work.delay == FT_TC_INTERVAL);
+    ft_tc_unseen(&ppp, FT_TC_NF_TX);
+    ft_tc_unseen(&ppp, FT_TC_NF_TX);
+    assert(ft_tc_work.queued && ft_tc_work.delay == FT_TC_INTERVAL);
     alloc_fails = false;
     pass();
     assert(!ft_tc_dev_bits(&lan));
     assert(!noted(&lan) && wg_publishes == 1 && wg_standing);
-    assert(loosened == 1 && was_of(&lan) == rx && !now_of(&lan) && only_let_go(&lan));
+    assert(loosened == 1 && was_of(&lan) == rx && !now_of(&lan) && lets_go == 2);
+    assert(was_of(&ppp) == FT_TC_NF_TX && !now_of(&ppp));
+    /* Fed again, a refusal asks for a pass at once. */
+    ft_tc_unseen(&ppp, FT_TC_NF_TX);
+    assert(ft_tc_work.queued && !ft_tc_work.delay);
+    pass();
+    assert(loosened == 1 && only_let_go(&ppp));
 
     /* The binding goes and no pair is left: the sample is forgotten rather
      * than left to go stale, and the worker stops. A pair alone keeps it. */

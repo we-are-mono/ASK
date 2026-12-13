@@ -147,12 +147,15 @@ The full hardware budget stays at 32,768 directions. Each round must free
 exactly 512 directions and return to full occupancy, preserving every unaffected
 cookie and accounting for any documented provisional-admission recovery.
 The permanent survivors must advance their hardware counters each round.
-These counters see software flowtable transmission as well as ordinary routed
-transmission; initial software exchanges must hit both to validate the matches.
+What Linux sends of theirs out of each port is captured on the DUT
+(`tools/tests/_dut_capture.py`), which sees software flowtable transmission as
+well as ordinary routed transmission; initial software exchanges must hit both
+captures to validate the matches. A netdev egress chain would count the same,
+but would keep every direction leaving through the port in software (A534).
 The ordinary forward-hook counter is recorded separately. Ten-second
 windows before and after churn verify hardware progress for every direction,
-software TX and CPU. TCP FIN/RST forward-hook counters independently verify
-the expected close operations reached Linux.
+software TX and CPU. A capture of the LAN port's receive independently verifies
+the expected TCP FIN/RST close operations reached Linux.
 
 Linux owns flow lifetime, and it can retire a live flow this round never
 touched. A hardware-owned flow keeps its deadline through the adapter's counter
@@ -169,7 +172,7 @@ frozen across the retirement — attributes each unrequested install to exactly
 one surviving tuple whose identity changed, and bounds that turnover per round
 and across the run. A survivor is entitled to forward-hook packets only when it
 is one of those tuples, and only a fixed number per readmission; with none, both
-its forward-hook and netdev egress counters stay exact. `/proc/net/stat/nf_flowtable`
+its forward-hook counter and its transmit captures stay exact. `/proc/net/stat/nf_flowtable`
 (`CONFIG_NF_FLOW_TABLE_PROCFS`) records the offload backlog each round.
 The underlying refresh cost is tracked separately as an open issue.
 

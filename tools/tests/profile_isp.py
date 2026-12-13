@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from functools import partial
 import json
 import os
 import re
@@ -78,6 +79,7 @@ from ask_orch.commands import remove_qdisc
 from ask_orch.client import Agent
 from ask_orch.uart import Console
 from ask_orch.counters import kernel_tx_packets
+from _dut_capture import Tap, dut_captures
 from _gated_tcp import GatedTcp
 from _throughput import tcp_floor
 from _topology import (LAN_NIC, TARGET_LAN_IF, TARGET_WAN_IF, TopologyStack,
@@ -429,56 +431,26 @@ async def _software_rx(ctx):
             for dev in (TARGET_LAN_IF, TARGET_WAN_IF)}
 
 
-DOWNLOAD_CPU_TABLE = "ask_isp_cpu"
-
-
 @asynccontextmanager
 async def _download_cpu_counter(ctx, *, peer, dport):
     """Count one UDP download's frames that reach the CPU on the WAN port.
 
     The WAN port's own receive counter also moves for everything else on the
     office LAN behind it, in bursts larger than a burst's whole budget, so it
-    cannot say whether a download stayed in hardware. A netdev ingress chain
-    on the port can: a frame the classifier forwards never gets there. Matched
-    there by the PPPoE session type, the PPP protocol, UDP and the far end's
-    port, which NAT leaves alone; the software flowtable's own hook comes
-    after this one, so every CPU frame of the download is counted, whichever
-    path then forwards it.
+    cannot say whether a download stayed in hardware. A capture of the port's
+    receive can: a frame the classifier forwards never gets there, and the
+    capture's tap runs ahead of the software flowtable's hook, so every CPU
+    frame of the download is counted, whichever path then forwards it. Not a
+    netdev chain ahead of that hook, which would keep the download in software
+    (A534). Matched by the carrier VLAN, the PPPoE session, the PPP protocol,
+    UDP and the far end's port, which NAT leaves alone.
 
-    Matched at wire offsets from the link-layer header, with the carrier
-    VLAN's tag, which nftables puts back for reads past the addresses: Linux
-    6.18.61 (stable 9b02841c69dc5) makes `meta protocol` look through PPPoE
-    and moves `@nh` to the inner IP header once it has, while 6.12 leaves
-    both at the session header.
-
-    Installed before the connection is admitted, so the commit cannot
+    Started before the connection is admitted, so nothing it does can
     readmit anything under the measurement."""
-    session = ["@ll,128,16", "0x8864"]   # behind 12 address bytes and the 4-byte tag
-    if ":" in peer:     # PPP IPv6 at 26, next header, UDP source port after 40 bytes
-        match = [*session, "@ll,192,16", "0x0057", "@ll,256,8", "17", "@ll,528,16", str(dport)]
-    else:               # PPP IPv4 at 26 with a 20-byte header, protocol, source port
-        match = [*session, "@ll,192,16", "0x0021", "@ll,208,8", "0x45", "@ll,280,8", "17",
-                 "@ll,368,16", str(dport)]
-    await command(ctx.target, ctx.session, "nft", "delete", "table", "netdev", DOWNLOAD_CPU_TABLE,
-                  check=False)
-    await command(ctx.target, ctx.session, "nft", "add", "table", "netdev", DOWNLOAD_CPU_TABLE)
-    try:
-        await command(ctx.target, ctx.session, "nft", "add", "chain", "netdev", DOWNLOAD_CPU_TABLE,
-                      TARGET_WAN_IF, "{", "type", "filter", "hook", "ingress", "device",
-                      TARGET_WAN_IF, "priority", "-500", ";", "policy", "accept", ";", "}")
-        await command(ctx.target, ctx.session, "nft", "add", "rule", "netdev", DOWNLOAD_CPU_TABLE,
-                      TARGET_WAN_IF, *match, "counter")
-
-        async def frames():
-            listed = json.loads((await command(ctx.target, ctx.session, "nft", "-j", "list",
-                                               "chain", "netdev", DOWNLOAD_CPU_TABLE,
-                                               TARGET_WAN_IF))["stdout"])
-            return sum(e["counter"]["packets"] for item in listed["nftables"] if "rule" in item
-                       for e in item["rule"]["expr"] if "counter" in e)
-        yield frames
-    finally:
-        await command(ctx.target, ctx.session, "nft", "delete", "table", "netdev", DOWNLOAD_CPU_TABLE,
-                      check=False)
+    family = "ip6" if ":" in peer else "ip"
+    tap = Tap("isp_download", TARGET_WAN_IF, "in", f"vlan and pppoes and {family} and udp src port {dport}")
+    async with dut_captures(ctx, [tap]) as captures:
+        yield partial(captures.count, "isp_download")
 
 
 async def _software_tx(ctx):
@@ -716,10 +688,11 @@ async def _stream_reached_cpu(ctx, window_s):
 
     A hardware-replicated frame is matched and transmitted by the FMAN and never
     enqueued to the host, so this stays near zero while the client counts
-    thousands. Counted by the fixture's netdev ingress counters on the streams'
-    own ports (_mcast_cpu), not the WAN port's receive counter: that one also
-    moves for everything else on the segment, and one burst of discovery
-    traffic on the WAN side's LAN outweighed this case's whole budget.
+    thousands. Counted by the fixture's capture of the port's receive, matched
+    on the streams' own ports (_mcast_cpu), not the WAN port's receive
+    counter: that one also moves for everything else on the segment, and one
+    burst of discovery traffic on the WAN side's LAN outweighed this case's
+    whole budget.
     """
     before = await cpu_frames(ctx.target, ctx.session, TARGET_WAN_IF)
     await asyncio.sleep(window_s)

@@ -100,12 +100,22 @@ def test_tc_is_never_asked_inside_the_transaction():
     for lock in locks:
         assert lock not in asked.removeprefix("rtnl_lock();"), lock
     called = set(re.findall(r"\b(ft_\w+)\(", asked))
-    reviewed = {"ft_tc_ask", "ft_tc_was", "ft_tc_report", "ft_tc_wg", "ft_l2_dev_changed"}
+    reviewed = {"ft_tc_ask", "ft_tc_was", "ft_tc_report", "ft_tc_wg", "ft_l2_dev_changed",
+                "ft_tc_unseen_pending", "ft_tc_unseen_take", "ft_tc_unseen_bits"}
     assert called <= reviewed, called - reviewed
-    for name in ("ft_tc_ask", "ft_tc_was", "ft_tc_report", "ft_tc_wg"):
+    for name in ("ft_tc_ask", "ft_tc_was", "ft_tc_report", "ft_tc_wg", "ft_tc_unseen_pending",
+                 "ft_tc_unseen_bits"):
         body = function(source, name)
         for lock in locks:
             assert lock not in body, (name, lock)
+    # The notes of chains a direct read saw are taken under their own leaf
+    # lock, which nothing else is taken under, and nothing walked.
+    take = function(source, "ft_tc_unseen_take")
+    assert take.count("spin_lock_irq(&ft_tc_unseen_lock);") == \
+        take.count("spin_unlock_irq(&ft_tc_unseen_lock);") == 1
+    assert not set(re.findall(r"\b((?:ft|cdx)_\w+)\(", take[take.index("{"):])), take
+    for ask in asks:
+        assert ask not in take, ask
     # cdx is told each answer there too, and takes no lock to note or
     # publish it: the WireGuard fast path reads it per frame without one.
     cdx_called = set(re.findall(r"\b(cdx_\w+)\(", asked))
@@ -136,7 +146,7 @@ def test_tc_is_never_asked_inside_the_transaction():
     # The sibling scan takes the transaction, so it runs once RTNL is let go,
     # after the publication, and before the answer it judges what was let go
     # of by is freed.
-    scan = worker.index("ft_tc_loosened(old, new);")
+    scan = worker.index("ft_tc_loosened(gone_from ?: old, new);")
     assert worker.rindex("rtnl_unlock();") < scan
     assert scan < worker.index("kfree_rcu(old, rcu);", worker.index("rcu_assign_pointer("))
     # The learners are told before it: it waits for the transaction.
@@ -158,10 +168,15 @@ def test_tc_sample_worker(tmp_path):
     and asks the refusals again, and one only routed directions meet does
     neither -- and cdx's WireGuard fast path, which is told every device's
     answer each pass, keeps the sampling going while a WireGuard device is
-    registered, and is told to forget it with the sample (A462)."""
+    registered, and is told to forget it with the sample (A462). A netdev
+    chain on a device is published beside tc's answer, and retires and lets
+    in as a filter does, but is no news to the WireGuard fast path, which asks
+    the port's chains itself (A534); one after the flowtable's hook is told
+    apart from one ahead of it, and a chain a direct read refused for that no
+    pass saw is let go of by the next pass all the same."""
     header = (ROOT / "cdx/ask_flowtable_internal.h").read_text()
-    bits = re.findall(r"^#define FT_TC_(?:TX|RX\w*)\s.*$", header, re.MULTILINE)
-    assert len(bits) == 4, bits
+    bits = re.findall(r"^#define FT_TC_(?:NF_)?(?:TX|RX\w*)\s.*$", header, re.MULTILINE)
+    assert len(bits) == 7, bits
     police = re.findall(r"^#define CDX_POLICE_\w+\s.*$",
                         (ROOT / "cdx/cdx_police.h").read_text(), re.MULTILINE)
     assert len(police) == 2, police

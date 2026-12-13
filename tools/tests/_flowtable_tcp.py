@@ -9,11 +9,13 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from _flowtable_rig import (DPORT, SPORT, TABLE, WAN_IP, artifact_dir, command, drive,
+from _dut_capture import Tap, dut_captures
+from _flowtable_rig import (DPORT, SPORT, WAN_IP, artifact_dir, command, drive,
                             flowtable_closing, read, tcp_closed_states)
 from _scapy_live import live_iface
 from _topology import TARGET_LAN_IF, TARGET_WAN_IF, lan_run_python
@@ -120,26 +122,30 @@ async def connection(r):
 
 async def tcp_table(r):
     await r.table()
-    # The control flags are counted as they reach Linux: on each port's
-    # ingress, which a frame the hardware forwards never reaches, and which a
-    # flowtable keeping its flow on FIN or RST does not skip as it does the
-    # forward chain (flowtable_closing()). Independent of the flowtable
-    # counter feature, which this backend deliberately declines. Matched on
-    # the sending endpoint, the half of the tuple NAT has not rewritten yet.
-    for chain, dev in (("tcp_lan", TARGET_LAN_IF), ("tcp_wan", TARGET_WAN_IF)):
-        await r.nft(f"add chain inet {TABLE} {chain} {{ type filter hook ingress device "
-                    f"\"{dev}\" priority -10; policy accept; }}")
-    for flag in ("syn", "fin", "rst"):
-        await r.nft(f"add counter inet {TABLE} tcp_{flag}")
-        for chain, src, sport in (("tcp_lan", r.lan_ip, SPORT), ("tcp_wan", WAN_IP, DPORT)):
-            await r.nft(f"add rule inet {TABLE} {chain} ip saddr {src} tcp sport {sport} "
-                        f"tcp flags & {flag} == {flag} counter name tcp_{flag}")
 
 
-async def control_counters(r):
-    result = await command(r.target, r.session, "nft", "-j", "list", "counters", "table", "inet", TABLE)
-    return {obj["counter"]["name"]: obj["counter"]["packets"]
-            for obj in json.loads(result["stdout"])["nftables"] if "counter" in obj}
+@asynccontextmanager
+async def control_capture(r):
+    """The control flags as they reach Linux, for the body: what reads how
+    many SYN, FIN and RST segments did. Captured on each port's receive,
+    which a frame the hardware forwards never reaches, and which sees one the
+    software flowtable forwards as well -- a flowtable keeping its flow on FIN
+    or RST forwards them past the forward chain (flowtable_closing()). Not by
+    an ingress chain: one ahead of the flowtable's hook keeps the connection
+    in software (A534), and one after it misses what the flowtable forwards.
+    Independent of the flowtable counter feature, which this backend
+    deliberately declines. Matched on the sending endpoint, the half of the
+    tuple NAT has not rewritten yet."""
+    flags = "tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0"
+    taps = [Tap("tcp_lan", TARGET_LAN_IF, "in", f"ip src {r.lan_ip} and tcp src port {SPORT} and {flags}"),
+            Tap("tcp_wan", TARGET_WAN_IF, "in", f"ip src {WAN_IP} and tcp src port {DPORT} and {flags}")]
+    async with dut_captures(r, taps) as captures:
+        async def counters():
+            seen = Counter()
+            for tap in taps:
+                seen.update(await captures.flags(tap.name))
+            return {f"tcp_{flag}": seen[flag] for flag in ("syn", "fin", "rst")}
+        yield counters
 
 
 async def installed(r, conn):
@@ -282,9 +288,9 @@ async def tcp_transfer_expiry_fin(rig):
         await asyncio.sleep(2)
         r.record("tcp-idle-cpu", cpu_delta(idle_before, await cpu(r)))
         await tcp_table(r)
-        async with connection(r) as conn:
+        async with control_capture(r) as control_counters, connection(r) as conn:
             await installed(r, conn)
-            counters = await control_counters(r)
+            counters = await control_counters()
             assert counters["tcp_syn"] >= 2 and counters["tcp_fin"] == counters["tcp_rst"] == 0, counters
             await hardware_transfer(r, conn, "upload")
             await hardware_transfer(r, conn, "download")
@@ -294,7 +300,7 @@ async def tcp_transfer_expiry_fin(rig):
             assert resumed["installs"] == expired["installs"] + 2, (expired, resumed)
             await capture_fin(r, conn)
             removed = await r.wait(lambda s: s["entries"] == 0, timeout=3)
-            counters = await control_counters(r)
+            counters = await control_counters()
             assert counters["tcp_fin"] >= 2 and counters["tcp_rst"] == 0, counters
             ct = await conntrack(r)
             closing = await flowtable_closing(r)
@@ -325,7 +331,7 @@ async def tcp_retransmit_withdraw_rst(rig):
     r = rig
     wan = Agent("wan", f"http://{os.environ.get('ASK_WAN_IP', '127.0.0.1')}:9110")
     await tcp_table(r)
-    async with connection(r) as conn:
+    async with control_capture(r) as control_counters, connection(r) as conn:
         await installed(r, conn)
         # Drop only this connection's inbound data at its WAN endpoint. ACKs
         # and management traffic remain usable. The sender must retransmit.
@@ -377,7 +383,7 @@ async def tcp_retransmit_withdraw_rst(rig):
         async with netfilter_sysctls(r, [("nf_conntrack_tcp_timeout_unacknowledged", close_timeout)]):
             await conn.close("rst")
             removed = await r.wait(lambda s: s["entries"] == 0, timeout=3)
-            counters = await control_counters(r)
+            counters = await control_counters()
             assert counters["tcp_rst"] >= 1, counters
             ct = await conntrack(r)
             closing = await flowtable_closing(r)

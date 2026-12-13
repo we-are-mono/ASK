@@ -1065,9 +1065,9 @@ async def _watch_routed(ctx, clients, seconds, label):
     The listeners are started first and left running, and the stream's CPU
     frames are counted across the injection, because the discriminating oracle
     is the one measured while the frames are in flight -- by the fixture's
-    netdev ingress counters on the stream's port (_mcast_cpu), since the WAN
-    port's own receive counter also moves for everything else on the segment.
-    The listeners' window is longer than the stream by the time it takes to
+    capture of the port's receive, matched on the stream's port (_mcast_cpu),
+    since the WAN port's own receive counter also moves for everything else
+    on the segment. The listeners' window is longer than the stream by the time it takes to
     start them all plus the settling pause, so every one of them is counting
     before the first frame.
     """

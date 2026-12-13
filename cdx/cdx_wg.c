@@ -150,8 +150,11 @@ struct cdx_wg_dev {
 	 * so that its release under RTNL allocates nothing. */
 	struct cdx_fq_drain *drain;
 	/* Its receive steers taken out since it registered, no peer sending on
-	 * them any more (cdx_wg_steer_tick_fn()); under the control mutex. */
+	 * them any more (cdx_wg_steer_tick_fn()), and those quarantined for a
+	 * burst of refused datagrams (cdx_wg_steer_quarantine()); under the
+	 * control mutex. */
 	unsigned long steers_reclaimed;
+	unsigned long steers_quarantined;
 };
 
 #define CDX_WG_DEVS	8
@@ -1344,7 +1347,29 @@ EXPORT_SYMBOL_NS_GPL(cdx_wg_outer_forget, "ASK_CDX_FLOWTABLE");
  * filters and the conntrack mark's policer field share (cdx_police.c), and a
  * rate that leaves a tunnel's download alone -- the port's line rate -- leaves
  * a flood the CPU that download would take. WireGuard authenticates each
- * datagram before it decrypts it.
+ * datagram before it decrypts it, but that check is the cost: a forger who
+ * sends from the peer's tuple, on the port, with a receiver index it saw,
+ * has a full ChaCha20-Poly1305 tag checked per frame at port rate. So what
+ * WireGuard refuses once it found the keypair (WG_FP_CONSUMED) counts against
+ * the steer's queue. At CDX_WG_STEER_REFUSED_BURST refusals in one window,
+ * and at least four times what the queue authenticated in it or in the
+ * second before, the tick removes the entry and the queue; the tuple goes
+ * back to the policed miss path for CDX_WG_STEER_QUARANTINE, QUARANTINED
+ * (cdx_wg_rx_refused(), cdx_wg_steer_quarantine()). Until the tick gets the
+ * transaction, however long that takes, the tripped queue hands what it
+ * holds to the port's own receive at the exception policer's rate and drops
+ * the rest (cdx_wg_rx_tripped()): the real peer keeps its share of the
+ * policer's rate, and the wait costs about another policer's worth of CPU.
+ * When the quarantine ends the tuple goes through the normal install checks
+ * again (a hold still in place keeps it out) and gets a new queue seeded with
+ * the kept rate. Against a light tunnel a forger can keep it on the policed
+ * path for as long as the flood goes on: the trade for bounding the CPU it
+ * can take. With the default knobs what is counted is a contiguous,
+ * option-free, unfragmented, non-CE data message of 52 bytes or more on the
+ * current keypair; a forged frame with a CE mark, IP options, a fragment, a
+ * shorter payload, scatter/gather, or a non-current keypair's index reaches
+ * WireGuard's own receive, which tells cdx nothing of it, and is not counted
+ * (A535).
  *
  * ponytail: 16 slots, first come; a peer past them stays on the miss path. */
 enum {
@@ -1356,15 +1381,34 @@ enum {
 	/* A tuple kept, with no entry or queue, until the router's prerouting
 	 * and input hooks are said to let its peer's packets through. */
 	CDX_WG_STEER_HELD,
+	/* A tuple kept, with no entry or queue, until `retry`: its queue was
+	 * refused a burst of datagrams (cdx_wg_steer_quarantine()). */
+	CDX_WG_STEER_QUARANTINED,
+};
+
+/* The exception policer's rate (CDX_EXPT_ETH_RATELIMIT), as a tripped queue
+ * meters with it: `rate` a second and a burst of `burst`, in packets, or,
+ * with the profile in byte mode, in bytes. A rate of 0 -- no profile -- lets
+ * nothing through. */
+struct cdx_wg_meter {
+	u32 rate, burst;
+	bool bytes;
 };
 
 /* A steer queue's counters, per CPU, as an ordered queue is dequeued on every
  * CPU at once; read racily for statistics. */
 struct cdx_wg_rxq_pc {
 	unsigned long delivered, to_stack, dropped;
+	/* Of dropped: refused by WireGuard once it found the keypair
+	 * (cdx_wg_rx_refused()). */
+	unsigned long refused;
 	/* Of delivered: opened where they lay and sent out of a port from the
 	 * same buffer, or opened and handed to the device as an skb. */
 	unsigned long forwarded, opened;
+	/* Of delivered: authenticated as they were opened here, counted before
+	 * any send can fail, as the refusals are weighed against them
+	 * (cdx_wg_rx_refused()). */
+	unsigned long authenticated;
 	/* Ordered queues: sequence numbers given up for a frame not sent on in
 	 * order (cdx_wg_skip()), and those QMan never took. */
 	unsigned long skipped, skip_fail;
@@ -1409,6 +1453,29 @@ struct cdx_wg_rxq {
 	struct cdx_wg_rxq_pc __percpu *pc;
 	/* delivered at the last cdx_wg_inline_update() tick. */
 	unsigned long seen;
+	/* The refusals of the window that began at `refused_since`, what the
+	 * queue had authenticated by then, and whether the refusals tripped the
+	 * quarantine (cdx_wg_rx_refused()): from then on what the queue holds
+	 * takes the port's own receive, and the tick quarantines its steer. */
+	atomic_t refused;
+	unsigned long refused_since;
+	unsigned long authenticated_since;
+	bool quarantined;
+	/* What it had authenticated at the last inline tick, and how many more
+	 * than at the tick before: the tunnel's rate over the last second
+	 * (cdx_wg_rx_rate()); and the rate it starts from, its slot's, until
+	 * its first tick. */
+	unsigned long auth_seen, auth_last, auth_seed;
+	/* The exception policer's rate, as its install and the inline tick last
+	 * read it (cdx_wg_punt_meter()), and the bucket a tripped queue meters
+	 * what it hands to the port's own receive with (cdx_wg_rx_tripped()):
+	 * tokens in billionths, as of `trip_last` on the monotonic clock in
+	 * nanoseconds, started at the trip. */
+	struct cdx_wg_meter meter;
+	spinlock_t trip_lock;
+	bool trip_started;
+	u64 trip_tokens;
+	u64 trip_last;
 };
 
 #define CDX_WG_STEERS 16
@@ -1439,10 +1506,14 @@ static struct cdx_wg_steer {
 	/* When the tunnel's first sealed frame noted it, in jiffies: until its
 	 * entry is in, the peer's packets take the miss path. */
 	unsigned long noted;
-	/* A FAILED slot's installs that failed, and when it is tried again;
-	 * under the control mutex. */
+	/* A FAILED slot's installs that failed, and when it is tried again --
+	 * a QUARANTINED one's, when it is over; under the control mutex. */
 	unsigned int fails;
 	unsigned long retry;
+	/* The tunnel's rate as its quarantined queue last saw it
+	 * (cdx_wg_rx_rate_now()), for the queue the quarantine's end installs
+	 * (cdx_wg_steer_install()); under the control mutex. */
+	unsigned long auth_rate;
 	/* An answer, not the want of one, has held the tuple since it was
 	 * noted: the router's own hooks kept its packets off the steer, so its
 	 * late install is nothing to warn of. Under the control mutex. */
@@ -1793,6 +1864,203 @@ static void cdx_wg_rx_open_stack(struct cdx_wg_rxq *q, struct net_device *wg,
 	cdx_wg_count(q, opened);
 }
 
+/* How many datagrams a steer's queue may have refused in one window before
+ * its steer is quarantined, how many times the authenticated ones the queue
+ * opened in that window they must also come to, how often past the burst that
+ * is asked again, the window, and how long the quarantine lasts.
+ *
+ * A real tunnel almost never trips this. wg_fastpath_open() opens with the
+ * current keypair alone: frames on a rekey's next or previous keypair are not
+ * opened here, so they are never counted. What it refuses of a real peer once
+ * it found the keypair is a frame the replay window turns away -- one the
+ * network duplicated, or one older than the window's 8128 frames -- an
+ * authenticated packet with a bad inner version or size, or one whose inner
+ * source AllowedIPs refuses, which a misconfigured peer sends in every frame,
+ * as the miss path would refuse it too. A network that duplicated a whole
+ * window's worth at once stays under the burst.
+ *
+ * To trip it, a forger has to send four times what the tunnel authenticated in
+ * the last second: the larger of what the window authenticated so far and the
+ * second before it, as the inline tick records it (cdx_wg_rx_rate()), so a
+ * short burst at a window's start is no cheaper. The steer slot keeps that
+ * rate across a quarantine, for the queue its end installs, so a busy tunnel
+ * is not weighed against nothing once it is back (cdx_wg_steer_quarantine()).
+ * Against an idle or light tunnel, a forger at port rate trips it at once.
+ * Keeping it tripped costs one burst of tag checks per quarantine, and the
+ * wait for the tick no more than the exception policer lets through for that
+ * long (cdx_wg_rx_tripped()); against a light tunnel it keeps the peer's
+ * traffic on the policed path while it goes on: the trade for bounding the
+ * CPU a forger can take. One who stays under the burst costs at most a burst
+ * of tag checks a window, about what the exception policer lets reach the CPU
+ * (docs/flowtable/architecture.md says how much each costs). */
+#define CDX_WG_STEER_REFUSED_BURST	8192
+#define CDX_WG_STEER_REFUSED_RATIO	4
+#define CDX_WG_STEER_REFUSED_STEP	1024
+#define CDX_WG_STEER_REFUSED_WINDOW	HZ
+#define CDX_WG_STEER_QUARANTINE		(10 * HZ)
+
+/* The datagrams `q` opened and WireGuard authenticated, whether or not they
+ * were then sent on. Summed over the CPUs: only at a window's start, at a
+ * trip's checks and at the inline tick. */
+static unsigned long cdx_wg_rx_authenticated(const struct cdx_wg_rxq *q)
+{
+	return cdx_wg_total(q, authenticated);
+}
+
+/* Once a second, from the inline tick, for an installed steer's queue: what
+ * it authenticated in the second just past, so that a burst of refusals at a
+ * window's start is weighed against the tunnel's recent rate too, not only
+ * what it authenticated since the window began. A queue a quarantine's end
+ * installed starts from the rate its slot kept (`auth_seed`), which its first
+ * tick, a part of a second after it was made, measures less of. The inline
+ * tick is the only writer. */
+static void cdx_wg_rx_rate(struct cdx_wg_rxq *q)
+{
+	unsigned long now = cdx_wg_rx_authenticated(q);
+
+	WRITE_ONCE(q->auth_last, max(now - q->auth_seen, q->auth_seed));
+	q->auth_seed = 0;
+	q->auth_seen = now;
+}
+
+/* The tunnel's own rate as `q` sees it now: what the window authenticated so
+ * far, or, if more, the second before it, so a burst at a window's start is
+ * not weighed against nothing (cdx_wg_rx_rate()). The window's start is read
+ * first: another CPU starting a window meanwhile moves it past the total read
+ * after it at most, which counts as nothing authenticated, not as a wrap. */
+static unsigned long cdx_wg_rx_rate_now(const struct cdx_wg_rxq *q)
+{
+	unsigned long since = READ_ONCE(q->authenticated_since);
+	unsigned long total = cdx_wg_rx_authenticated(q);
+
+	return max(total > since ? total - since : 0, READ_ONCE(q->auth_last));
+}
+
+/* The exception policer's rate as the punt profile is configured, for a
+ * tripped queue to meter with (struct cdx_wg_meter): packets a second, or,
+ * in byte mode, its kbit/s as bytes a second. Process context: it takes the
+ * policer lock, inside the control mutex where the caller holds it, as the
+ * devlink policers' build does. */
+static struct cdx_wg_meter cdx_wg_punt_meter(void)
+{
+	struct cdx_wg_meter m = { 0 };
+	u32 rate, burst;
+
+	cdx_plcr_lock();
+	if (cdx_expt_rate_config(FMAN_INDEX, CDX_EXPT_ETH_RATELIMIT, &rate, &burst) == SUCCESS) {
+		m.bytes = !cdx_expt_rate_is_packet_mode(FMAN_INDEX);
+		m.rate = m.bytes ? (u32)min_t(u64, (u64)rate * 1000 / 8, U32_MAX) : rate;
+		m.burst = burst;
+	}
+	cdx_plcr_unlock();
+	return m;
+}
+
+/* `q` meters with `m` from here on, read racily by its receive. */
+static void cdx_wg_rxq_meter(struct cdx_wg_rxq *q, struct cdx_wg_meter m)
+{
+	WRITE_ONCE(q->meter.rate, m.rate);
+	WRITE_ONCE(q->meter.burst, m.burst);
+	WRITE_ONCE(q->meter.bytes, m.bytes);
+}
+
+/* Whether tripped queue `q` may hand a frame of `len` bytes to the port's own
+ * receive while the tick waits for the transaction to take its entry out:
+ * the steer's frames skip the exception policer, so the queue meters them at
+ * its rate itself, and drops the excess, as the policer will once the entry
+ * is out. The real peer keeps its share of the policer's rate, and the wait
+ * costs about another policer's worth of CPU: a second passes at most the
+ * rate and max(burst, rate / HZ) more (below).
+ *
+ * Tokens are kept in billionths, refilled by the monotonic clock's
+ * nanoseconds, so the rate holds whatever HZ is. The bucket holds the burst,
+ * or a tick's worth of the rate where that is more: frames arrive in NAPI
+ * batches, and a bucket smaller than a batch would pass the burst a batch,
+ * not the rate. It starts at the burst at the queue's first frame after the
+ * trip, so a second passes at most the rate and max(burst, rate / HZ) more.
+ * An idle spell refills at most a second's worth, which keeps the sums
+ * inside 64 bits: a rate and a burst are 32-bit, so neither a token count
+ * nor a second's refill passes 2^63.
+ *
+ * The clock is read under the lock, and only time after the last frame's is
+ * credited: an ordered queue's CPUs can take the lock in another order than
+ * they would read the clock outside it, and the fast clock can step back
+ * across CPUs at a timekeeper update. A frame reading an earlier time gets
+ * no refill and leaves the bucket's time where it was, so no later frame is
+ * credited the same span again.
+ *
+ * With no punt profile there is no rate to meter by, and the queue drops
+ * every frame: failing closed, as passing them all would bring back the
+ * unbounded wait the meter is there to end (cdx_wg_rx_refused() says so in
+ * the log). Softirq, on every CPU an ordered queue spans, so under the
+ * queue's lock -- taken only once the queue tripped. */
+static bool cdx_wg_rx_tripped(struct cdx_wg_rxq *q, unsigned int len)
+{
+	const struct cdx_wg_meter m = {
+		.rate = READ_ONCE(q->meter.rate), .burst = READ_ONCE(q->meter.burst),
+		.bytes = READ_ONCE(q->meter.bytes),
+	};
+	u64 cap = max_t(u64, m.burst, DIV_ROUND_UP_ULL((u64)m.rate, HZ)) * NSEC_PER_SEC;
+	u64 cost = (u64)(m.bytes ? len : 1) * NSEC_PER_SEC;
+	u64 now;
+	bool pass;
+
+	spin_lock(&q->trip_lock);
+	now = ktime_get_mono_fast_ns();
+	if (!q->trip_started) {
+		q->trip_started = true;
+		q->trip_tokens = (u64)m.burst * NSEC_PER_SEC;
+		q->trip_last = now;
+	} else if (now > q->trip_last) {
+		q->trip_tokens = min(cap, q->trip_tokens +
+				     (u64)m.rate * min_t(u64, now - q->trip_last, NSEC_PER_SEC));
+		q->trip_last = now;
+	}
+	pass = m.rate && q->trip_tokens >= cost;
+	if (pass)
+		q->trip_tokens -= cost;
+	spin_unlock(&q->trip_lock);
+	return pass;
+}
+
+/* A datagram on `q` that WireGuard refused once it found the keypair its
+ * receiver index names: a forged tag, a replay, an inner packet it cannot
+ * take or whose source the peer may not send from (WG_FP_CONSUMED). Counted;
+ * past the burst in the window, and at CDX_WG_STEER_REFUSED_RATIO times what
+ * the queue authenticated in the same window or in the second before it,
+ * whichever is more, the queue is quarantined, once: what it holds from here
+ * on takes the port's own receive at the exception policer's rate
+ * (cdx_wg_rx_tripped()), the real peer's frames among them, and the tick is
+ * kicked to take its steer out (cdx_wg_steer_quarantine()). Two CPUs
+ * starting a new window at once may drop a few counts. Softirq; an accepted
+ * datagram costs one extra flag read (cdx_wg_rxq_rx()). */
+static void cdx_wg_rx_refused(struct cdx_wg_rxq *q)
+{
+	unsigned long now = jiffies, since = READ_ONCE(q->refused_since);
+	unsigned int n;
+
+	cdx_wg_count(q, refused);
+	if (!time_before(now, since + CDX_WG_STEER_REFUSED_WINDOW) &&
+	    cmpxchg(&q->refused_since, since, now) == since) {
+		WRITE_ONCE(q->authenticated_since, cdx_wg_rx_authenticated(q));
+		atomic_set(&q->refused, 0);
+	}
+	n = atomic_inc_return(&q->refused);
+	if (n < CDX_WG_STEER_REFUSED_BURST ||
+	    (n - CDX_WG_STEER_REFUSED_BURST) % CDX_WG_STEER_REFUSED_STEP ||
+	    READ_ONCE(q->quarantined))
+		return;
+	if (n < CDX_WG_STEER_REFUSED_RATIO * cdx_wg_rx_rate_now(q))
+		return;
+	WRITE_ONCE(q->quarantined, true);
+	/* No punt profile to meter by: the queue drops all it holds until
+	 * the tick takes it out (cdx_wg_rx_tripped()). */
+	if (!READ_ONCE(q->meter.rate))
+		pr_warn_once("cdx: WireGuard rx steer queue 0x%x tripped with no exception policer profile: its frames are dropped until its entry is out\n",
+			     q->fq.fqid);
+	cdx_wg_steer_kick();
+}
+
 /* A steered frame opened where it lies (wg_fastpath_open()) and, when the
  * flowtable already holds its flow -- one the forward chain admitted -- sent
  * out of a DPAA port from the same buffer: the buffer keeps its pool, so the
@@ -1871,11 +2139,13 @@ static bool cdx_wg_rx_raw(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 		percpu_priv->stats.rx_bytes += len;
 		dpa_fd_release(port, fd);
 		cdx_wg_count(q, dropped);
+		cdx_wg_rx_refused(q);
 		return true;
 	}
 	percpu_priv->stats.rx_packets++;
 	percpu_priv->stats.rx_bytes += len;
 	cdx_wg_count(q, delivered);
+	cdx_wg_count(q, authenticated);
 
 	/* The forward stands in for the device's whole receive path, so the
 	 * device has a table only while nothing runs ahead of its hook there --
@@ -1967,7 +2237,14 @@ static void cdx_wg_rxq_rx(struct cdx_wg_rxq *q, const struct qm_fd *fd,
 	/* A frame FMan took into a larger pool for want of a buffer of the
 	 * one it fits: that pool's dry signal, whichever path takes it. */
 	dpa_rx_spill(priv, dpa_bp, fd);
-	port_rx = cdx_wg_rx_tc(port) || !cdx_wg_may_receive(q);
+	/* Refused a burst: until the tick takes its entry out, however long
+	 * the transaction keeps it waiting, what it holds goes the port's own
+	 * way, as the peer's packets will once the entry is out -- the real
+	 * peer's with the rest, no tag checked here (cdx_wg_rx_refused()) --
+	 * and at the exception policer's rate, the excess dropped. */
+	if (unlikely(READ_ONCE(q->quarantined)) && !cdx_wg_rx_tripped(q, dpa_fd_length(fd)))
+		goto release;
+	port_rx = READ_ONCE(q->quarantined) || cdx_wg_rx_tc(port) || !cdx_wg_may_receive(q);
 	if (!port_rx && cdx_wg_rx_raw(q, fd, s))
 		return;
 	cdx_wg_skip(q, s);
@@ -2134,6 +2411,8 @@ static struct cdx_wg_rxq *cdx_wg_rxq_create(const struct cdx_wg_outer *rx,
 	q->gen = gen;
 	q->cpu = cpu;
 	q->ordered = ordered;
+	q->refused_since = jiffies;
+	spin_lock_init(&q->trip_lock);
 	q->txq = cpu & (DPAA_FWD_TX_QUEUES - 1);
 	/* No rejection names the queue: the classifier enqueues its frames,
 	 * and its holes go under the slot's object. The SDK says one that did. */
@@ -2305,6 +2584,7 @@ static struct cdx_wg_rxq *cdx_wg_steer_take(struct cdx_wg_steer *s)
 	struct cdx_wg_rxq *q = cdx_wg_steer_unlink(s, false);
 
 	s->kept = false;
+	s->auth_rate = 0;
 	WRITE_ONCE(s->wg, NULL);
 	WRITE_ONCE(s->port, NULL);
 	smp_store_release(&s->state, CDX_WG_STEER_EMPTY);
@@ -2375,8 +2655,12 @@ static int cdx_wg_steer_install(struct cdx_wg_steer *s, struct cdx_wg_dev *w,
 		q = cdx_wg_rxq_create(&rx, w, gen, cpu, ordered, &s->hole);
 		if (IS_ERR(q))
 			return PTR_ERR(q);
+		/* After a quarantine, from the tunnel's rate the slot kept. */
+		q->auth_last = q->auth_seed = s->auth_rate;
+		s->auth_rate = 0;
 		WRITE_ONCE(s->rxq, q);
 	}
+	cdx_wg_rxq_meter(q, cdx_wg_punt_meter());
 	rc = cdx_ehash_steer4_add(s->port, s->saddr, s->daddr, s->sport,
 				  s->dport, q->fq.fqid, &s->ct);
 	if (rc) {
@@ -2406,6 +2690,10 @@ static DECLARE_DELAYED_WORK(cdx_wg_inline_work, cdx_wg_inline_fn);
 
 static void cdx_wg_inline_fn(struct work_struct *work)
 {
+	/* The exception policer's rate now, a change to it since the queues'
+	 * installs included: read before the read section, which the policer
+	 * lock may not be taken in. */
+	const struct cdx_wg_meter meter = cdx_wg_punt_meter();
 	struct cpumask cpus;
 	unsigned int i, installed = 0;
 
@@ -2430,6 +2718,8 @@ static void cdx_wg_inline_fn(struct work_struct *work)
 				cpumask_set_cpu(q->cpu, &cpus);
 		}
 		q->seen = d;
+		cdx_wg_rx_rate(q);
+		cdx_wg_rxq_meter(q, meter);
 	}
 	rcu_read_unlock();
 	cdx_wg_rx_inline(cpumask_weight(&cpus) >= num_online_cpus());
@@ -2586,6 +2876,36 @@ static void cdx_wg_steer_say_held(struct cdx_wg_steer *s, const char *why)
 		&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport), why);
 }
 
+/* Slot `s`, whose queue was refused a burst (cdx_wg_rx_refused()),
+ * QUARANTINED: its entry out, so the peer's tuple takes the policed miss path
+ * again, its queue returned for the caller to tear down with the pass's
+ * others, and its tuple kept until CDX_WG_STEER_QUARANTINE is over, so the
+ * seal does not note it again meanwhile. It also keeps the tunnel's
+ * authenticated rate to seed the queue installed when the quarantine ends; a
+ * queue starting at zero would trip again in the first second of a flood the
+ * tunnel's own traffic outweighed. One line says so, and the device counts
+ * it. Control mutex held, the slot holding a queue. */
+static struct cdx_wg_rxq *cdx_wg_steer_quarantine(struct cdx_wg_steer *s,
+						  struct cdx_wg_dev *w)
+{
+	unsigned int refused = atomic_read(&s->rxq->refused);
+	struct cdx_wg_rxq *q;
+
+	s->auth_rate = cdx_wg_rx_rate_now(s->rxq);
+	/* What keeps it out from here on is an answer, not the want of one:
+	 * its install after the quarantine is nothing to warn of. */
+	s->kept = true;
+	w->steers_quarantined++;
+	pr_warn("cdx: WireGuard rx steer %pI4:%u -> %pI4:%u quarantined: %u datagrams refused within %u ms; its peer's packets take the policed miss path for %u s\n",
+		&s->saddr, ntohs(s->sport), &s->daddr, ntohs(s->dport), refused,
+		jiffies_to_msecs(CDX_WG_STEER_REFUSED_WINDOW),
+		jiffies_to_msecs(CDX_WG_STEER_QUARANTINE) / 1000);
+	q = cdx_wg_steer_unlink(s, false);
+	s->retry = jiffies + CDX_WG_STEER_QUARANTINE;
+	smp_store_release(&s->state, CDX_WG_STEER_QUARANTINED);
+	return q;
+}
+
 /* Slot `s` just installed: say when its peer's packets took the miss path long
  * enough to matter for want of the steer -- not because the router's own
  * hooks held it (A456). Control mutex held. */
@@ -2602,9 +2922,11 @@ static void cdx_wg_steer_late(const struct cdx_wg_steer *s)
 /* Every CDX_WG_STEER_TICK while a slot holds a tuple: a steer no current peer
  * sends on any more is taken out; one the router's prerouting or input hooks
  * could act on is held, and a HELD one installed once they are said not to; a
- * FAILED slot whose wait is over is installed again (the steer section above).
- * On cdx's control queue for the install worker's reason (A456); and at once
- * on an answer for a peer's packets (cdx_wg_steer_kick()). */
+ * FAILED slot whose wait is over is installed again (the steer section above);
+ * one whose queue was refused a burst is quarantined, and a quarantined one
+ * let go once its time is over. On cdx's control queue for the install
+ * worker's reason (A456); and at once on an answer for a peer's packets, or a
+ * queue past its burst (cdx_wg_steer_kick()). */
 #define CDX_WG_STEER_TICK	HZ
 static void cdx_wg_steer_tick_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(cdx_wg_steer_tick, cdx_wg_steer_tick_fn);
@@ -2633,7 +2955,7 @@ static void cdx_wg_steer_tick_fn(struct work_struct *work)
 
 		/* The install worker's: it is queued for each. */
 		if (st != CDX_WG_STEER_INSTALLED && st != CDX_WG_STEER_FAILED &&
-		    st != CDX_WG_STEER_HELD) {
+		    st != CDX_WG_STEER_HELD && st != CDX_WG_STEER_QUARANTINED) {
 			held |= st != CDX_WG_STEER_EMPTY;
 			continue;
 		}
@@ -2656,6 +2978,26 @@ static void cdx_wg_steer_tick_fn(struct work_struct *work)
 			continue;
 		}
 		held = true;
+		/* Quarantined: out until its time is over, and then noted again,
+		 * its tuple and rate kept, for the worker to judge as any noted
+		 * tuple -- a hold standing then keeps it out -- and install on a
+		 * fresh queue. */
+		if (st == CDX_WG_STEER_QUARANTINED) {
+			if (!time_before(jiffies, s->retry) && !READ_ONCE(cdx_wg_stopping)) {
+				s->noted = jiffies;
+				smp_store_release(&s->state, CDX_WG_STEER_PENDING);
+				queue_work(cdx_ctl_wq, &cdx_wg_steer_work);
+			}
+			continue;
+		}
+		/* Its queue refused a burst: installed, or kept by a hold or a
+		 * failed install, which would take it up again. */
+		if (s->rxq && READ_ONCE(s->rxq->quarantined)) {
+			q = cdx_wg_steer_quarantine(s, w);
+			if (q)
+				d[n++].fq = &q->fq;
+			continue;
+		}
 		hooks = cdx_wg_steer_hooks(s, &why);
 		if (hooks == CDX_WG_OUTER_HELD) {
 			/* A rule that could act on the peer's packets, or an
@@ -2830,11 +3172,11 @@ static void cdx_wg_steers_exit(void)
 }
 
 /* A WireGuard device's receive steers, summed over its installed slots, its
- * slots waiting to install again, and those the router's prerouting and input
- * hooks hold, or no answer has cleared yet. */
+ * slots waiting to install again, those the router's prerouting and input
+ * hooks hold, or no answer has cleared yet, and those quarantined. */
 struct cdx_wg_rx_stats {
-	unsigned int steers, failed, held;
-	unsigned long delivered, to_stack, dropped, forwarded, opened;
+	unsigned int steers, failed, held, quarantined;
+	unsigned long delivered, to_stack, dropped, refused, forwarded, opened;
 	unsigned long skipped, skip_fail;
 };
 
@@ -2861,6 +3203,8 @@ static void cdx_wg_steers_stats(const struct net_device *wg,
 			st->failed++;
 		if (state == CDX_WG_STEER_HELD)
 			st->held++;
+		if (state == CDX_WG_STEER_QUARANTINED)
+			st->quarantined++;
 		if (state != CDX_WG_STEER_INSTALLED)
 			continue;
 		st->steers++;
@@ -2870,6 +3214,7 @@ static void cdx_wg_steers_stats(const struct net_device *wg,
 		st->delivered += cdx_wg_total(q, delivered);
 		st->to_stack += cdx_wg_total(q, to_stack);
 		st->dropped += cdx_wg_total(q, dropped);
+		st->refused += cdx_wg_total(q, refused);
 		st->forwarded += cdx_wg_total(q, forwarded);
 		st->opened += cdx_wg_total(q, opened);
 		st->skipped += cdx_wg_total(q, skipped);
@@ -3157,6 +3502,7 @@ int cdx_wg_dev_add(struct net_device *dev, struct cdx_wg_dev **result)
 		return rc;
 	w->id = w - cdx_wg_devs;
 	w->steers_reclaimed = 0;
+	w->steers_quarantined = 0;
 	/* Moved with every registration before anything is made for it, so a
 	 * queue of an earlier one -- left in service, or a frame in flight --
 	 * does not pass for this one (cdx_wg_live()); the slot is not open
@@ -3356,12 +3702,13 @@ static int cdx_wg_show(struct seq_file *m, void *v)
 			t.down += READ_ONCE(p->down);
 		}
 		cdx_wg_steers_stats(w->dev, &st);
-		seq_printf(m, "%s id %u%s rx_cpu %d sealed %lu slow %lu tx_fail %lu down %lu steers %u delivered %lu to_stack %lu dropped %lu forwarded %lu opened %lu order_skipped %lu order_skip_fail %lu steers_failed %u steers_reclaimed %lu steers_held %u\n",
+		seq_printf(m, "%s id %u%s rx_cpu %d sealed %lu slow %lu tx_fail %lu down %lu steers %u delivered %lu to_stack %lu dropped %lu refused %lu forwarded %lu opened %lu order_skipped %lu order_skip_fail %lu steers_failed %u steers_reclaimed %lu steers_held %u steers_quarantined %lu steers_quarantined_now %u\n",
 			   w->ifname, w->id, w->state == CDX_WG_GONE ? " gone" : "",
 			   w->rx_cpu, t.sealed, t.slow, t.tx_fail, t.down,
-			   st.steers, st.delivered, st.to_stack, st.dropped,
+			   st.steers, st.delivered, st.to_stack, st.dropped, st.refused,
 			   st.forwarded, st.opened, st.skipped, st.skip_fail,
-			   st.failed, w->steers_reclaimed, st.held);
+			   st.failed, w->steers_reclaimed, st.held,
+			   w->steers_quarantined, st.quarantined);
 	}
 	cdx_ft_end();
 	return 0;

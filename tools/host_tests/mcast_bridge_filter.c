@@ -55,7 +55,12 @@ enum nf_hook_ops_type {
     NF_HOOK_OP_XTABLES,
     NF_HOOK_OP_NAT,
     NF_HOOK_OP_BR_NETFILTER,
+    /* The flowtable's label, from 6.17 on. */
+    NF_HOOK_OP_NFT_FT,
 };
+/* The kernel line's release, as the test passes it (LINUX_VERSION_CODE). */
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#define FLOWTABLE_LABELLED (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0))
 /* As ask_flowtable_internal.h has them. */
 #define FT_BRIDGE_HOOK_NFT BIT(0)
 #define FT_BRIDGE_HOOK_BRNF BIT(1)
@@ -88,13 +93,30 @@ static bool ft_l2_hook_is(const struct nf_hook_ops *ops) { return ops == &ft_l2_
  * ingress; a netfilter BPF program; a flowtable. */
 static struct nf_hook_ops netdev_chain = { .hook_ops_type = NF_HOOK_OP_NF_TABLES };
 static struct nf_hook_ops bpf_prog = { .hook_ops_type = NF_HOOK_OP_BPF };
-static struct nf_hook_ops flowtable = { .hook_ops_type = NF_HOOK_OP_UNDEFINED };
+/* A flowtable's hook, labelled as the line labels it; and an entry no
+ * chain type names -- untyped, or of a type a later kernel adds. */
+static struct nf_hook_ops flowtable = {
+    .hook_ops_type = FLOWTABLE_LABELLED ? NF_HOOK_OP_NFT_FT : NF_HOOK_OP_UNDEFINED };
+static struct nf_hook_ops untyped = {
+    .hook_ops_type = FLOWTABLE_LABELLED ? NF_HOOK_OP_UNDEFINED : NF_HOOK_OP_NAT };
 
-/* A device's netdev ingress hook, as include/linux/netdevice.h has it. */
+/* A device's netdev hooks, as include/linux/netdevice.h has them. */
 #define CONFIG_NETFILTER_INGRESS 1
+#define CONFIG_NETFILTER_EGRESS 1
 struct net_device {
     struct nf_hook_entries *nf_hooks_ingress;
+    struct nf_hook_entries *nf_hooks_egress;
 };
+
+/* The core's keys, one per netdev hook, on while anything is registered at it
+ * on some device (net/netfilter/core.c, nf_static_key_inc()). */
+#define CONFIG_JUMP_LABEL 1
+enum { NFPROTO_NETDEV = 5, NFPROTO_NUMPROTO = 13 };
+enum { NF_NETDEV_INGRESS, NF_NETDEV_EGRESS, NF_MAX_HOOKS = 8 };
+struct static_key { int enabled; };
+static struct static_key nf_hooks_needed[NFPROTO_NUMPROTO][NF_MAX_HOOKS];
+#define static_key_enabled(k) ((k)->enabled > 0)
+typedef uint8_t u8;
 
 #include "mcast_bridge_filter.inc"
 
@@ -145,17 +167,75 @@ static void netdev_hooks(void)
     on_device(&bridge, 1, &flowtable);
     assert(!ft_dev_nf_ingress_hooked(&bridge));
 
-    /* A chain beside it, either side of it. */
-    on_device(&bridge, 2, &flowtable, &netdev_chain);
-    assert(ft_dev_nf_ingress_hooked(&bridge));
-    on_device(&bridge, 2, &netdev_chain, &flowtable);
-    assert(ft_dev_nf_ingress_hooked(&bridge));
+    assert(!ft_dev_nf_ingress_ahead(&bridge));
 
-    /* A netfilter BPF program reads what it likes. */
-    on_device(&bridge, 1, &bpf_prog);
+    /* A chain beside it, either side of it. Only one ahead of it, the hook
+     * running its entries in priority order, sees a packet of a flow the
+     * flowtable forwards: one after it, never. */
+    on_device(&bridge, 2, &flowtable, &netdev_chain);
+    assert(ft_dev_nf_ingress_hooked(&bridge) && !ft_dev_nf_ingress_ahead(&bridge));
+    on_device(&bridge, 2, &netdev_chain, &flowtable);
+    assert(ft_dev_nf_ingress_hooked(&bridge) && ft_dev_nf_ingress_ahead(&bridge));
+    /* Two flowtables' hooks: a chain between them is ahead of the later
+     * one, whose flows the earlier one passes on; one after both is not. */
+    on_device(&bridge, 3, &flowtable, &bpf_prog, &flowtable);
+    assert(ft_dev_nf_ingress_hooked(&bridge) && ft_dev_nf_ingress_ahead(&bridge));
+    on_device(&bridge, 3, &flowtable, &flowtable, &netdev_chain);
+    assert(ft_dev_nf_ingress_hooked(&bridge) && !ft_dev_nf_ingress_ahead(&bridge));
+    on_device(&bridge, 3, &bpf_prog, &flowtable, &netdev_chain);
+    assert(ft_dev_nf_ingress_ahead(&bridge));
+
+    /* An entry no chain type names. Where the flowtable's hook has its own
+     * label (6.17 on), it is a chain, and hides nothing after it; where it
+     * has none, it is taken for a flowtable's, as the flowtable's own is. */
+    on_device(&bridge, 1, &untyped);
+    assert(ft_dev_nf_ingress_hooked(&bridge) == FLOWTABLE_LABELLED);
+    on_device(&bridge, 2, &untyped, &netdev_chain);
     assert(ft_dev_nf_ingress_hooked(&bridge));
+    assert(ft_dev_nf_ingress_ahead(&bridge) == FLOWTABLE_LABELLED);
+    on_device(&bridge, 3, &untyped, &flowtable, &netdev_chain);
+    assert(ft_dev_nf_ingress_ahead(&bridge) == FLOWTABLE_LABELLED);
+
+    /* A netfilter BPF program reads what it likes. With no flowtable's hook
+     * at all, every chain is ahead of one. */
+    on_device(&bridge, 1, &bpf_prog);
+    assert(ft_dev_nf_ingress_hooked(&bridge) && ft_dev_nf_ingress_ahead(&bridge));
     on_device(&bridge, 0);
-    assert(!ft_dev_nf_ingress_hooked(&bridge));
+    assert(!ft_dev_nf_ingress_hooked(&bridge) && !ft_dev_nf_ingress_ahead(&bridge));
+
+    /* Which hooks are worth reading: those the core's keys say anything is
+     * registered at, on some device. */
+    const u8 every = FT_TC_NF_RX | FT_TC_NF_RX_AHEAD | FT_TC_NF_TX;
+    assert(!ft_nf_hooks_live(every));
+    nf_hooks_needed[NFPROTO_NETDEV][NF_NETDEV_INGRESS].enabled = 1;
+    assert(ft_nf_hooks_live(every) == (FT_TC_NF_RX | FT_TC_NF_RX_AHEAD));
+    assert(ft_nf_hooks_live(FT_TC_NF_RX_AHEAD | FT_TC_TX) == FT_TC_NF_RX_AHEAD);
+    nf_hooks_needed[NFPROTO_NETDEV][NF_NETDEV_EGRESS].enabled = 2;
+    assert(ft_nf_hooks_live(every) == every && ft_nf_hooks_live(FT_TC_NF_TX) == FT_TC_NF_TX);
+    nf_hooks_needed[NFPROTO_NETDEV][NF_NETDEV_INGRESS].enabled = 0;
+    assert(ft_nf_hooks_live(every) == FT_TC_NF_TX);
+    nf_hooks_needed[NFPROTO_NETDEV][NF_NETDEV_EGRESS].enabled = 0;
+
+    /* At egress, where no flowtable hooks, any entry counts -- a chain, a
+     * program, and one registered with no type at all -- and nothing the
+     * ingress hook has says anything of it. */
+    assert(!ft_dev_nf_egress_hooked(&bridge));
+    on_device(&bridge, 1, &netdev_chain);
+    assert(!ft_dev_nf_egress_hooked(&bridge));
+    on_device(&bridge, 0);
+    bridge.nf_hooks_egress = calloc(1, sizeof(*bridge.nf_hooks_egress) +
+                                       sizeof(bridge.nf_hooks_egress->hooks[0]) + sizeof(void *));
+    assert(bridge.nf_hooks_egress);
+    bridge.nf_hooks_egress->num_hook_entries = 1;
+    nf_hook_entries_get_hook_ops(bridge.nf_hooks_egress)[0] = &netdev_chain;
+    assert(ft_dev_nf_egress_hooked(&bridge) && !ft_dev_nf_ingress_hooked(&bridge));
+    nf_hook_entries_get_hook_ops(bridge.nf_hooks_egress)[0] = &bpf_prog;
+    assert(ft_dev_nf_egress_hooked(&bridge));
+    nf_hook_entries_get_hook_ops(bridge.nf_hooks_egress)[0] = &flowtable;
+    assert(ft_dev_nf_egress_hooked(&bridge));
+    bridge.nf_hooks_egress->num_hook_entries = 0;
+    assert(!ft_dev_nf_egress_hooked(&bridge));
+    free(bridge.nf_hooks_egress);
 }
 
 int main(void)

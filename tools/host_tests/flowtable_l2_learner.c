@@ -552,6 +552,7 @@ static inline u8 ft_tc_dev_bits(const struct net_device *dev) { return 0; }
 static inline u8 ft_tc_index_bits(int ifindex) { return 0; }
 static inline bool ft_tc_known(void) { return true; }
 static inline bool ft_dev_nf_ingress_hooked(const struct net_device *dev) { return false; }
+static inline bool ft_dev_nf_egress_hooked(const struct net_device *dev) { return false; }
 static inline u32 ft_port_arriving(const struct net_device *port) { return port->mtu; }
 static inline u32 ft_qos_class(u32 mark) { return mark; }
 static inline bool ft_qos_class_valid(unsigned int class) { return true; }

@@ -436,34 +436,120 @@ bool ft_bridge_hooked_routed(unsigned int hooks)
 	return ft_bridge_hook_kinds(hooks) & ~FT_BRIDGE_HOOK_BRNF;
 }
 
-/* Whether netfilter runs a chain on what `dev` receives, at its own netdev
- * ingress hook: an nftables netdev chain, or an inet one at ingress -- and a
- * netfilter BPF program, which 6.12 attaches to no netdev hook but would read
- * what it liked. A flowtable's hook, the one other user of the hook, does not
- * count: it acts only on the conntrack flows a rule offered it. Asked by type,
- * as nfnetlink_hook tells them apart, rather than by excluding the
- * flowtable's, which this kernel does not label. Under RCU or RTNL. */
-bool ft_dev_nf_ingress_hooked(const struct net_device *dev)
+/* Whether an entry of a device's netdev ingress hook is a flowtable's, the
+ * one other user of the hook beside chains, which acts only on the conntrack
+ * flows a rule offered it. 6.17 labels it NF_HOOK_OP_NFT_FT, and there any
+ * other entry -- untyped, or of a type added later -- counts as a chain.
+ * Earlier kernels label it nothing, and there only an nftables chain -- a
+ * netdev one, or an inet one at ingress -- or a netfilter BPF program, which
+ * 6.12 attaches to no netdev hook but would read what it liked, is a chain:
+ * the types nfnetlink_hook tells apart. */
+static bool ft_nf_hook_is_table(const struct nf_hook_ops *ops)
 {
-#if IS_ENABLED(CONFIG_NETFILTER_INGRESS)
-	const struct nf_hook_entries *e;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	return ops->hook_ops_type == NF_HOOK_OP_NFT_FT;
+#else
+	return ops->hook_ops_type != NF_HOOK_OP_NF_TABLES &&
+	       ops->hook_ops_type != NF_HOOK_OP_BPF;
+#endif
+}
+
+/* Whether a device's netdev ingress hook `e` runs a chain, any entry but a
+ * flowtable's (ft_nf_hook_is_table()). With `ahead`, only a chain ahead of
+ * the last flowtable's hook counts: the hook runs its entries in priority
+ * order, and a flowtable's takes every packet of a flow it forwards, so a
+ * chain after every flowtable never sees one. A chain between two flowtables
+ * counts: the flow may be the later one's, which the earlier one passes on.
+ * With no flowtable's hook at all, any chain counts. Under RCU. */
+static bool ft_nf_chains_run(const struct nf_hook_entries *e, bool ahead)
+{
+	bool chain = false, table = false, before_table = false;
 	struct nf_hook_ops **ops;
-	bool hooked = false;
 	unsigned int i;
 
-	rcu_read_lock();
-	e = rcu_dereference(dev->nf_hooks_ingress);
-	if (e) {
-		ops = nf_hook_entries_get_hook_ops(e);
-		for (i = 0; i < e->num_hook_entries && !hooked; i++)
-			hooked = ops[i]->hook_ops_type == NF_HOOK_OP_NF_TABLES ||
-				 ops[i]->hook_ops_type == NF_HOOK_OP_BPF;
+	if (!e)
+		return false;
+	ops = nf_hook_entries_get_hook_ops(e);
+	for (i = 0; i < e->num_hook_entries; i++) {
+		if (!ft_nf_hook_is_table(ops[i])) {
+			if (!ahead)
+				return true;
+			chain = true;
+		} else {
+			/* A flowtable's, with a chain ahead of it or not. */
+			table = true;
+			before_table |= chain;
+		}
 	}
+	return before_table || (chain && !table);
+}
+
+static bool ft_dev_nf_ingress(const struct net_device *dev, bool ahead)
+{
+#if IS_ENABLED(CONFIG_NETFILTER_INGRESS)
+	bool hooked;
+
+	rcu_read_lock();
+	hooked = ft_nf_chains_run(rcu_dereference(dev->nf_hooks_ingress), ahead);
 	rcu_read_unlock();
 	return hooked;
 #else
 	return false;
 #endif
+}
+
+/* Whether netfilter runs a chain on what `dev` receives, at its own netdev
+ * ingress hook, wherever it sits (ft_nf_chains_run()): what a bridged pair, a
+ * multicast stream and a routed direction Linux's software fast path does not
+ * carry all meet. Under RCU or RTNL. */
+bool ft_dev_nf_ingress_hooked(const struct net_device *dev)
+{
+	return ft_dev_nf_ingress(dev, false);
+}
+
+/* The same, of a chain ahead of the last flowtable's hook alone: all a
+ * direction the software fast path carries can meet there before its
+ * flowtable takes its packets. Under RCU or RTNL. */
+bool ft_dev_nf_ingress_ahead(const struct net_device *dev)
+{
+	return ft_dev_nf_ingress(dev, true);
+}
+
+/* Whether anything is hooked at `dev`'s netdev egress hook, which every frame
+ * Linux transmits through the device meets, the software fast path's among
+ * them. Any entry counts, as cdx_wg_can_tx() counts it: the type test above
+ * is there to skip the flowtable's own ingress hook, and nothing benign
+ * registers at egress, while a hook registered without a type would slip
+ * past it. Under RCU or RTNL. */
+bool ft_dev_nf_egress_hooked(const struct net_device *dev)
+{
+#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
+	const struct nf_hook_entries *e;
+	bool hooked;
+
+	rcu_read_lock();
+	e = rcu_dereference(dev->nf_hooks_egress);
+	hooked = e && e->num_hook_entries;
+	rcu_read_unlock();
+	return hooked;
+#else
+	return false;
+#endif
+}
+
+/* Which of the netdev hooks @want names (FT_TC_NF_*) anything is registered
+ * at on some device, a flowtable's hook included: the static keys the core's
+ * receive and transmit paths test before they read a device's hook list. A
+ * device's hooks need not be read for a hook no device has. */
+u8 ft_nf_hooks_live(u8 want)
+{
+#ifdef CONFIG_JUMP_LABEL
+	if (!static_key_enabled(&nf_hooks_needed[NFPROTO_NETDEV][NF_NETDEV_INGRESS]))
+		want &= ~(FT_TC_NF_RX | FT_TC_NF_RX_AHEAD);
+	if (!static_key_enabled(&nf_hooks_needed[NFPROTO_NETDEV][NF_NETDEV_EGRESS]))
+		want &= ~FT_TC_NF_TX;
+#endif
+	return want & (FT_TC_NF_RX | FT_TC_NF_RX_AHEAD | FT_TC_NF_TX);
 }
 
 /* Whether a bridge hook sees the frames a bridge forwards: at PRE_ROUTING,

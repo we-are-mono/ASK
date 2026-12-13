@@ -956,24 +956,6 @@ static bool ft_l2_bound(const struct net_device *dev)
 	return false;
 }
 
-/* Whether netfilter runs a chain on what `dev` sends, at its netdev egress
- * hook. The ingress question is ft_dev_nf_ingress_hooked()'s. */
-static bool ft_l2_nf_egress_hooked(const struct net_device *dev)
-{
-#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
-	const struct nf_hook_entries *e;
-	bool hooked;
-
-	rcu_read_lock();
-	e = rcu_dereference(dev->nf_hooks_egress);
-	hooked = e && e->num_hook_entries;
-	rcu_read_unlock();
-	return hooked;
-#else
-	return false;
-#endif
-}
-
 /* Down from a bridge port to the physical port it rides on: the port itself,
  * or through 802.1Q VLAN devices only, whose tags are appended to `tags`
  * outermost first. NULL for any other device, or more tags than a direction
@@ -1010,7 +992,7 @@ static bool ft_l2_stack_hooked(const struct cdx_ft_vlan *tags, u8 count, bool in
 
 	for (i = 0; i < count; i++) {
 		dev = tags[i].ifindex ? __dev_get_by_index(&init_net, tags[i].ifindex) : NULL;
-		if (dev && (ingress ? ft_dev_nf_ingress_hooked(dev) : ft_l2_nf_egress_hooked(dev)))
+		if (dev && (ingress ? ft_dev_nf_ingress_hooked(dev) : ft_dev_nf_egress_hooked(dev)))
 			return true;
 	}
 	return false;
@@ -1113,7 +1095,7 @@ static bool ft_l2_resolve(const struct ft_l2_seen *s, struct ft_l2_pair *p)
 	 * devices alone; the bridge's own goes on below. */
 	if (ft_l2_tc_soft(in, p->rule.in_vlan, p->rule.in_vlans, lower_in, FT_TC_RX) ||
 	    ft_l2_tc_soft(out, p->rule.out_vlan, p->rule.out_vlans, lower_out, FT_TC_TX) ||
-	    ft_dev_nf_ingress_hooked(lower_in) || ft_l2_nf_egress_hooked(lower_out) ||
+	    ft_dev_nf_ingress_hooked(lower_in) || ft_dev_nf_egress_hooked(lower_out) ||
 	    ft_l2_stack_hooked(p->rule.in_vlan, p->rule.in_vlans, true) ||
 	    ft_l2_stack_hooked(p->rule.out_vlan, p->rule.out_vlans, false))
 		return false;

@@ -31,7 +31,7 @@ def test_l2_learner(tmp_path):
         + declaration(backend, "cdx_ft_l2_rule") + declaration(internal, "cdx_ft_binding")
         # The other bridge hooks, the tc sample's bits and the retirement
         # batch, as defined.
-        + "".join(re.findall(r"^#define (?:FT_BRIDGE_HOOK_\w+|FT_TC_(?:TX|RX\w*)|FT_RETIRE_BATCH)\s.*\n",
+        + "".join(re.findall(r"^#define (?:FT_BRIDGE_HOOK_\w+|FT_TC_(?:NF_)?(?:TX|RX\w*)|FT_RETIRE_BATCH)\s.*\n",
                              internal, re.M)))
     # jhash, as the line's kernel has it.
     (tmp_path / "l2_jhash.inc").write_text(

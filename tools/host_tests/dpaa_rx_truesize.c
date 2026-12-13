@@ -287,7 +287,7 @@ struct dpaa_vwd_priv_s { struct dpa_priv_s *eth_priv; struct vwd_global_stats_s 
 
 /* A WireGuard steer queue, as far as its receive reads it. */
 struct cdx_wg_pc { unsigned long dropped, opened, to_stack, delivered; };
-struct cdx_wg_rxq { struct net_device *port; struct cdx_wg_pc *pc; };
+struct cdx_wg_rxq { struct net_device *port; struct cdx_wg_pc *pc; bool quarantined; };
 /* A steer queue's receive (cdx_wg_rxq_rx()), as far as a frame the port's
  * own receive is to run takes it (cdx_wg_rx_tc()): the frame's place in the
  * queue's order, and the paths it does not take. */
@@ -741,8 +741,22 @@ static struct dpa_bp *fman_pool(unsigned int len)
 }
 
 /* A steer queue's frame the port's own receive runs: not WireGuard's
- * download fast path, nor its checks. */
-static bool cdx_wg_rx_tc(const struct net_device *p) { return true; }
+ * download fast path, nor its checks. tc on the port sends it that way,
+ * unless a case says the port runs none. */
+static bool steer_port_tc = true;
+static bool cdx_wg_rx_tc(const struct net_device *p) { return steer_port_tc; }
+/* A tripped queue's meter (cdx_wg_rx_tripped(), wireguard_rx_hooks.c runs
+ * it): asked only of a tripped queue's frame, with its length; whether the
+ * case lets it through. */
+static bool meter_passes = true;
+static unsigned int meter_asked, meter_len;
+static bool cdx_wg_rx_tripped(struct cdx_wg_rxq *q, unsigned int len)
+{
+	CHECK(q->quarantined, "an untripped queue's frame metered");
+	meter_asked++;
+	meter_len = len;
+	return meter_passes;
+}
 /* Not asked once tc is: the port's receive takes the frame either way. */
 static bool cdx_wg_may_receive(struct cdx_wg_rxq *q)
 {
@@ -1320,6 +1334,48 @@ static void spill_case(void)
 		      name);
 		check_taken(name, &r, skb);
 		kfree_skb(skb);
+	}
+
+	/* A steer queue past its burst of refusals (A535), waiting for the
+	 * tick to take its entry out: its frames, the real peer's with the
+	 * forger's, take the port's own receive, tc on the port or none, and
+	 * nothing is asked of the router's hooks, the raw forward or
+	 * WireGuard, which would check a tag -- as far as the queue's meter
+	 * lets them, by their whole length; past it, they are dropped, their
+	 * buffers given back. */
+	for (unsigned int tc = 0; tc < 2; tc++) {
+		static struct cdx_wg_pc pc;
+		struct cdx_wg_rxq q = { .port = &port, .pc = &pc, .quarantined = true };
+		struct cdx_wg_seq seq = { 0 };
+
+		pc = (struct cdx_wg_pc){ 0 };
+		steer_port_tc = tc;
+		meter_asked = 0;
+		r = fman_receive(1514);
+		delivered = NULL;
+		cdx_wg_rxq_rx(&q, &r.fd, &seq);
+		steer_port_tc = true;
+		CHECK(delivered && pc.to_stack == 1 && !pc.dropped && !pc.delivered,
+		      "a tripped steer queue's frame (tc on the port: %u) did not take the port's own receive",
+		      tc);
+		CHECK(meter_asked == 1 && meter_len == 1514, "a tripped queue's frame was not metered whole");
+		check_taken("a tripped steer queue", &r, delivered);
+		kfree_skb(delivered);
+	}
+	{
+		static struct cdx_wg_pc pc;
+		struct cdx_wg_rxq q = { .port = &port, .pc = &pc, .quarantined = true };
+		struct cdx_wg_seq seq = { 0 };
+
+		meter_passes = false;
+		expect_release = true;
+		r = fman_receive(1514);
+		delivered = NULL;
+		cdx_wg_rxq_rx(&q, &r.fd, &seq);
+		meter_passes = true;
+		CHECK(!delivered && !expect_release && pc.dropped == 1 && !pc.to_stack,
+		      "a tripped queue's frame past its meter was not dropped");
+		CHECK(released.addr == r.fd.addr, "the dropped frame's buffer was not given back");
 	}
 }
 
