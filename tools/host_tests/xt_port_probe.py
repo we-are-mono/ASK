@@ -1,8 +1,8 @@
 """The x_tables port probe, as patch 148 adds it, a prerouting input of its own
 included, over rule blobs laid out the way ip_tables lays a table out.
 
-The probe's code is taken from the patch -- both walkers, the pure-match and
-passing-target lists, the core's dispatcher -- and the kernel's own
+The probe's code is taken from the patch -- both walkers, the pure-match
+list, the core's dispatcher -- and the kernel's own
 ip_packet_match() and ifname_compare_aligned() from the kernel tree, so the
 header test the walk applies to every rule is the packet path's, not a copy.
 """
@@ -76,7 +76,7 @@ def test_xt_port_probe(tmp_path):
         "\t.port_dependent = ip6t_port_dependent,\n};"))
     (tmp_path / "xt_probe_lists.inc").write_text(between(
         xt, "/* Matches that do nothing but decide.",
-        "EXPORT_SYMBOL_GPL(xt_probe_passing_target);"))
+        "EXPORT_SYMBOL_GPL(xt_probe_pure_match);"))
     (tmp_path / "xt_probe_core.inc").write_text(between(
         core, "const struct nf_xt_probe_hook __rcu *nf_ipt_probe_hook",
         "EXPORT_SYMBOL_GPL(nf_xt_port_dependent);"))

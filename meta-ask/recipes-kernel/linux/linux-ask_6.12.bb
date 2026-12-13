@@ -12,6 +12,7 @@ require linux-ask.inc
 # The series, in order: one entry per patch in patches/kernel/6.12 (a glob
 # once dropped every patch numbered 100 or above).
 SRC_URI += "\
+           file://000-ipv6-limit-extension-header-parsing.patch \
            file://001-ipv6-gro-limit-extension-headers.patch \
            file://002-tcp-cookie_v6_check-ir-addresses.patch \
            file://003-inet-frags-reject-mixed-secpath-fragments.patch \

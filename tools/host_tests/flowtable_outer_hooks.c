@@ -25,6 +25,7 @@ typedef uint16_t __be16;
 #define READ_ONCE(x)		(*(volatile __typeof__(x) *)&(x))
 #define WRITE_ONCE(x, v)	(*(volatile __typeof__(x) *)&(x) = (v))
 #define smp_load_acquire(p)	__atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define smp_rmb()		__atomic_thread_fence(__ATOMIC_ACQUIRE)
 #define rcu_access_pointer(p)	(p)
 #define rcu_dereference(p)	(p)
 #define __rcu
@@ -156,7 +157,8 @@ static int nft_port_dependent(struct net *net, const struct nft_port_probe *prob
 		moves_times--;
 		switch (moves_during) {
 		case 1: init_net.nft.base_seq++; break;
-		case 2: init_net.xt_seq++; break;
+		/* A table replaced: the count moved by two, odd while it was. */
+		case 2: init_net.xt_seq += 2; break;
 		case 3:
 			init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING] =
 				init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING] == &moved_list ?
@@ -526,6 +528,17 @@ static void judging(void)
 		assert(judge_udp(false) == -EAGAIN && nft_calls == FT_OUTER_TRIES);
 		init_net.nf.hooks_ipv4[NF_INET_POST_ROUTING] = &nft_list;
 	}
+	/* So is every walk while an x_tables table is being replaced, its
+	 * change count odd from the replacement's publication until the old
+	 * table's readers are gone: the walk may read either (A552). Once the
+	 * count is even again, the walk answers. */
+	moves_during = 0;
+	moves_times = 0;
+	nft_calls = 0;
+	init_net.xt_seq++;
+	assert(judge_udp(false) == -EAGAIN && nft_calls == FT_OUTER_TRIES);
+	init_net.xt_seq++;
+	assert(judge_udp(false) == 0);
 	/* A rule found on the walk that finishes is the answer. */
 	moves_during = 1;
 	moves_times = 2;
