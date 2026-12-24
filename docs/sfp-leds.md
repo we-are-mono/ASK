@@ -63,10 +63,13 @@ retirement. No reference is kept between polls, so netdev removal can
 complete and a replacement device can be discovered. Driver removal
 cancels all polling before releasing the corresponding resources.
 
-The LED monitor does not change the DPAA fixed PHY's carrier state.
-Consequently, `ethtool` and `operstate` can still report the configured
-fixed link when the far end is disconnected; the green LED follows the
-physical PCS status instead.
+The LED monitor only drives the indicators. On a fixed-rate SFP port,
+the DPAA Ethernet driver reports carrier independently. It requires a
+module in the same socket binding before and after a valid PCS link
+reading. At 10 Gbit/s, a local or remote MAC fault keeps carrier down
+even when the receiver has link. The driver acknowledges the observed
+faults and waits for a clean poll before raising carrier. The fixed
+link still supplies the line rate.
 
 ## Validation
 

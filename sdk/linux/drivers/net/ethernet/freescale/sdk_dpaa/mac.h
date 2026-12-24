@@ -130,6 +130,7 @@ static inline __attribute((nonnull)) void *macdev_priv(
 
 extern const char	*mac_driver_description;
 struct mac_device *memac_alloc(struct device *dev);
+int fm_mac_xgmii_ready(struct device *dev, struct mac_device *mac);
 
 int set_mac_active_pause(struct mac_device *mac_dev, bool rx, bool tx);
 void get_pause_cfg(struct mac_device *mac_dev, bool *rx_pause, bool *tx_pause);

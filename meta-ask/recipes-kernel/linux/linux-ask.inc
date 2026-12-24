@@ -14,7 +14,7 @@ LIC_FILES_CHKSUM = "file://COPYING;md5=6bc538ed5bd9a7fc9398086aedcd7e46"
 
 inherit kernel ask-provenance
 
-DEPENDS += "bison-native flex-native bc-native"
+DEPENDS += "bison-native flex-native bc-native dtc-native"
 
 # This file arrives by `require`, outside SRC_URI. The series, SDK and board
 # directories are recorded whole, so a file that would shadow one in SRC_URI
@@ -214,4 +214,47 @@ do_configure:append() {
         cat ${UNPACKDIR}/ask-kasan.cfg >> ${B}/.config
     fi
     oe_runmake -C ${S} O=${B} olddefconfig
+    for option in FSL_SDK_DPAA_ETH FIXED_PHY SFP FSL_XGMAC_MDIO; do
+        [ "$(${S}/scripts/config --file ${B}/.config --state "$option")" = y ] ||
+            bbfatal "Gateway SFP carrier requires CONFIG_$option=y"
+    done
 }
+
+python check_gateway_sfp() {
+    import subprocess
+    from pathlib import Path
+
+    tree = Path(d.getVar("B")) / "arch/arm64/boot/dts" / d.getVar("KERNEL_DEVICETREE")
+
+    def read(node, name, kind="u"):
+        return subprocess.check_output(
+            ["fdtget", "-t", kind, "-d", "", tree, node, name], text=True).split()
+
+    fman = "/soc/fman@1a00000"
+    gpio = "/soc/gpio@2320000"
+    for mac, socket, bus, pin in (
+        (fman + "/ethernet@f0000", "/sfp-xfi0", fman + "/mdio@f1000", "12"),
+        (fman + "/ethernet@f2000", "/sfp-xfi1", fman + "/mdio@f3000", "10"),
+    ):
+        pcs = bus + "/ethernet-phy@0"
+        for node in (mac, socket, gpio, bus, pcs):
+            if read(node, "status", "s") not in ([], ["ok"], ["okay"]):
+                bb.fatal(f"{node} is disabled")
+        reference = read(mac, "sfp")
+        if len(reference) != 1 or reference != read(socket, "phandle"):
+            bb.fatal(f"{mac} must reference {socket}")
+        if (read(mac, "fixed-link") != ["0", "1", "10000", "0", "0"] or
+                read(mac, "phy-connection-type", "s") != ["xgmii"] or
+                read(mac, "managed", "s") == ["in-band-status"]):
+            bb.fatal(f"{mac} needs the Gateway fixed 10G link before bootloader fixups")
+        detect = read(socket, "mod-def0-gpios")
+        if len(detect) != 3 or detect != read(gpio, "phandle") + [pin, "1"]:
+            bb.fatal(f"{socket} needs active-low MOD_DEF0 on GPIO2 pin {pin}")
+        names = read(mac, "pcs-handle-names", "s")
+        handles = read(mac, "pcs-handle")
+        if names.count("xfi") != 1 or len(handles) != len(names):
+            bb.fatal(f"{mac} needs a unique named xfi PCS")
+        if [handles[names.index("xfi")]] != read(pcs, "phandle") or read(pcs, "reg") != ["0"]:
+            bb.fatal(f"{mac} must use {pcs} for xfi")
+}
+do_compile[postfuncs] += "check_gateway_sfp"

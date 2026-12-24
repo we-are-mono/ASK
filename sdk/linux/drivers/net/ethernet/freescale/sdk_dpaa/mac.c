@@ -47,6 +47,7 @@
 #include <linux/io.h>
 
 #include "lnxwrp_fm_ext.h"
+#include "fsl_fman_memac.h"
 
 #include "mac.h"
 
@@ -437,6 +438,30 @@ static struct platform_driver mac_driver = {
 	.probe		= mac_probe,
 	.remove		= mac_remove
 };
+
+int fm_mac_xgmii_ready(struct device *dev, struct mac_device *mac)
+{
+	struct memac_regs __iomem *regs;
+	u32 faults;
+	int ready = -ENODEV;
+
+	if (!device_trylock(dev))
+		return -EAGAIN;
+	if (!device_is_bound(dev) || dev->driver != &mac_driver.driver ||
+	    dev_get_drvdata(dev) != mac)
+		goto unlock;
+
+	regs = mac->vaddr;
+	faults = ioread32be(&regs->ievent) &
+		 (MEMAC_IEVNT_LOC_FAULT | MEMAC_IEVNT_REM_FAULT);
+	if (faults)
+		iowrite32be(faults, &regs->ievent);
+	ready = !faults;
+unlock:
+	device_unlock(dev);
+	return ready;
+}
+EXPORT_SYMBOL(fm_mac_xgmii_ready);
 
 static int __init __cold mac_load(void)
 {

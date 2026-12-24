@@ -34,6 +34,7 @@
 #define __DPA_H
 
 #include <linux/netdevice.h>
+#include <linux/workqueue.h>
 #include <linux/if_vlan.h>	/* VLAN_HLEN */
 #include <linux/fsl_qman.h>	/* struct qman_fq */
 
@@ -502,6 +503,15 @@ struct dpa_priv_s {
 	 * as last read. Under dpa_pool_lock. */
 	struct list_head pool_watch;
 	u32 pool_discards;
+
+	/* Fixed-rate SFP port, from a successful open to ndo_stop. */
+	struct delayed_work sfp_work;
+	struct device_node *sfp_socket, *sfp_mdio;
+	struct device *sfp_mac;
+	int sfp_addr;
+	int sfp_read_error, sfp_carrier_error;
+	u64 sfp_binding;
+	bool sfp_c45, sfp_up, sfp_down_pending;
 };
 
 struct fm_port_fqs {

@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arnav <arnav@arnav.at>
+Date: Thu, 24 Dec 2026 05:51:28 -0600
+Subject: [PATCH] net: sfp: allow a passive read of module presence
+
+A fixed-rate MAC can check the link at its PCS without taking over
+module control. Let it read MOD_DEF0 through the bound socket and
+recognise a rebind across a PCS sample. Return a value, never the
+socket's GPIO descriptor. The caller can retry a busy socket without
+waiting for a device mutex from a work item stopped under RTNL.
+---
+ drivers/net/phy/sfp.c | 39 +++++++++++++++++++++++++++++++++++++++
+ include/linux/sfp.h   | 10 ++++++++++
+ 2 files changed, 49 insertions(+)
+
+diff --git a/drivers/net/phy/sfp.c b/drivers/net/phy/sfp.c
+index 195468b..fe46b4b 100644
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -10,6 +10,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/phy.h>
+ #include <linux/platform_device.h>
+ #include <linux/rtnetlink.h>
+@@ -229,6 +230,7 @@ struct sff_data {
+ 
+ struct sfp {
+ 	struct device *dev;
++	u64 binding;
+ 	struct i2c_adapter *i2c;
+ 	struct mii_bus *i2c_mii;
+ 	struct sfp_bus *sfp_bus;
+@@ -3122,6 +3124,8 @@ put:
+ 	return err;
+ }
+ 
++static atomic64_t sfp_bindings = ATOMIC64_INIT(0);
++
+ static int sfp_probe(struct platform_device *pdev)
+ {
+ 	const struct sff_data *sff;
+@@ -3251,6 +3255,7 @@ static int sfp_probe(struct platform_device *pdev)
+ 			 "verify any problems on hardware that supports multi-byte I2C transactions.\n");
+ 
+ 	sfp_debugfs_init(sfp);
++	sfp->binding = atomic64_inc_return(&sfp_bindings);
+ 
+ 	return 0;
+ }
+@@ -3293,6 +3298,40 @@ static struct platform_driver sfp_driver = {
+ 	},
+ };
+ 
++/* Read MOD_DEF0 without starting the socket or lending its GPIO. A caller
++ * sampling the PCS between two reads must see the same socket binding.
++ * Removal takes RTNL under the device lock. Never wait for that lock in
++ * work which a netdev's stop joins under RTNL.
++ */
++int sfp_read_presence(struct device_node *np, u64 *binding)
++{
++	struct platform_device *pdev = of_find_device_by_node(np);
++	struct sfp *sfp;
++	int ret = -EAGAIN;
++
++	if (!pdev)
++		return -ENODEV;
++	if (!device_trylock(&pdev->dev))
++		goto put;
++
++	ret = -ENODEV;
++	if (pdev->dev.driver != &sfp_driver.driver || !device_is_bound(&pdev->dev))
++		goto unlock;
++	sfp = platform_get_drvdata(pdev);
++	ret = -EOPNOTSUPP;
++	if (sfp->gpio[GPIO_MODDEF0]) {
++		ret = gpiod_get_value_cansleep(sfp->gpio[GPIO_MODDEF0]);
++		if (ret >= 0)
++			*binding = sfp->binding;
++	}
++unlock:
++	device_unlock(&pdev->dev);
++put:
++	put_device(&pdev->dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sfp_read_presence);
++
+ module_platform_driver(sfp_driver);
+ 
+ MODULE_ALIAS("platform:sfp");
+diff --git a/include/linux/sfp.h b/include/linux/sfp.h
+index 5c71945..22b1cb6 100644
+--- a/include/linux/sfp.h
++++ b/include/linux/sfp.h
+@@ -575,6 +575,16 @@ struct sfp_upstream_ops {
+ 	void (*disconnect_phy)(void *priv, struct phy_device *);
+ };
+ 
++/* Logical module presence (0 or 1) and socket binding, or a negative errno. */
++#if IS_REACHABLE(CONFIG_SFP)
++int sfp_read_presence(struct device_node *np, u64 *binding);
++#else
++static inline int sfp_read_presence(struct device_node *np, u64 *binding)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ #if IS_ENABLED(CONFIG_SFP)
+ const struct sfp_module_caps *sfp_get_module_caps(struct sfp_bus *bus);
+ phy_interface_t sfp_select_interface(struct sfp_bus *bus,
