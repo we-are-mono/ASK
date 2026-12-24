@@ -35,6 +35,7 @@
 #include <linux/string.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/phy_fixed.h>
 #include <linux/platform_device.h>
 #include <linux/net_tstamp.h>
 #include <linux/fsl/ptp_qoriq.h>
@@ -165,6 +166,7 @@ static_assert(DPAA_ETH_CEETM_LEAF_QUEUES <= 100,
 static int __cold dpa_get_ksettings(struct net_device *net_dev,
 		struct ethtool_link_ksettings *cmd)
 {
+	const struct fixed_phy_status *fixed;
 	struct dpa_priv_s	*priv;
 
 	priv = netdev_priv(net_dev);
@@ -179,6 +181,12 @@ static int __cold dpa_get_ksettings(struct net_device *net_dev,
 	}
 
 	phy_ethtool_ksettings_get(priv->mac_dev->phy_dev, cmd);
+
+	fixed = priv->mac_dev->fixed_link;
+	if (fixed && fixed->speed == SPEED_10000 && netif_carrier_ok(net_dev)) {
+		cmd->base.speed = fixed->speed;
+		cmd->base.duplex = fixed->duplex;
+	}
 
 	return 0;
 }
