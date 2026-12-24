@@ -31,8 +31,10 @@
 
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/of_net.h>
+#include <linux/sfp.h>
 #include <linux/platform_device.h>
 #include <linux/etherdevice.h>
 #include <linux/kthread.h>
@@ -77,6 +79,47 @@ static const char fsl_qman_frame_queues[][25] = {
 	[TX] = "fsl,qman-frame-queues-tx"
 };
 
+static void dpa_sfp_attach(void *upstream, struct sfp_bus *bus)
+{
+	struct net_device *net_dev = upstream;
+
+	net_dev->sfp_bus = bus;
+}
+
+static void dpa_sfp_detach(void *upstream, struct sfp_bus *bus)
+{
+	struct net_device *net_dev = upstream;
+
+	net_dev->sfp_bus = NULL;
+}
+
+static const struct sfp_upstream_ops dpa_sfp_ops = {
+	.attach = dpa_sfp_attach,
+	.detach = dpa_sfp_detach,
+};
+
+static int dpa_sfp_register(struct net_device *net_dev)
+{
+	struct dpa_priv_s *priv = netdev_priv(net_dev);
+	struct mac_device *mac = priv->mac_dev;
+	struct sfp_bus *bus;
+	int err;
+
+	if (!mac->fixed_link ||
+	    of_property_match_string(mac->phy_node, "managed", "in-band-status") >= 0)
+		return 0;
+
+	bus = sfp_bus_find_fwnode(of_fwnode_handle(mac->phy_node));
+	if (IS_ERR(bus))
+		return PTR_ERR(bus);
+
+	err = sfp_bus_add_upstream(bus, net_dev, &dpa_sfp_ops);
+	if (!err)
+		priv->sfp_bus = bus;
+	sfp_bus_put(bus);
+	return err;
+}
+
 int dpa_netdev_init(struct net_device *net_dev,
 		    const uint8_t *mac_addr,
 		    uint16_t tx_timeout)
@@ -98,8 +141,13 @@ int dpa_netdev_init(struct net_device *net_dev,
 	net_dev->needed_headroom = priv->tx_headroom;
 	net_dev->watchdog_timeo = msecs_to_jiffies(tx_timeout);
 
+	err = dpa_sfp_register(net_dev);
+	if (err)
+		return dev_err_probe(dev, err, "failed to register SFP upstream\n");
+
 	err = register_netdev(net_dev);
 	if (err < 0) {
+		sfp_bus_del_upstream(priv->sfp_bus);
 		dev_err(dev, "register_netdev() = %d\n", err);
 		return err;
 	}
@@ -138,6 +186,8 @@ int __cold dpa_start(struct net_device *net_dev)
 		goto mac_start_failed;
 	}
 
+	if (priv->sfp_bus)
+		sfp_upstream_start(priv->sfp_bus);
 	netif_tx_start_all_queues(net_dev);
 	dpa_update_eth_if(priv);
 
@@ -173,6 +223,8 @@ int __cold dpa_stop(struct net_device *net_dev)
 	 */
 	msleep(200);
 
+	if (priv->sfp_bus)
+		sfp_upstream_stop(priv->sfp_bus);
 	_errno = mac_dev->stop(mac_dev);
 	if (unlikely(_errno < 0))
 		if (netif_msg_ifdown(priv))
@@ -446,6 +498,7 @@ void __cold dpa_remove(struct platform_device *of_dev)
 
 	dev_set_drvdata(dev, NULL);
 	unregister_netdev(net_dev);
+	sfp_bus_del_upstream(priv->sfp_bus);
 
 	dpa_fq_free(dev, &priv->dpa_fq_list);
 

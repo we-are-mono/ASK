@@ -46,7 +46,8 @@ def test_failed_open_unwinds(tmp_path):
         + "".join(function(wrapper, name) for name in (
             "fm_port_enable", "fm_port_disable", "fm_port_enable_rx_l4csum",
             "fm_port_suspend", "fm_port_resume"))
-        + function(common, "dpa_start") + function(eth, "dpa_eth_priv_start"))
+        + function(common, "dpa_start") + function(common, "dpa_stop")
+        + function(eth, "dpa_eth_priv_start"))
     binary = tmp_path / "dpaa_open"
     # The kernel builds without -Wsign-compare, which the SDK's port loop
     # (an int against ARRAY_SIZE()) would otherwise trip.
