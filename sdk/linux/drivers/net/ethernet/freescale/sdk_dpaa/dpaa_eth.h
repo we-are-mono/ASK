@@ -444,6 +444,7 @@ struct dpa_priv_s {
 	uint16_t tx_headroom;
 	struct net_device *net_dev;
 	struct mac_device	*mac_dev;
+	struct sfp_bus		*sfp_bus;
 	struct qman_fq		*egress_fqs[DPAA_ETH_TX_QUEUES];
 	struct qman_fq		*conf_fqs[DPAA_ETH_TX_QUEUES];
 

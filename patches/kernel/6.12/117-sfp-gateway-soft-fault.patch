@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arnav <arnav@arnav.at>
+Date: Fri, 25 Dec 2026 01:48:17 -0600
+Subject: [PATCH] net: sfp: skip software TX fault polling on the Mono Gateway
+ DK
+
+The Gateway DK wires loss of signal but lacks a TX fault pin.
+Polling a module for software TX fault holds RTNL over I2C and
+delays hardware flow installation. Keep transmit control and
+loss-of-signal monitoring. The socket will no longer reset the
+transmitter in response to a software TX fault on this board.
+---
+ drivers/net/phy/sfp.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/phy/sfp.c b/drivers/net/phy/sfp.c
+index 55388b77dd3b..598b30fb21d6 100644
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -882,7 +882,8 @@ static void sfp_soft_start_poll(struct sfp *sfp)
+ 
+ 	if (id->ext.enhopts & SFP_ENHOPTS_SOFT_TX_DISABLE)
+ 		mask |= SFP_F_TX_DISABLE;
+-	if (id->ext.enhopts & SFP_ENHOPTS_SOFT_TX_FAULT)
++	if ((id->ext.enhopts & SFP_ENHOPTS_SOFT_TX_FAULT) &&
++	    !of_machine_is_compatible("mono,gateway-dk"))
+ 		mask |= SFP_F_TX_FAULT;
+ 	if (id->ext.enhopts & SFP_ENHOPTS_SOFT_RX_LOS)
+ 		mask |= SFP_F_LOS;
+-- 
+2.47.3
+
