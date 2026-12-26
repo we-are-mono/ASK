@@ -21,6 +21,7 @@ SRC_URI += "\
            file://094-qbman-kasan-sanitize-off.patch \
            file://095-rtnetlink-rtnl-hold-time.patch \
            file://110-sdk-mainline-build-compat.patch \
+           file://115-sfp-passive-presence.patch \
            file://120-emc2305-dt-fan-control.patch \
            file://130-thermal-linear-governor.patch \
            file://139-netfilter-nftables-commit-in-progress.patch \

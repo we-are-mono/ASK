@@ -31,8 +31,12 @@
 
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_mdio.h>
 #include <linux/of_platform.h>
 #include <linux/of_net.h>
+#include <linux/phy_fixed.h>
+#include <linux/sfp.h>
 #include <linux/platform_device.h>
 #include <linux/etherdevice.h>
 #include <linux/kthread.h>
@@ -49,6 +53,9 @@
 #include "dpaa_1588.h"
 #endif
 #include "mac.h"
+
+static_assert(!IS_ENABLED(CONFIG_SFP) || IS_REACHABLE(CONFIG_SFP),
+	      "built-in DPAA Ethernet cannot use SFP as a module");
 
 /* Size in bytes of the FQ taildrop threshold */
 #define DPA_FQ_TD		0x200000
@@ -109,11 +116,183 @@ int dpa_netdev_init(struct net_device *net_dev,
 }
 EXPORT_SYMBOL(dpa_netdev_init);
 
+/* U-Boot may run the XFI lane at 1000BASE-X. The name selects the PCS
+ * in either mode, the interface selects how to read it.
+ */
+static int dpa_sfp_get_nodes(struct dpa_priv_s *priv)
+{
+	struct mac_device *mac = priv->mac_dev;
+	struct device_node *np = mac->phy_node;
+	struct device_node *pcs __free(device_node) = NULL;
+	struct device_node *bus __free(device_node) = NULL;
+	struct property *prop;
+	const char *name;
+	int i = 0, index = -1;
+
+	if (mac->phy_if != PHY_INTERFACE_MODE_10GBASER &&
+	    mac->phy_if != PHY_INTERFACE_MODE_XGMII &&
+	    mac->phy_if != PHY_INTERFACE_MODE_1000BASEX)
+		return -EOPNOTSUPP;
+	priv->sfp_c45 = mac->phy_if != PHY_INTERFACE_MODE_1000BASEX;
+
+	of_property_for_each_string(np, "pcs-handle-names", prop, name) {
+		if (!strcmp(name, "xfi")) {
+			if (index >= 0)
+				return -EINVAL;
+			index = i;
+		}
+		i++;
+	}
+	if (index < 0)
+		return -ENOENT;
+	pcs = of_parse_phandle(np, "pcs-handle", index);
+	if (!of_device_is_available(pcs))
+		return -ENODEV;
+	priv->sfp_addr = of_mdio_parse_addr(mac->dev, pcs);
+	if (priv->sfp_addr < 0)
+		return priv->sfp_addr;
+	bus = of_get_parent(pcs);
+	if (!of_device_is_available(bus))
+		return -ENODEV;
+	priv->sfp_socket = of_parse_phandle(np, "sfp", 0);
+	if (!priv->sfp_socket)
+		return -ENODEV;
+	priv->sfp_mdio = no_free_ptr(bus);
+	return 0;
+}
+
+static int dpa_sfp_present(struct dpa_priv_s *priv)
+{
+	u64 binding;
+	int present = sfp_read_presence(priv->sfp_socket, &binding);
+
+	if (present < 0)
+		return present;
+	/* Discard a sample spanning two bindings, even on the same GPIO. */
+	if (priv->sfp_binding && priv->sfp_binding != binding)
+		present = 0;
+	priv->sfp_binding = binding;
+	return present;
+}
+
+static int dpa_sfp_pcs_link(struct dpa_priv_s *priv)
+{
+	struct platform_device *pdev = of_find_device_by_node(priv->sfp_mdio);
+	struct mii_bus *bus;
+	int i, status, link = -EAGAIN;
+
+	if (!pdev)
+		return -ENODEV;
+	/* The bus reference alone does not keep the controller's registers
+	 * mapped. As for the socket, never wait for a supplier device lock.
+	 */
+	if (!device_trylock(&pdev->dev))
+		goto put;
+	link = -ENODEV;
+	if (!device_is_bound(&pdev->dev) ||
+	    strcmp(dev_driver_string(&pdev->dev), "fsl-fman_xmdio"))
+		goto unlock;
+	bus = of_mdio_find_bus(priv->sfp_mdio);
+	if (!bus)
+		goto unlock;
+	if (bus->parent != &pdev->dev || platform_get_drvdata(pdev) != bus)
+		goto put_bus;
+
+	/* Link latches low. The first read clears it, the second is current.
+	 * An unanswered FMan MDIO read returns all ones, including link.
+	 */
+	mutex_lock(&bus->mdio_lock);
+	for (i = 0; i < 2; i++) {
+		if (priv->sfp_c45)
+			status = __mdiobus_c45_read(bus, priv->sfp_addr,
+						    MDIO_MMD_PCS, MDIO_STAT1);
+		else
+			status = __mdiobus_read(bus, priv->sfp_addr, MII_BMSR);
+		if (status == 0xffff)
+			status = -EIO;
+		if (status < 0)
+			break;
+	}
+	mutex_unlock(&bus->mdio_lock);
+	if (status < 0)
+		link = status;
+	else
+		link = !!(status & (priv->sfp_c45 ? MDIO_STAT1_LSTATUS : BMSR_LSTATUS));
+put_bus:
+	put_device(&bus->dev);
+unlock:
+	device_unlock(&pdev->dev);
+put:
+	put_device(&pdev->dev);
+	return link;
+}
+
+static int dpa_sfp_set_carrier(struct dpa_priv_s *priv, bool up)
+{
+	struct net_device *dev = priv->net_dev;
+	struct phy_device *phy = dev->phydev;
+	int err;
+
+	if (!phy || phy->attached_dev != dev ||
+	    !phy_is_pseudo_fixed_link(phy))
+		return -ENODEV;
+
+	/* Serialize with fixed_mdio_read(), on the fixed bus, not the PCS. */
+	phy_lock_mdio_bus(phy);
+	err = fixed_phy_change_carrier(dev, up);
+	phy_unlock_mdio_bus(phy);
+	if (!err)
+		priv->sfp_up = up;
+	return err;
+}
+
+static void dpa_sfp_poll(struct work_struct *work)
+{
+	struct dpa_priv_s *priv = container_of(to_delayed_work(work),
+					       struct dpa_priv_s, sfp_work);
+	struct net_device *dev = priv->net_dev;
+	int link = 0;
+	bool up;
+
+	if (!priv->sfp_down_pending) {
+		link = dpa_sfp_present(priv);
+		if (link > 0)
+			link = dpa_sfp_pcs_link(priv);
+		if (link > 0 && priv->sfp_c45)
+			link = fm_mac_xgmii_ready(priv->sfp_mac, priv->mac_dev);
+		if (link > 0)
+			link = dpa_sfp_present(priv);
+	}
+	if (!netif_running(dev))
+		return;
+	if (link < 0 && link != priv->sfp_read_error) {
+		if (link == -EAGAIN)
+			netdev_dbg(dev, "SFP link supplier busy\n");
+		else
+			dev_warn_ratelimited(&dev->dev, "SFP link read failed: %d\n", link);
+	}
+	if (!priv->sfp_down_pending)
+		priv->sfp_read_error = link < 0 ? link : 0;
+	up = link > 0;
+	if (up != priv->sfp_up) {
+		int err = dpa_sfp_set_carrier(priv, up);
+
+		priv->sfp_down_pending = err && !up;
+		if (!err)
+			phy_trigger_machine(dev->phydev);
+		else if (err != priv->sfp_carrier_error)
+			dev_warn_ratelimited(&dev->dev, "SFP carrier update failed: %d\n", err);
+		priv->sfp_carrier_error = err;
+	}
+	queue_delayed_work(system_freezable_wq, &priv->sfp_work, msecs_to_jiffies(100));
+}
+
 int __cold dpa_start(struct net_device *net_dev)
 {
 	int err, i;
 	struct dpa_priv_s *priv;
 	struct mac_device *mac_dev;
+	bool sfp;
 
 	priv = netdev_priv(net_dev);
 	mac_dev = priv->mac_dev;
@@ -131,6 +310,18 @@ int __cold dpa_start(struct net_device *net_dev)
 			goto mac_start_failed;
 	}
 
+	/* A cage's fixed link gives the line rate. Start it down before
+	 * phy_start(). OF also registers a fixed PHY for in-band status.
+	 */
+	sfp = mac_dev->fixed_link && of_property_present(mac_dev->phy_node, "sfp") &&
+	      of_property_match_string(mac_dev->phy_node, "managed",
+				       "in-band-status") < 0;
+	if (sfp) {
+		err = dpa_sfp_set_carrier(priv, false);
+		if (err)
+			goto mac_start_failed;
+	}
+
 	err = priv->mac_dev->start(mac_dev);
 	if (err < 0) {
 		if (netif_msg_ifup(priv))
@@ -140,6 +331,22 @@ int __cold dpa_start(struct net_device *net_dev)
 
 	netif_tx_start_all_queues(net_dev);
 	dpa_update_eth_if(priv);
+
+	if (sfp) {
+		err = dpa_sfp_get_nodes(priv);
+		if (err) {
+			netdev_err(net_dev, "%pOF: no SFP link monitor: %d\n",
+				   mac_dev->phy_node, err);
+			return 0;
+		}
+		priv->sfp_mac = get_device(mac_dev->dev);
+		priv->sfp_binding = 0;
+		priv->sfp_read_error = 0;
+		priv->sfp_carrier_error = 0;
+		priv->sfp_down_pending = false;
+		INIT_DELAYED_WORK(&priv->sfp_work, dpa_sfp_poll);
+		queue_delayed_work(system_freezable_wq, &priv->sfp_work, 0);
+	}
 
 	return 0;
 
@@ -164,6 +371,18 @@ int __cold dpa_stop(struct net_device *net_dev)
 
 	priv = netdev_priv(net_dev);
 	mac_dev = priv->mac_dev;
+
+	if (priv->sfp_socket) {
+		cancel_delayed_work_sync(&priv->sfp_work);
+		put_device(priv->sfp_mac);
+		priv->sfp_mac = NULL;
+		if (priv->sfp_up && dpa_sfp_set_carrier(priv, false))
+			netdev_warn(net_dev, "failed to clear SFP carrier\n");
+		of_node_put(priv->sfp_mdio);
+		of_node_put(priv->sfp_socket);
+		priv->sfp_mdio = NULL;
+		priv->sfp_socket = NULL;
+	}
 
 	dpa_update_eth_if(priv);
 
