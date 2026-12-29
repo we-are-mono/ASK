@@ -7,7 +7,11 @@ a patch series. A commit maps to a CVE by its own SHA and by the upstream
 commit it names; a fix applies when the build compiled a .c file it touches,
 and a header-only fix is flagged for a check; packet paths are candidate
 remote; files the series patches are flagged; a fix the line lacks is found
-from the records' .dyad pairs; and the verdict and its exit code follow.
+from the records' .dyad pairs, and checked when the build's tree lacks the
+files its record names (a record names the mainline fix's paths); and the
+verdict and its exit code follow. The query a VEX is built on lists every
+CVE a stable release carries, and a build read with the modules an image
+installs counts no other module's code and accounts for every installed one.
 """
 
 import json
@@ -17,6 +21,7 @@ import subprocess
 import pytest
 
 import kernel_cve_triage as triage
+from _cve_records import ENV, commit, git, kbuild, record
 
 LINE = (6, 12)
 GRO_UPSTREAM = "a1" * 20
@@ -25,25 +30,6 @@ EXT4_UPSTREAM = "d4" * 20
 FILTER_UPSTREAM = "e5" * 20
 PENDING_UPSTREAM = "f6" * 20
 CARRIED_UPSTREAM = "9a" * 20
-ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-       "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
-       "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
-
-
-def git(repo, *args, date="2026-01-01T00:00:00+00:00"):
-    env = {**os.environ, **ENV, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
-    return subprocess.run(["git", "-C", str(repo), *args], env=env, capture_output=True, text=True,
-                          check=True).stdout.strip()
-
-
-def commit(repo, files, message, date):
-    for name in files:
-        path = repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"{message}\n")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-qm", message, date=date)
-    return git(repo, "rev-parse", "HEAD")
 
 
 @pytest.fixture
@@ -73,25 +59,6 @@ def stable(tmp_path):
     return repo, shas
 
 
-def record(vulns, cid, files, pairs, sha1=(), vector=None, score=None):
-    """A published CVE record: pairs are (vulnerable version, fixed version,
-    fixed sha) .dyad lines."""
-    year = vulns / "cve" / "published" / "2026"
-    year.mkdir(parents=True, exist_ok=True)
-    cna = {"title": f"{cid} title", "descriptions": [{"lang": "en", "value": "description"}],
-           "affected": [{"programFiles": list(files), "versions": [
-               {"version": "0" * 40, "lessThan": sha, "status": "affected", "versionType": "git"}
-               for _, _, sha in pairs if len(sha) == 40 and sha != "0" * 40]}]}
-    if vector:
-        cna["metrics"] = [{"cvssV3_1": {"vectorString": vector, "baseScore": score}}]
-        (year / f"{cid}.cvss").write_text(f"org {vector}\n\nscenario\n")
-    (year / f"{cid}.json").write_text(json.dumps({"containers": {"cna": cna}}))
-    (year / f"{cid}.dyad").write_text("# dyad version: test\n" + "".join(
-        f"{vuln}:{'0' * 40 if vuln == '0' else 'b' * 40}:{fixed}:{sha}\n" for vuln, fixed, sha in pairs))
-    if sha1:
-        (year / f"{cid}.sha1").write_text("\n".join(sha1) + "\n")
-
-
 @pytest.fixture
 def world(tmp_path, stable):
     """The CNA's records for the range, a build, a KEV feed and a series."""
@@ -110,17 +77,9 @@ def world(tmp_path, stable):
     kev = tmp_path / "data" / "kev.json"
     kev.write_text(json.dumps({"catalogVersion": "test", "vulnerabilities": [{"cveID": "CVE-2000-1"}]}))
     build = tmp_path / "build"
-    for obj, deps in {"net/core/gro.o": ["include/net/dst.h"], "net/ipv4/tcp_input.o": [],
-                      "net/core/filter.o": [], "net/core/dev.o": []}.items():
-        directory, name = os.path.split(obj)
-        (build / directory).mkdir(parents=True, exist_ok=True)
-        (build / directory / f".{name}.cmd").write_text(
-            f"savedcmd_{obj} := gcc\n\nsource_{obj} := {obj[:-2]}.c\n\ndeps_{obj} := \\\n"
-            + "".join(f"  {dep} \\\n" for dep in deps) + "  $(wildcard include/config/X) \\\n\n")
-    (build / "vmlinux").write_text("")
-    (build / ".config").write_text("CONFIG_NET=y\n")
-    (build / "include" / "config").mkdir(parents=True)
-    (build / "include" / "config" / "kernel.release").write_text("6.12.1\n")
+    kbuild(build, {"net/core/gro.o": ["include/net/dst.h"], "net/ipv4/tcp_input.o": [],
+                   "net/core/filter.o": [], "net/core/dev.o": []}, "6.12.1",
+           sources=["include/net/dst.h", "include/net/other.h", "fs/ext4/inode.c", "net/ipv6/ip6_offload.c"])
     patches = tmp_path / "patches"
     patches.mkdir()
     (patches / "010-gro.patch").write_text(
@@ -180,6 +139,30 @@ def test_an_out_of_tree_build_names_its_sources_by_absolute_path(world, tmp_path
                        f"  {source}/include/net/dst.h \\\n  include/generated/autoconf.h \\\n\n")
     build = triage.Build(world["build"], "6.12")
     assert "net/core/gro.c" in build.sources and "include/net/dst.h" in build.headers
+    assert build.source == world["build"]  # the named tree is gone: the build directory stands in
+    (source / "net" / "core").mkdir(parents=True)
+    (source / "Kconfig").write_text("")
+    assert triage.Build(world["build"], "6.12").source == source
+
+
+def test_a_build_whose_sources_are_gone_is_refused(world):
+    (world["build"] / "Kconfig").unlink()
+    with pytest.raises(SystemExit, match="sources"):
+        triage.Build(world["build"], "6.12")
+
+
+def test_a_fix_whose_files_the_tree_lacks_is_checked_not_taken_for_uncompiled(world):
+    build = triage.Build(world["build"], "6.12")
+    assert triage.applicability({"fs/ext4/inode.c": "M"}, build)[:2] == ("not compiled", False)
+    assert triage.applicability({"crypto/renamed.c": "M"}, build)[:2] == ("absent from the tree: check", True)
+    assert triage.applicability({"fs/ext4/inode.c": "M", "fs/ext4/split.c": "M"}, build)[:2] \
+        == ("absent from the tree: check", True)
+    assert triage.applicability({"include/net/gone.h": "M"}, build)[:2] == ("absent from the tree: check", True)
+    assert triage.applicability({"fs/ext4/gone.c": "D"}, build)[:2] == ("not compiled", False)  # deleting it
+    record(world["vulns"], "CVE-2026-9", ["net/ipv4/renamed.c"], [("6.10", "7.0", "7" * 40)])
+    row = {row["cve"]: row for row in run(world)["missing"]}["CVE-2026-9"]
+    assert (row["verdict"], row["class"]) == ("absent from the tree: check", triage.REMOTE)
+    assert "absent" in triage.flags(row).split()
 
 
 def test_an_unfinished_build_is_refused(world):
@@ -258,6 +241,158 @@ def test_a_fix_a_patch_only_cites_is_still_missing(world):
         "(\"net: a fix\").\n\nFixes: 7c7c7c7c7c7c (\"net: a fix\")\n---\n")
     record(world["vulns"], "CVE-2026-9", ["net/ipv6/ip6_offload.c"], [("6.10", "7.0", "7c" * 20)], sha1=["7c" * 20])
     assert "CVE-2026-9" in {row["cve"] for row in run(world, build=False)["missing_all"]}
+
+
+def test_every_cve_a_stable_release_carries_is_listed_with_the_patches_carrying_its_fix(world):
+    for cid, pairs in {"CVE-2026-7": [("6.10", "7.0", "7" * 40)],                       # fixed elsewhere only
+                       "CVE-2026-8": [("6.10", "6.12.9", "8" * 40), ("6.10", "7.0", "8a" * 20)],  # fixed after
+                       "CVE-2026-9": [("6.10", "0", "0" * 40)]}.items():                 # fixed nowhere yet
+        record(world["vulns"], cid, ["net/ipv4/tcp_input.c"], pairs)
+    record(world["vulns"], "CVE-2026-6", ["net/core/gro.c"], [("6.10", "7.0", CARRIED_UPSTREAM)],
+           sha1=[CARRIED_UPSTREAM])
+    vulns = triage.Vulns(world["vulns"])
+    found = {cid: carried for cid, _, carried in
+             triage.affected(vulns, LINE, 2, triage.series_backports(world["patches"]))}
+    assert found == {"CVE-2026-6": {CARRIED_UPSTREAM[:12]: ["010-gro.patch"]},
+                     "CVE-2026-7": {}, "CVE-2026-8": {}, "CVE-2026-9": {}}
+    assert "CVE-2026-8" not in {cid for cid, _, _ in triage.affected(vulns, LINE, 9, {})}
+
+
+def test_a_build_read_with_an_images_modules_counts_no_other_modules_code(world, tmp_path):
+    kbuild(world["build"], {"net/kcm/kcmsock.o": ["include/net/kcm.h"], "net/ipv4/ip_tunnel.o": [],
+                            "net/ipv4/shared.o": []}, "6.12.1",
+           {"net/kcm/kcm.mod": ["net/kcm/kcmsock.o", "net/ipv4/shared.o"],
+            "net/ipv4/ip_tunnel.mod": ["net/ipv4/ip_tunnel.o", "net/ipv4/shared.o"]})
+    root = tmp_path / "root"
+    (root / "lib" / "modules" / "6.12.1").mkdir(parents=True)
+    (root / "lib" / "modules" / "6.12.1" / "ip_tunnel.ko").write_text("")
+    every = triage.Build(world["build"], "6.12")
+    assert {"net/kcm/kcmsock.c", "net/ipv4/ip_tunnel.c"} <= set(every.sources)
+    image = triage.Build(world["build"], "6.12", modules=root)
+    assert "net/kcm/kcmsock.c" not in image.sources and "include/net/kcm.h" not in image.headers
+    assert image.uninstalled == {"net/kcm/kcmsock.c": "kcm"}
+    assert {"net/ipv4/ip_tunnel.c", "net/core/gro.c"} <= set(image.sources)  # installed, built in
+    assert "net/ipv4/shared.c" in image.sources  # linked into an installed module as well
+    listing = tmp_path / "modules.txt"  # find /lib/modules/<release> -name '*.ko*'
+    listing.write_text("/lib/modules/6.12.1/ip_tunnel.ko\n")
+    assert triage.Build(world["build"], "6.12", modules=listing).uninstalled == {"net/kcm/kcmsock.c": "kcm"}
+
+
+@pytest.mark.parametrize("installed, refusal", [([], "no modules"), (["unrelated.ko"], "unrelated")])
+def test_modules_that_match_nothing_built_are_refused(world, tmp_path, installed, refusal):
+    kbuild(world["build"], {"net/kcm/kcmsock.o": []}, "6.12.1", {"net/kcm/kcm.mod": ["net/kcm/kcmsock.o"]})
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    for name in installed:
+        (modules / name).write_text("")
+    with pytest.raises(SystemExit, match=refusal):
+        triage.Build(world["build"], "6.12", modules=modules)
+
+
+@pytest.fixture
+def backports(world, tmp_path):
+    """An external module build (OpenWrt's backports): cfg80211 and compat,
+    their paths absolute, reading a header of their own and one of the
+    kernel's."""
+    tree = tmp_path / "backports-6.18.55"
+    kbuild(tree, {"net/wireless/core.o": [f"{tree}/include/net/cfg80211.h",
+                                         f"{world['build']}/include/linux/skbuff.h"],
+                  "compat/main.o": []},
+           modules={"net/wireless/cfg80211.mod": ["net/wireless/core.o"], "compat/compat.mod": ["compat/main.o"]},
+           sources=["include/net/cfg80211.h"], external=tree)
+    kbuild(world["build"], {"net/ipv4/ip_tunnel.o": []}, "6.12.1",
+           {"net/ipv4/ip_tunnel.mod": ["net/ipv4/ip_tunnel.o"]}, sources=["include/linux/skbuff.h"])
+    root = tmp_path / "root-wifi"
+    (root / "lib" / "modules" / "6.12.1").mkdir(parents=True)
+    for name in ("ip_tunnel.ko", "cfg80211.ko", "compat.ko", "cdx.ko"):
+        (root / "lib" / "modules" / "6.12.1" / name).write_text("")
+    return tree, root
+
+
+def test_code_an_external_module_build_compiled_is_told_apart(world, backports):
+    tree, _ = backports
+    build = triage.Build(world["build"], "6.12", trees=[tree])
+    assert build.elsewhere == {"net/wireless/core.c": tree.name, "include/net/cfg80211.h": tree.name,
+                               "compat/main.c": tree.name}
+    assert "net/wireless/core.c" not in build.sources
+    assert "include/linux/skbuff.h" in build.headers  # the kernel's own header, compiled into a module
+    with pytest.raises(SystemExit, match="no Kbuild"):
+        triage.Build(world["build"], "6.12", trees=[world["patches"]])
+
+
+def kernel_makefiles(world):
+    """The kernel's own Kbuild for cfg80211 and for the AMD CDX bus, whose
+    module shares its name with ASK's cdx."""
+    for directory, text in {
+            "net/wireless": "obj-$(CONFIG_CFG80211) += cfg80211.o\ncfg80211-y += core.o \\\n\tsysfs.o\n",
+            "drivers/cdx": "obj-$(CONFIG_CDX_BUS) += cdx.o controller/\n"}.items():
+        (world["build"] / directory).mkdir(parents=True, exist_ok=True)
+        (world["build"] / directory / "Makefile").write_text(text)
+
+
+def apk_database(root, release, packages):
+    """An image root's apk database: package: (origin, its module files)."""
+    database = root / "lib" / "apk" / "db" / "installed"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    database.write_text("".join(f"P:{name}\no:{origin}\nF:lib/modules/{release}\n"
+                                + "".join(f"R:{file}\n" for file in files) + "\n"
+                                for name, (origin, files) in packages.items()))
+
+
+def test_a_module_the_kernels_kbuild_defines_cannot_be_declared_out_of_tree(world, backports):
+    tree, root = backports
+    kernel_makefiles(world)
+    with pytest.raises(SystemExit, match=r"cfg80211.*net/wireless"):
+        triage.Build(world["build"], "6.12", modules=root, out_of_tree=["cdx", "cfg80211", "compat"])
+    with pytest.raises(SystemExit, match=r"cdx.*drivers/cdx"):
+        triage.Build(world["build"], "6.12", modules=root, trees=[tree], out_of_tree=["cdx"])
+    # ASK's feed packages cdx: its name is ASK's, not the CDX bus's.
+    apk_database(root, "6.12.1", {"kmod-ask-cdx": ("feeds/base/ask/ask-modules", ["cdx.ko"])})
+    build = triage.Build(world["build"], "6.12", modules=root, trees=[tree], out_of_tree=["cdx"])
+    assert build.overrides["cdx"][1] == ["drivers/cdx"] and "feeds/base/ask" in build.overrides["cdx"][0]
+    # Elsewhere, only a reason named for it lets it through.
+    apk_database(root, "6.12.1", {"kmod-cdx": ("feeds/vendor/cdx", ["cdx.ko"])})
+    with pytest.raises(SystemExit, match="cdx"):
+        triage.Build(world["build"], "6.12", modules=root, trees=[tree], out_of_tree=["cdx"])
+    build = triage.Build(world["build"], "6.12", modules=root, trees=[tree],
+                         overrides={"cdx": "a vendor's cdx, not the AMD CDX bus"})
+    assert build.overrides["cdx"] == ("a vendor's cdx, not the AMD CDX bus", ["drivers/cdx"])
+
+
+def test_a_flat_external_tree_needs_the_kernel_path_it_belongs_under(world, tmp_path):
+    tree = tmp_path / "mt76"
+    kbuild(tree, {"dma.o": [f"{tree}/mt76.h"]}, modules={"mt76.mod": ["dma.o"]}, sources=["mt76.h"], external=tree)
+    (world["build"] / "drivers").mkdir(exist_ok=True)
+    with pytest.raises(SystemExit, match=r"dma\.c.*=<kernel path>"):
+        triage.Build(world["build"], "6.12", trees=[tree])
+    build = triage.Build(world["build"], "6.12", trees=[f"{tree}=drivers/net/wireless/mediatek/mt76"])
+    assert build.elsewhere == {"drivers/net/wireless/mediatek/mt76/dma.c": "mt76",
+                               "drivers/net/wireless/mediatek/mt76/mt76.h": "mt76"}
+    with pytest.raises(SystemExit, match="nowhere"):
+        triage.Build(world["build"], "6.12", trees=[f"{tree}=nowhere/mt76"])
+
+
+def test_any_command_file_naming_a_source_counts_it_compiled(world):
+    directory = world["build"] / "arch" / "arm64" / "kernel"
+    directory.mkdir(parents=True)
+    (directory / ".vmlinux.lds.cmd").write_text(
+        "savedcmd_arch/arm64/kernel/vmlinux.lds := gcc -E\n\n"
+        "source_arch/arm64/kernel/vmlinux.lds := arch/arm64/kernel/vmlinux.lds.S\n\n"
+        "deps_arch/arm64/kernel/vmlinux.lds := \\\n  include/asm-generic/vmlinux.lds.h \\\n\n")
+    (directory / ".Image.cmd").write_text("savedcmd_arch/arm64/kernel/Image := objcopy\n")
+    build = triage.Build(world["build"], "6.12")
+    assert "arch/arm64/kernel/vmlinux.lds.S" in build.sources
+    assert "include/asm-generic/vmlinux.lds.h" in build.headers
+
+
+def test_every_installed_module_is_built_in_a_given_tree_or_declared(world, backports):
+    tree, root = backports
+    with pytest.raises(SystemExit, match="cdx, cfg80211, compat"):
+        triage.Build(world["build"], "6.12", modules=root)
+    with pytest.raises(SystemExit, match=r"built in none of the trees given: cdx\b"):
+        triage.Build(world["build"], "6.12", modules=root, trees=[tree])
+    build = triage.Build(world["build"], "6.12", modules=root, trees=[tree], out_of_tree=["cdx"])
+    assert build.elsewhere["net/wireless/core.c"] == tree.name
 
 
 def test_missing_fixes_shown_are_compiled_network_ones(world):

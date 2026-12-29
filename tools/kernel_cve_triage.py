@@ -11,7 +11,11 @@ nothing. This sorts a line's stable range FROM..TO by the kernel CNA's records:
               .dyad pairs; with each CVE's first fixed version per branch
   applicable  with BUILD (a built kernel tree, its .o and .*.o.cmd files): a
               fix touching a .c file the build compiled; a header-only fix
-              that compiled code includes is flagged "header-only: check"
+              that compiled code includes is flagged "header-only: check";
+              a fix naming a file BUILD's tree lacks (a record names the
+              mainline fix's paths, renamed or split since the line's
+              release) is flagged "absent from the tree: check", not taken
+              for uncompiled
   class       network: candidate remote, adjacent or local-config, or other,
               by the fixed files' paths (PATH_CLASSES): a first pass that a
               person confirms from each CVE's description and fix
@@ -39,9 +43,14 @@ shallow clone updated on every run with history back to FROM's tag; CISA's KEV
 feed; and per run <line>-<TO>/ with the full TSV and JSON. Downloaded data is
 parsed, never executed. The stable commits come from the kernel-series work
 repository (tools/kernel_series.py), tags fetched into it as needed.
+
+tools/kernel_vex.py reuses the records, the build filter and the series'
+backports: affected() lists every CVE whose records put one stable release
+in its affected range, and the VEX states a verdict for each.
 """
 
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -404,19 +413,22 @@ def order_batch(name):
     return order(name[1:] if name.startswith("v") else name)
 
 
-def update_vulns(path, since):
-    """vulns.git, shallow, with its history back to `since`."""
-    stamp = since.strftime("%Y-%m-%d")
+def update_vulns(path, since=None):
+    """vulns.git, shallow: with its history back to `since`; without a date,
+    a new clone holds the last commit only and an update keeps the history
+    the checkout has (a fetch without a depth moves no shallow boundary)."""
+    depth = [f"--shallow-since={since:%Y-%m-%d}"] if since else []
+    reach = f"history since {since:%Y-%m-%d}" if since else "current records"
     if not (path / ".git").exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"cloning {VULNS_URL} (history since {stamp})")
+        print(f"cloning {VULNS_URL} ({reach})")
         result = subprocess.run(["git", "clone", "-q", "--single-branch", "--no-tags",
-                                 f"--shallow-since={stamp}", VULNS_URL, str(path)], check=False)
+                                 *(depth or ["--depth=1"]), VULNS_URL, str(path)], check=False)
         if result.returncode:
             raise SystemExit(f"cloning {VULNS_URL} failed; nothing to triage against")
         return
-    print(f"updating {path} (history since {stamp})")
-    git(path, "fetch", "-q", "--no-tags", f"--shallow-since={stamp}", VULNS_URL, "HEAD")
+    print(f"updating {path} ({reach})")
+    git(path, "fetch", "-q", "--no-tags", *depth, VULNS_URL, "HEAD")
     git(path, "reset", "-q", "--hard", "FETCH_HEAD")
 
 
@@ -522,11 +534,142 @@ def tag_date(repo, tag):
 
 # What a build compiled -------------------------------------------------------
 
-class Build:
-    """What a built kernel tree compiled, from its Kbuild .*.o.cmd files: the
-    sources, and every file (header or #included .c) their objects read."""
+MODULE_FILE = re.compile(r"\.(?:ko(?:\.(?:gz|xz|zst))?|mod)$")
+SOURCE_LINE = re.compile(r"^source_\S+\s*:=\s*(\S+)", re.M)
+DEPS_LINE = re.compile(r"^deps_\S+\s*:=\s*\\?\n((?:.*\\\n)*.*)", re.M)
 
-    def __init__(self, path, line):
+
+def module_name(name):
+    """A module's name from its file (.ko, compressed or not, or Kbuild's
+    .mod), a dash read as an underscore as modprobe reads it."""
+    return MODULE_FILE.sub("", os.path.basename(name)).replace("-", "_")
+
+
+def dependencies(text):
+    """The files a .o.cmd's deps_ line says its object read."""
+    match = DEPS_LINE.search(text)
+    return [token for token in (match.group(1).replace("\\\n", " ").split() if match else ())
+            if not token.startswith("$(") and not token.endswith(")")]
+
+
+def kbuild_files(path, modules):
+    """A Kbuild tree's command files, as (target, text): every object's, and
+    any other naming a source it was made from (a linker script's .lds.S);
+    and with `modules` its module lists, {module: the objects its .mod
+    names}."""
+    entries, found = [], {}
+    for directory, subdirs, names in os.walk(path):
+        subdirs[:] = [name for name in subdirs if name != ".git"]
+        relative = os.path.relpath(directory, path)
+        relative = "" if relative == "." else relative + "/"
+        for name in names:
+            if (relative + name).startswith(HOST_OBJECTS):
+                continue
+            if name.startswith(".") and name.endswith(".cmd"):
+                text = read(os.path.join(directory, name))
+                if name.endswith(".o.cmd") or SOURCE_LINE.search(text):
+                    entries.append((relative + name[1:-4], text))
+            elif modules and name.endswith(".mod") and not name.startswith("."):
+                found[module_name(name)] = read(os.path.join(directory, name)).split()
+    return entries, found
+
+
+OBJ_LINE = re.compile(r"^[ \t]*obj-[^\s:+?=]*[ \t]*[:+?]?=(.*)$", re.M)
+
+
+def kbuild_modules(source):
+    """Every object the kernel's own Kbuild files list (obj-... += name.o),
+    by module name: the directories listing it."""
+    defined = {}
+    for directory, subdirs, names in os.walk(source):
+        relative = os.path.relpath(directory, source)
+        subdirs[:] = [name for name in subdirs if name != ".git"
+                      and not (name if relative == "." else f"{relative}/{name}").startswith(
+                          ("scripts", "tools", "Documentation", "samples", "usr"))]
+        for name in names:
+            if name in ("Makefile", "Kbuild"):
+                text = read(os.path.join(directory, name)).replace("\\\n", " ")
+                for match in OBJ_LINE.finditer(text):
+                    for token in match.group(1).split():
+                        if token.endswith(".o"):
+                            defined.setdefault(module_name(token[:-2]), set()).add(os.path.normpath(relative))
+    return {name: sorted(dirs) for name, dirs in defined.items()}
+
+
+def apk_origins(modules, release):
+    """The module files an image root's apk database records, by module
+    name: the origin of the package installing each ({} without one)."""
+    database = Path(modules) / "lib" / "apk" / "db" / "installed"
+    origins, origin, folder = {}, "", ""
+    for line in read(database).splitlines() if database.is_file() else ():
+        if line.startswith("P:"):
+            origin, folder = "", ""
+        elif line.startswith("o:"):
+            origin = line[2:].strip()
+        elif line.startswith("F:"):
+            folder = line[2:].strip()
+        elif line.startswith("R:") and folder.startswith(f"lib/modules/{release}") and MODULE_FILE.search(line):
+            origins[module_name(line[2:].strip())] = origin
+    return origins
+
+
+def installed_modules(path, release):
+    """The modules an image installs: from its root (lib/modules/<release>
+    in it), a module directory, or a file of module paths or names, one per
+    line (`find /lib/modules/<release> -name '*.ko*'` on the system). They
+    must be the ones the system the SBOM describes installs; lsmod will not
+    do, as it lists only the modules loaded."""
+    path = Path(path)
+    if path.is_dir():
+        base = path
+        if (path / "lib" / "modules").is_dir():
+            base = path / "lib" / "modules" / release
+            if not base.is_dir():
+                raise SystemExit(f"MODULES={path}: no lib/modules/{release}, the BUILD kernel's")
+        names = [module_name(file.name) for file in base.rglob("*") if MODULE_FILE.search(file.name)
+                 and not file.name.endswith(".mod")]
+    elif path.is_file():
+        names = [module_name(line.split()[0]) for line in read(path).splitlines() if line.strip()]
+    else:
+        raise SystemExit(f"MODULES={path}: no such file or directory")
+    found = {name for name in names if name}
+    if not found:
+        raise SystemExit(f"MODULES={path}: no modules in it")
+    return found
+
+
+class Build:
+    """What a built kernel tree compiled, from its Kbuild .*.cmd files: the
+    sources, and every file (header or #included .c) their targets read.
+    Only what a command file names counts: code a build reads otherwise (a
+    firmware blob, a host program under scripts/) never counts as compiled.
+    `source` is the tree the sources were compiled from; it must still hold
+    them, so a file the tree lacks is told from one it does not compile.
+
+    `trees` are external module builds (M=, such as OpenWrt's backports),
+    each "DIR" or "DIR=<kernel path>": what they compile is kernel code from
+    outside the kernel tree, so `elsewhere` maps each file of theirs a target
+    read (source or header of their own) to the tree's name, under the
+    kernel path given. A tree laid out as the kernel is (backports) needs
+    none; one with none of its sources under a top-level directory of the
+    kernel's tree (mt76, flat) is refused without one, as its paths would
+    match no kernel path. The kernel's headers their objects read count as
+    read.
+
+    With `modules` (what installed_modules reads), the objects of a module
+    the image does not install count as not compiled: Kbuild's <module>.mod
+    files name each module's objects, an object in none is built in, and
+    one an installed module lists too stays. Every installed module must be
+    built in the kernel tree or a given tree, or be declared in `out_of_tree`
+    (modules that hold no upstream kernel code), or the build is refused.
+    A declared name the kernel's own Kbuild lists an object of (cfg80211,
+    built from backports) is refused too, unless the image root's apk
+    database says ASK's feed installs it (cdx, beside the AMD CDX bus's) or
+    `overrides` gives the reason it is another module; `self.overrides`
+    keeps each such reason with the directories listing the name.
+    `uninstalled` maps each kernel source left out to its module."""
+
+    def __init__(self, path, line, modules=None, trees=(), out_of_tree=(), overrides=None):
         self.path = Path(path)
         if not self.path.is_dir():
             raise SystemExit(f"BUILD={path}: no such directory")
@@ -537,48 +680,153 @@ class Build:
         if not self.release.startswith(line + "."):
             raise SystemExit(f"BUILD={path} is a {self.release or 'unknown'} kernel, not {line}")
         self.kasan = "CONFIG_KASAN=y" in read(self.path / ".config").splitlines()
-        self.sources, self.headers = {}, {}
-        entries = []
-        for directory, subdirs, names in os.walk(self.path):
-            subdirs[:] = [name for name in subdirs if name != ".git"]
-            relative = os.path.relpath(directory, self.path)
-            relative = "" if relative == "." else relative + "/"
-            for name in names:
-                if name.startswith(".") and name.endswith(".o.cmd"):
-                    obj = relative + name[1:-4]
-                    if not obj.startswith(HOST_OBJECTS):
-                        entries.append((obj, read(os.path.join(directory, name))))
-        prefixes = self.prefixes(entries)
+        self.sources, self.headers, self.uninstalled, self.elsewhere = {}, {}, {}, {}
+        entries, mods = kbuild_files(self.path, modules is not None)
+        roots = self.roots(entries)
+        prefixes = self.prefixes(self.path, roots)
+        # The sources as the build compiled them: the tree an out-of-tree
+        # build names most, else (an in-tree build) the build directory.
+        self.source = next((Path(root) for root, _ in roots.most_common() if os.path.isdir(root)), self.path)
+        if not (self.source / "Kconfig").is_file():
+            raise SystemExit(f"BUILD={path}: its sources are not at {self.source} (no Kconfig there), so a file "
+                             "the tree lacks could not be told from one it does not compile")
+        top = {entry.name for entry in self.source.iterdir() if entry.is_dir()}
+        external = []
+        for given in map(str, trees):
+            location, _, place = given.partition("=")
+            tree, place = Path(location), os.path.normpath(place) if place else ""
+            if not tree.is_dir():
+                raise SystemExit(f"--tree {tree}: no such directory")
+            found, tree_mods = kbuild_files(tree, modules is not None)
+            if not found:
+                raise SystemExit(f"--tree {tree}: no Kbuild .*.o.cmd files, not a module build")
+            tree_prefixes = self.prefixes(tree, self.roots(found))
+            own = []
+            for _, text in found:
+                source = SOURCE_LINE.search(text)
+                name = self.within(source.group(1), tree_prefixes) if source else None
+                if name:
+                    own.append(name)
+            own.sort()
+            if place and place.split("/")[0] not in top:
+                raise SystemExit(f"--tree {given}: {place} is under no top-level directory of the kernel's tree")
+            if not place and own and not any(name.split("/")[0] in top for name in own):
+                raise SystemExit(f"--tree {tree}: none of its sources ({', '.join(own[:4])}) is under a top-level "
+                                 "directory of the kernel's tree, so their paths would match no kernel path: give "
+                                 f"the one they belong under, --tree {tree}=<kernel path>")
+            external.append((tree, found, tree_mods, tree_prefixes, place))
+        overrides = {module_name(name): reason for name, reason in (overrides or {}).items()}
+        declared = {module_name(name) for name in out_of_tree} | set(overrides)
+        self.overrides = {}
+        if declared:
+            defined = kbuild_modules(self.source)
+            origins = apk_origins(modules, self.release) if modules is not None else {}
+            refused = []
+            for name in sorted(declared & set(defined)):
+                origin = origins.get(name, "")
+                if name in overrides:
+                    self.overrides[name] = (overrides[name], defined[name])
+                elif origin.startswith("feeds/base/ask/"):
+                    self.overrides[name] = (f"its package comes from ASK's feed ({origin})", defined[name])
+                else:
+                    refused.append(f"{name} ({', '.join(f'{directory}/Makefile' for directory in defined[name])})")
+            if refused:
+                raise SystemExit(f"--out-of-tree {', '.join(refused)}: the kernel's own Kbuild lists an object of "
+                                 "that name, so the module may be upstream code built outside BUILD. Pass the tree "
+                                 "that built it (--tree), or, where it is another module of the same name, "
+                                 "--out-of-tree-override <name>=<why>")
+        if modules is not None:
+            installed = installed_modules(modules, self.release)
+            built = set(mods).union(*(tree_mods for _, _, tree_mods, _, _ in external))
+            unbuilt = sorted(installed - built - declared)
+            if unbuilt:
+                raise SystemExit(f"{len(unbuilt)} installed modules were built in none of the trees given: "
+                                 f"{', '.join(unbuilt)}. Pass the external build of each (--tree), or declare "
+                                 "those that hold no upstream kernel code (--out-of-tree)")
+            entries = self.installed_only(entries, mods, installed, prefixes, record=True)
+            external = [(tree, self.installed_only(found, tree_mods, installed, tree_prefixes), tree_mods,
+                         tree_prefixes, place) for tree, found, tree_mods, tree_prefixes, place in external]
         for obj, text in entries:
-            source = re.search(r"^source_\S+\s*:=\s*(\S+)", text, re.M)
+            source = SOURCE_LINE.search(text)
             if source:
                 self.sources.setdefault(self.normal(source.group(1), prefixes), []).append(obj)
-            deps = re.search(r"^deps_\S+\s*:=\s*\\?\n((?:.*\\\n)*.*)", text, re.M)
-            for token in (deps.group(1).replace("\\\n", " ").split() if deps else ()):
-                if not token.startswith("$(") and not token.endswith(")"):
-                    name = self.normal(token, prefixes)
-                    self.headers[name] = self.headers.get(name, 0) + 1
+            for token in dependencies(text):
+                name = self.normal(token, prefixes)
+                self.headers[name] = self.headers.get(name, 0) + 1
         if not self.sources:
             raise SystemExit(f"BUILD={path}: no Kbuild .*.o.cmd files")
+        for tree, found, _, tree_prefixes, place in external:
+            for obj, text in found:
+                source = SOURCE_LINE.search(text)
+                for token, compiled in ([(source.group(1), True)] if source else []) \
+                        + [(token, False) for token in dependencies(text)]:
+                    own = self.within(token, tree_prefixes)
+                    if own is not None or (compiled and not token.startswith("/")):
+                        own = own or os.path.normpath(token)
+                        self.elsewhere[os.path.normpath(f"{place}/{own}") if place else own] = tree.name
+                        continue
+                    # A relative path an external build read is the kernel
+                    # build's, as make -C <kernel> M=<tree> runs from there.
+                    name = self.within(token, prefixes) or (None if token.startswith("/") else os.path.normpath(token))
+                    if name and compiled:
+                        self.sources.setdefault(name, []).append(f"{tree.name}:{obj}")
+                    elif name:
+                        self.headers[name] = self.headers.get(name, 0) + 1
         self.dirs = {os.path.dirname(name) for name in self.sources}
+        self.uninstalled = {name: module for name, module in self.uninstalled.items() if name not in self.sources}
 
-    def prefixes(self, entries):
-        """Where the build found its sources: the build directory, and for an
-        out-of-tree build the absolute source tree its .cmd files name."""
-        found = {os.path.realpath(self.path) + "/", str(self.path).rstrip("/") + "/"}
+    def present(self, name):
+        """Whether the kernel's source tree holds a file."""
+        return (self.source / name).exists()
+
+    def installed_only(self, entries, mods, installed, prefixes, record=False):
+        """The entries less the objects of modules not installed, an object
+        an installed module also lists kept."""
+        keep = {self.normal(obj, prefixes) for name, objects in mods.items() if name in installed for obj in objects}
+        owner = {self.normal(obj, prefixes): name for name, objects in mods.items() if name not in installed
+                 for obj in objects}
+        kept = []
+        for obj, text in entries:
+            if obj in owner and obj not in keep:
+                source = SOURCE_LINE.search(text)
+                if record and source:
+                    self.uninstalled[self.normal(source.group(1), prefixes)] = owner[obj]
+            else:
+                kept.append((obj, text))
+        return kept
+
+    @staticmethod
+    def roots(entries):
+        """The absolute source trees an out-of-tree build's .cmd files name,
+        each with the count of sources it holds."""
+        found = collections.Counter()
         for obj, text in entries:
             source = re.search(r"^source_\S+\s*:=\s*(/\S+)", text, re.M)
             if source:
                 tail = os.path.join(os.path.dirname(obj), os.path.basename(source.group(1)))
                 if source.group(1).endswith("/" + tail):
-                    found.add(source.group(1)[:-len(tail)])
+                    found[source.group(1)[:-len(tail)]] += 1
+        return found
+
+    @staticmethod
+    def prefixes(base, roots):
+        """Where a build found its sources: its directory, and for an
+        out-of-tree build the source trees its .cmd files name."""
+        found = {os.path.realpath(base) + "/", str(base).rstrip("/") + "/", *roots}
         return sorted(found, key=len, reverse=True)
 
     @staticmethod
-    def normal(name, prefixes):
+    def within(name, prefixes):
         for prefix in prefixes:
             if name.startswith(prefix):
                 return os.path.normpath(name[len(prefix):])
+        return None
+
+    @classmethod
+    def normal(cls, name, prefixes):
+        inside = cls.within(name, prefixes)
+        if inside is not None:
+            return inside
         return name if name.startswith("/") else os.path.normpath(name)
 
 
@@ -602,12 +850,21 @@ def applicability(files, build):
     hits = [name for name in code if files[name] == "A" and os.path.dirname(name) in build.dirs]
     if hits:
         return "compiled (new file in a compiled directory)", True, hits
+    # A record names the mainline fix's files: one the tree lacks may have
+    # been renamed or split since the tree's release, its code compiled under
+    # another name, so it is checked rather than taken for uncompiled. A
+    # file a commit modifies ("M") must exist; one it deletes need not.
+    absent = [name for name in code + headers if files[name] == "M" and not build.present(name)]
     if code:
+        if absent:
+            return "absent from the tree: check", True, absent
         return "not compiled", False, code
     hits = [name for name in headers if name in build.headers]
     if hits:
         return f"header-only: check (included by {max(build.headers[h] for h in hits)} objects)", True, hits
     if headers:
+        if absent:
+            return "absent from the tree: check", True, absent
         return "header-only: not included", False, headers
     return "no code", False, []
 
@@ -673,6 +930,28 @@ def entry(cid, rec, files, build, kev, ask_files, overlay):
             "sdk_overlay": [name for name in files if in_overlay(name, overlay)]}
 
 
+def standing(rec, line, number):
+    """Where a record puts the line's stable release `number`: "affected"
+    (a vulnerable version in that release's tree, no fixed version in it),
+    "fixed" (with the fixed versions in its tree) or "unreached" (with the
+    vulnerable versions: none in its tree)."""
+    pairs = rec["dyad"]
+    if not any(reaches(pair[0], line, number) for pair in pairs):
+        return "unreached", sorted({pair[0] for pair in pairs}, key=order)
+    fixed = sorted({pair[2] for pair in pairs if pair[2] != "0" and reaches(pair[2], line, number)}, key=order)
+    return ("fixed", fixed) if fixed else ("affected", [])
+
+
+def affected(vulns, line, number, carried):
+    """Each CVE whose records put the line's stable release `number` in its
+    affected range, as (id, record, {upstream fix: the series patches
+    carrying it}); the missing fixes are those fixed somewhere, and a VEX
+    states one verdict for each."""
+    for cid, rec in sorted(vulns.records.items()):
+        if standing(rec, line, number)[0] == "affected":
+            yield cid, rec, {sha[:12]: sorted(carried[sha[:12]]) for sha in rec["fixes"] if sha[:12] in carried}
+
+
 def triage(commits, vulns, kev, build, line, number, ask_files, overlay, carried, published):
     """The range's CVEs, the line's missing fixes, the commits without a CVE
     yet, and the verdict they make."""
@@ -698,16 +977,14 @@ def triage(commits, vulns, kev, build, line, number, ask_files, overlay, carried
         mapped.append(row)
 
     missing, carried_rows = [], []
-    for cid, rec in sorted(vulns.records.items()):
+    for cid, rec, carrying in affected(vulns, line, number, carried):
         fixes = [pair[2] for pair in rec["dyad"] if pair[2] != "0"]
-        if not fixes or not any(reaches(pair[0], line, number) for pair in rec["dyad"]):
-            continue
-        if any(reaches(fixed, line, number) for fixed in fixes):
+        if not fixes:
             continue
         row = entry(cid, rec, {name: "M" for name in rec["files"]}, build, kev, ask_files, overlay)
         row["later"] = sorted((fixed for fixed in fixes if (version(fixed) or ((),))[0] == line), key=order)
         row["new"] = None if published is None else cid in published
-        patches = sorted({name for sha in rec["fixes"] for name in carried.get(sha[:12], ())})
+        patches = sorted({name for names in carrying.values() for name in names})
         if patches:
             row["carried_by"] = patches
             carried_rows.append(row)
@@ -773,6 +1050,8 @@ def flags(row):
         out.append("SDK")
     if row["verdict"].startswith("header-only"):
         out.append("header-only")
+    if row["verdict"].startswith("absent"):
+        out.append("absent")
     if row.get("new") is True:
         out.append("new")
     return " ".join(out) or "-"
@@ -799,6 +1078,10 @@ def report(result, context):
     mapped, missing, pending = result["mapped"], result["missing"], result["pending"]
     applicable = [row for row in mapped if row["applicable"]]
     header_only = [row for row in applicable if row["verdict"].startswith("header-only")]
+    absent = [row for row in applicable if row["verdict"].startswith("absent")]
+    missing_absent = [row for row in missing if row["verdict"].startswith("absent")]
+    checks = ([f"{len(header_only)} header-only: check"] if header_only else []) \
+        + ([f"{len(absent)} naming files the tree lacks: check"] if absent else [])
     remote = [row for row in applicable if row["class"] == REMOTE]
     kev = result["drivers"].get("KEV", [])
     with_cve = sum(1 for commit in result["commits"] if commit["cves"])
@@ -816,13 +1099,13 @@ def report(result, context):
     out += ["funnel",
             f"  commits            {len(result['commits'])} non-merge, {with_cve} mapped to a CVE",
             f"  mapped CVEs        {len(mapped)}",
-            f"  applicable         {len(applicable)}"
-            + (f" ({len(header_only)} header-only: check)" if header_only else ""),
+            f"  applicable         {len(applicable)}" + (f" ({'; '.join(checks)})" if checks else ""),
             f"  candidate remote   {len(remote)}",
             f"  KEV                {len(kev)}",
             f"  missing fixes      {len(missing)}" + (" applicable network" if build else "")
             + (f" ({new} published since {context['from']})" if context["published"] else
                f" (vulns.git history does not reach back to {context['from']}: all count as new)")
+            + (f", {len(missing_absent)} naming files the tree lacks: check" if missing_absent else "")
             + (f"; {len(result['carried'])} more carried by the series" if result["carried"] else "")]
     proposed = sum(1 for row in pending if row["proposed"])
     out.append(f"  no CVE yet         {len(pending)} commits touch {'compiled code' if build else 'code'}"
@@ -897,11 +1180,11 @@ def since_last(out, result):
             (f"new candidate-remote missing fixes {', '.join(added)}" if added else "no new candidate-remote missing fix"))
 
 
-def resolve_build(line, given):
+def resolve_build(line, given, modules=None, trees=(), out_of_tree=(), overrides=None):
     """BUILD as given, else the line's Yocto build; none for a line whose
     production kernel is built elsewhere (PRODUCTION_BUILD)."""
     if given:
-        return Build(given, line)
+        return Build(given, line, modules, trees, out_of_tree, overrides)
     if line in PRODUCTION_BUILD:
         return None
     found = sorted(kernel_line.tmpdir(line).glob(YOCTO_BUILD))
@@ -909,7 +1192,7 @@ def resolve_build(line, given):
         return None
     if len(found) > 1:
         raise SystemExit(f"several {line} Yocto builds, pass BUILD: {', '.join(map(str, found))}")
-    return Build(found[0], line)
+    return Build(found[0], line, modules, trees, out_of_tree, overrides)
 
 
 def main(argv=None):

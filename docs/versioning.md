@@ -157,7 +157,8 @@ tree already has changes nothing.
 
    `tools/kernel_cve_triage.py` maps each commit from the line's pin (or
    `FROM`) to `TO` onto the kernel CNA's records (`vulns.git`), keeps the CVEs
-   whose fix touches a `.c` file `BUILD` compiled, classes them by the fixed
+   whose fix touches a `.c` file `BUILD` compiled (and, to check, those naming
+   a file `BUILD`'s tree lacks, renamed or split since), classes them by the fixed
    files' paths, and lists the missing fixes: CVEs whose records say `TO` is
    affected, fixed on another branch only. `BUILD` is the production build:
    OpenWrt's kernel tree for 6.12; for 6.18 it defaults to the Yocto build, a
