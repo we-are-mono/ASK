@@ -23,12 +23,16 @@ def lines(root=ROOT):
                   for path in (Path(root) / RECIPES).glob("linux-ask_*.bb"))
 
 
+def listed(text):
+    """The lines a RELEASED_LINES text names, one per line, comments and
+    blank lines aside."""
+    return [entry for entry in (raw.split("#", 1)[0].strip() for raw in text.splitlines()) if entry]
+
+
 def released(root=ROOT):
     """The lines a release tag from this checkout is released for:
     RELEASED_LINES, one per line, each one the checkout builds."""
-    names = [entry for entry in (raw.split("#", 1)[0].strip()
-                                 for raw in (Path(root) / "RELEASED_LINES").read_text().splitlines())
-             if entry]
+    names = listed((Path(root) / "RELEASED_LINES").read_text())
     if unknown := sorted(set(names) - set(lines(root))):
         raise ValueError(f"RELEASED_LINES names {', '.join(unknown)}, which this checkout "
                          f"has no kernel recipe for ({', '.join(lines(root))})")

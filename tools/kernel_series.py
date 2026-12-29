@@ -57,6 +57,11 @@ def assignment(text, name):
     return match.group(1)
 
 
+def series(recipe):
+    """The patches a line's recipe applies, in its SRC_URI order."""
+    return re.findall(r"^\s*file://(\d{3}-[^\s]+\.patch)", recipe, re.M)
+
+
 class Line:
     """What a line's recipe says, and where its SDK copy is."""
 
@@ -72,7 +77,7 @@ class Line:
         self.overlay = block.group(1).replace("\\", " ").split()
         for extra in re.findall(r'^NXP_SDK_PATHS\s*\+=\s*"([^"]*)"', recipe, re.M):
             self.overlay += extra.split()
-        self.order = re.findall(r"^\s*file://(\d{3}-[^\s]+\.patch)", recipe, re.M)
+        self.order = series(recipe)
         self.dir = ROOT / "patches" / "kernel" / line
         self.base = f"base-{line}"
         self.series = f"series-{line}"
