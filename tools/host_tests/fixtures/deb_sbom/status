@@ -1,0 +1,238 @@
+Package: libc6
+Status: install ok installed
+Priority: optional
+Section: libs
+Installed-Size: 12817
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: arm64
+Multi-Arch: same
+Source: glibc
+Version: 2.41-12
+Description: GNU C Library: Shared libraries
+Homepage: https://www.gnu.org/software/libc/libc.html
+
+Package: libc6
+Status: install ok installed
+Priority: optional
+Section: libs
+Installed-Size: 10432
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: armhf
+Multi-Arch: same
+Source: glibc
+Version: 2.41-12
+Description: GNU C Library: Shared libraries
+
+Package: libssl3t64
+Status: install ok installed
+Priority: optional
+Section: libs
+Maintainer: Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>
+Architecture: arm64
+Source: openssl
+Version: 3.5.4-1~deb13u1
+Description: Secure Sockets Layer toolkit - shared libraries
+
+Package: acpid
+Status: install ok installed
+Priority: optional
+Section: admin
+Maintainer: Daemon Maintainers <daemons@example.org>
+Architecture: arm64
+Version: 1:2.0.34-1+b1
+Description: Advanced Configuration and Power Interface event daemon
+
+Package: libcurl4t64
+Status: install ok installed
+Priority: optional
+Section: libs
+Maintainer: Debian Curl Maintainers <team+curl@tracker.debian.org>
+Architecture: arm64
+Source: curl (8.14.1-2)
+Version: 8.14.1-2+b1
+Description: easy-to-use client-side URL transfer library (OpenSSL flavour)
+
+Package: chrony
+Status: install ok installed
+Priority: optional
+Section: net
+Maintainer: Time Keepers <time@example.org>
+Architecture: arm64
+Version: 4.6.1-3+deb13u1
+Description: Versatile implementation of the Network Time Protocol
+
+Package: tzdata
+Status: install ok unpacked
+Priority: required
+Section: localization
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: all
+Version: 2025b-4+deb13u1
+Description: time zone and daylight-saving time data
+
+Package: nano
+Status: deinstall ok config-files
+Priority: important
+Section: editors
+Maintainer: Editor Maintainers <editors@example.org>
+Architecture: arm64
+Version: 8.4-1
+Description: small, friendly text editor inspired by Pico
+
+Package: armbian-firmware
+Status: install ok installed
+Priority: optional
+Section: kernel
+Maintainer: Armbian Linux <info@armbian.com>
+Architecture: all
+Version: 27.02.0-trunk
+Description: Linux firmware
+Armbian-Original-Hash: SA0000-B0000-R0000
+
+Package: base-files
+Essential: yes
+Status: install ok installed
+Priority: required
+Section: admin
+Maintainer: Distribution Builder <builder@example.com>
+Architecture: arm64
+Version: 27.02.0-trunk-13.8+deb13u8-trixie
+Description: Debian base system miscellaneous files
+Armbian-Original-Hash: 0000
+
+Package: armbian-config
+Status: install ok installed
+Priority: optional
+Section: default
+Maintainer: Configurator Maintainers <config@example.com>
+Architecture: all
+Version: 26.8.0-trunk.426.1204.052044
+Description: Configuration utility
+
+Package: linux-image-current-ls1046a-ask
+Status: install ok installed
+Priority: optional
+Section: kernel
+Maintainer: Distribution Builder <builder@example.com>
+Architecture: arm64
+Source: linux-6.12.120
+Version: 27.02.0-trunk
+Provides: linux-image
+Description: Linux current kernel image 6.12.120-current-ls1046a-ask
+Armbian-Kernel-Version: 6.12.120
+Armbian-Kernel-Version-Family: 6.12.120-current-ls1046a-ask
+Armbian-Original-Hash: 0000
+
+Package: linux-headers-current-ls1046a-ask
+Status: install ok installed
+Priority: optional
+Section: devel
+Maintainer: Distribution Builder <builder@example.com>
+Architecture: arm64
+Version: 27.02.0-trunk
+Description: Linux kernel headers for 6.12.120-current-ls1046a-ask
+Armbian-Original-Hash: 0000
+
+Package: linux-libc-dev
+Status: install ok installed
+Priority: optional
+Section: devel
+Maintainer: Debian Kernel Team <debian-kernel@lists.debian.org>
+Architecture: arm64
+Source: linux
+Version: 6.12.57-1
+Description: Linux support headers for userspace development
+
+Package: gateway-dk-ask
+Status: install ok installed
+Priority: optional
+Section: net
+Maintainer: Distribution Builder <builder@example.com>
+Architecture: arm64
+Version: 6.12.120-current-ls1046a-ask+20261204
+Description: ASK offload modules and daemon
+
+Package: strongswan-libcharon
+Status: install ok installed
+Priority: optional
+Section: net
+Maintainer: strongSwan Maintainers <pkg-swan-devel@lists.alioth.debian.org>
+Architecture: arm64
+Source: strongswan
+Version: 6.0.7-1+vyos0
+Description: strongSwan charon library
+
+Package: radvd
+Status: install ok installed
+Priority: optional
+Section: default
+Maintainer: VyOS Package Maintainers <maintainers@example.net>
+Architecture: arm64
+Version: 2.20
+Description: Router Advertisement Daemon
+
+Package: vyos-1x
+Status: install ok installed
+Priority: optional
+Section: contrib/net
+Maintainer: Router Maintainers <maintainers@example.net>
+Architecture: arm64
+Source: vyos-1x (999.0)
+Version: 999.0-15520-gdcc7f48de
+Description: VyOS configuration scripts and data
+
+Package: accel-ppp-ng
+Status: install ok installed
+Priority: optional
+Section: devel
+Maintainer: Router Maintainers <maintainers@example.net>
+Architecture: arm64
+Version: 1.13.0+mono1
+Description: PPtP/L2TP/PPPoE/SSTP server for Linux
+
+Package: frr
+Status: install ok installed
+Priority: optional
+Section: net
+Maintainer: Routing Developers <routing@example.org>
+Architecture: arm64
+Version: 10.7.1-0
+Description: FRRouting suite of internet protocols, upstream's own packaging
+
+Package: frr-pythontools
+Status: install ok installed
+Priority: optional
+Section: net
+Maintainer: Routing Developers <routing@example.org>
+Architecture: all
+Source: frr
+Version: 10.7.1-0
+Description: FRRouting suite, Python tools
+
+Package: vpp
+Status: install ok installed
+Priority: optional
+Section: net
+Maintainer: Packet Processing Team <vpp@example.org>
+Architecture: arm64
+Version: 25.10.0-65~vyos20261019.e54b8584d
+Description: a packet engine a derivative builds from its upstream's packaging
+
+Package: vendor-tool
+Status: install ok installed
+Priority: optional
+Section: utils
+Maintainer: Example Vendor <packages@example.com>
+Architecture: arm64
+Version: 2.3.1
+Description: a package from a vendor's own repository
+
+Package: local-tool
+Status: install ok installed
+Priority: optional
+Section: utils
+Maintainer: Someone <someone@example.com>
+Architecture: arm64
+Version: 1.0-1
+Description: a package no list names and no field places
+

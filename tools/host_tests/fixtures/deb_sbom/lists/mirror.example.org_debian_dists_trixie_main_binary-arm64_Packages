@@ -1,0 +1,41 @@
+Package: acpid
+Version: 1:2.0.34-1+b1
+Installed-Size: 140
+Maintainer: Daemon Maintainers <daemons@example.org>
+Architecture: arm64
+Description: Advanced Configuration and Power Interface event daemon
+Section: admin
+Priority: optional
+Filename: pool/main/a/acpid/acpid_2.0.34-1+b1_arm64.deb
+
+Package: libc6
+Source: glibc
+Version: 2.41-12
+Installed-Size: 12817
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: arm64
+Multi-Arch: same
+Description: GNU C Library: Shared libraries
+Section: libs
+Priority: optional
+Filename: pool/main/g/glibc/libc6_2.41-12_arm64.deb
+
+Package: libssl3t64
+Source: openssl
+Version: 3.5.1-1
+Architecture: arm64
+Maintainer: Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>
+Description: Secure Sockets Layer toolkit - shared libraries
+Filename: pool/main/o/openssl/libssl3t64_3.5.1-1_arm64.deb
+
+Package: tzdata
+Version: 2025b-4+deb13u1
+Installed-Size: 1393
+Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>
+Architecture: all
+Multi-Arch: foreign
+Description: time zone and daylight-saving time data
+Section: localization
+Priority: required
+Filename: pool/main/t/tzdata/tzdata_2025b-4+deb13u1_all.deb
+

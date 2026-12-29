@@ -1,0 +1,6 @@
+PRETTY_NAME="Example 27.02.0 trixie"
+NAME="Debian GNU/Linux"
+VERSION_ID="13"
+VERSION="13 (trixie)"
+VERSION_CODENAME=trixie
+ID=debian

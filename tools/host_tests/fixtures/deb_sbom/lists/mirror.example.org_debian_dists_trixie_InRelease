@@ -1,0 +1,16 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: Debian
+Label: Debian
+Suite: stable
+Version: 13.8
+Codename: trixie
+Architectures: all amd64 arm64 armel armhf i386 ppc64el riscv64 s390x
+Components: main contrib non-free-firmware non-free
+Description: Debian 13.8 Released 15 November 2026
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEc0000000000000000000000000000000000000000000000000
+=AAAA
+-----END PGP SIGNATURE-----

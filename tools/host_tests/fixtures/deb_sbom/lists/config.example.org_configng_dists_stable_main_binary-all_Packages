@@ -1,0 +1,7 @@
+Package: armbian-config
+Version: 26.8.0-trunk.426.1204.052044
+Architecture: all
+Maintainer: Configurator Maintainers <config@example.com>
+Description: Configuration utility
+Filename: pool/main/a/armbian-config/armbian-config_26.8.0-trunk.426.1204.052044_all.deb
+

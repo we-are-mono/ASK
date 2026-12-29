@@ -1,0 +1,13 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: armbian.example/configurator
+Label: armbian.example/configurator
+Codename: stable
+Architectures: all arm64
+Components: main
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEE0000000000000000000000000000000000000000000000000
+=AAAA
+-----END PGP SIGNATURE-----

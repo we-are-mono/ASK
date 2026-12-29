@@ -1,0 +1,15 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+Origin: Debian
+Label: Debian-Security
+Suite: stable-security
+Version: 13
+Codename: trixie-security
+Components: updates/main updates/contrib updates/non-free updates/non-free-firmware
+Description: Debian 13 - Security Updates
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCAAdFiEE0000000000000000000000000000000000000000000000000
+=AAAA
+-----END PGP SIGNATURE-----

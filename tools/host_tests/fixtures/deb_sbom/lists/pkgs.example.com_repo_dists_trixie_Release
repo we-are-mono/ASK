@@ -1,0 +1,6 @@
+Origin: Example Vendor
+Label: Example Vendor
+Suite: trixie
+Codename: trixie
+Architectures: arm64
+Components: main

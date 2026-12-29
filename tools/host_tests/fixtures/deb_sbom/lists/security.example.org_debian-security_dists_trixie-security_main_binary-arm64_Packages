@@ -1,0 +1,8 @@
+Package: libssl3t64
+Source: openssl
+Version: 3.5.4-1~deb13u1
+Architecture: arm64
+Maintainer: Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>
+Description: Secure Sockets Layer toolkit - shared libraries
+Filename: pool/updates/main/o/openssl/libssl3t64_3.5.4-1~deb13u1_arm64.deb
+

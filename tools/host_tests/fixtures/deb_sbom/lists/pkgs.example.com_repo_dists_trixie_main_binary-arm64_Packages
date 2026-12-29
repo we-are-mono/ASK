@@ -1,0 +1,7 @@
+Package: vendor-tool
+Version: 2.3.1
+Architecture: arm64
+Maintainer: Example Vendor <packages@example.com>
+Description: a package from a vendor's own repository
+Filename: pool/main/v/vendor-tool/vendor-tool_2.3.1_arm64.deb
+
