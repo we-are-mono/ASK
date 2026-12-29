@@ -265,6 +265,159 @@ def test_the_kernel_component_is_the_one_carrying_the_kernels_cpe():
         vex.kernel_component({"components": [{"name": "curl", "version": "8.23.0"}]})
 
 
+def kernel(version, name="linux"):
+    return {"type": "operating-system", "name": name, "version": version, "bom-ref": f"{name}@{version}",
+            "cpe": f"cpe:2.3:o:linux:linux_kernel:{version}:*:*:*:*:*:*:*"}
+
+
+def test_each_lines_kernel_is_picked_from_an_sbom_holding_several():
+    bom = {"components": [kernel("6.12.121"), kernel("6.18.67")]}
+    assert vex.kernel_component(bom, "6.12")["bom-ref"] == "linux@6.12.121"
+    assert vex.kernel_component(bom, "6.18")["bom-ref"] == "linux@6.18.67"
+    with pytest.raises(SystemExit, match="no 6.1 kernel component"):
+        vex.kernel_component(bom, "6.1")
+    with pytest.raises(SystemExit, match="several"):
+        vex.kernel_component(bom)
+
+
+def test_a_kernel_package_versioned_otherwise_is_known_by_its_cpes_version():
+    # A Debian-family image's kernel package carries its distribution's
+    # version; the kernel's is its CPE's.
+    package = dict(kernel("6.12.120"), name="linux-image-current-board", version="27.02.0-trunk",
+                   **{"bom-ref": "linux-image-current-board@27.02.0-trunk"})
+    bom = {"components": [package, {"name": "linux-headers-current-board", "version": "27.02.0-trunk",
+                                    "bom-ref": "linux-headers-current-board@27.02.0-trunk"}]}
+    assert vex.kernel_component(bom, "6.12") is package
+    assert vex.kernel_version(package) == "6.12.120"
+    assert vex.kernel_version(KERNEL) == "6.12.120"
+
+
+def sbom_with(world, *components):
+    bom = json.loads(world["sbom"].read_text())
+    bom["components"] = list(components)
+    path = world["tmp"] / "with.cdx.json"
+    path.write_text(json.dumps(bom))
+    return path
+
+
+def test_the_tool_states_its_lines_kernel_among_several(world, monkeypatch):
+    sbom = sbom_with(world, kernel("6.12.120"), kernel("6.18.67"))
+    code, out = run(world, monkeypatch, "--sbom", str(sbom))
+    doc = json.loads(out.read_text())
+    assert code == 0 and {entry["affects"][0]["ref"] for entry in doc["vulnerabilities"]} == {"linux@6.12.120"}
+    assert doc["components"][0]["version"] == "6.12.120"
+
+
+def test_the_tool_states_a_kernel_package_by_its_cpes_version(world, monkeypatch):
+    package = dict(kernel("6.12.120"), name="linux-image-current-board", version="27.02.0-trunk",
+                   **{"bom-ref": "linux-image-current-board@27.02.0-trunk"})
+    code, out = run(world, monkeypatch, "--sbom", str(sbom_with(world, package)))
+    doc = json.loads(out.read_text())
+    assert {entry["affects"][0]["ref"] for entry in doc["vulnerabilities"]} \
+        == {"linux-image-current-board@27.02.0-trunk"}
+    with pytest.raises(SystemExit, match="6.12.119"):
+        run(world, monkeypatch, "--sbom", str(sbom_with(world, package)), "--version", "6.12.119")
+
+
+def test_a_trackers_findings_on_the_sboms_other_kernel_are_not_this_ones(world, monkeypatch, capsys, tmp_path):
+    # dtrack.py findings lists both kernels of a release SBOM under one name.
+    sbom = sbom_with(world, kernel("6.12.120"), kernel("6.18.67"))
+    listing = tmp_path / "linux.findings.tsv"
+    listing.write_text("component\tversion\tvulnerability\tsource\tseverity\tstate\tsuppressed\n"
+                       "linux\t6.12.120\tCVE-2026-15\tNVD\tHIGH\tNOT_SET\tfalse\n"
+                       "linux\t6.18.67\tCVE-2026-16\tNVD\tHIGH\tNOT_SET\tfalse\n")
+    code, out = run(world, monkeypatch, "--sbom", str(sbom), "--findings", str(listing))
+    found = analyses(json.loads(out.read_text()))
+    assert found["CVE-2026-15"]["state"] == "resolved" and "CVE-2026-16" not in found
+    assert "1 findings listed" in capsys.readouterr().out
+
+
+def test_a_kernel_among_several_of_one_line_is_named_by_its_bom_ref():
+    bom = {"components": [kernel("6.12.120"), kernel("6.12.121")]}
+    with pytest.raises(SystemExit, match="several"):
+        vex.kernel_component(bom, "6.12")
+    assert vex.kernel_component(bom, "6.12", ref="linux@6.12.121")["version"] == "6.12.121"
+    with pytest.raises(SystemExit, match="linux@6.12.9"):
+        vex.kernel_component(bom, "6.12", ref="linux@6.12.9")
+
+
+def test_a_debian_kernel_package_needs_the_modules_its_image_installs(world, monkeypatch, tmp_path):
+    package = dict(kernel("6.12.120"), name="linux-image-current-board", version="27.02.0-trunk",
+                   purl="pkg:deb/mono/linux-image-current-board@27.02.0-trunk?arch=arm64&distro=trixie",
+                   **{"bom-ref": "linux-image-current-board@27.02.0-trunk"})
+    sbom = sbom_with(world, package)
+    with pytest.raises(SystemExit, match="--modules"):
+        run(world, monkeypatch, "--sbom", str(sbom))
+    listing = tmp_path / "board.modules.txt"
+    listing.write_text("/lib/modules/6.12.120/kernel/net/ipv4/ip_tunnel.ko\n")
+    assert run(world, monkeypatch, "--sbom", str(sbom), "--modules", str(listing))[0] == 0
+
+
+@pytest.fixture
+def consumer(world):
+    """Another consumer's build of the line, a stable release before:
+    it compiles ext4, which the first build holds and does not compile."""
+    other = world["tmp"] / "consumer-build"
+    kbuild(other, {"fs/ext4/inode.o": [], "net/core/gro.o": []}, "6.12.119",
+           sources=["fs/ext4/inode.h", "fs/ext4/super.c"])
+    return other
+
+
+def test_code_any_build_given_compiles_counts_as_compiled(world, consumer, monkeypatch):
+    code, out = run(world, monkeypatch, "--sbom", str(world["sbom"]), "--modules", str(world["root"]))
+    assert analyses(json.loads(out.read_text()))["CVE-2026-11"]["state"] == "not_affected"
+    code, out = run(world, monkeypatch, "--sbom", str(world["sbom"]), "--modules", str(world["root"]),
+                    "--build", str(consumer))
+    found = analyses(json.loads(out.read_text()))["CVE-2026-11"]
+    assert found["state"] == "in_triage" and "fs/ext4/inode.c" in found["detail"] and "6.12.119" in found["detail"]
+    # The first build is the one the version and the series are judged by.
+    assert analyses(json.loads(out.read_text()))["CVE-2026-12"]["state"] == "resolved"
+
+
+def test_a_build_of_another_line_cannot_join(world, monkeypatch, tmp_path):
+    other = tmp_path / "other-line"
+    kbuild(other, {"fs/ext4/inode.o": []}, "6.18.67")
+    with pytest.raises(SystemExit, match="not 6.12"):
+        run(world, monkeypatch, "--sbom", str(world["sbom"]), "--modules", str(world["root"]), "--build", str(other))
+
+
+def release_sbom(world):
+    """An ASK release's SBOM (sbom_ask.py): its kernel, no image of its own."""
+    bom = json.loads(world["sbom"].read_text())
+    bom["metadata"] = {"component": {"type": "application", "name": "ask", "version": "1.7.5", "bom-ref": "ask@1.7.5"},
+                       "tools": [{"vendor": "ASK", "name": "sbom_ask.py"}]}
+    bom["components"] = [kernel("6.12.120")]
+    path = world["tmp"] / "ask.cdx.json"
+    path.write_text(json.dumps(bom))
+    return path
+
+
+def kernel_alone_sbom(world, monkeypatch):
+    """The kernel-only SBOM kernel_vex.py writes beside a VEX run without
+    one, as the ask-kernel-<line> project's upload carries it."""
+    _, out = run(world, monkeypatch, "--version", "6.12.120")
+    return out.parent / "kernel.bom.cdx.json"
+
+
+@pytest.mark.parametrize("scope", ["release", "kernel alone", "kernel alone's SBOM"])
+def test_a_kernel_no_one_image_holds_is_not_affected_only_with_every_consumer_build(world, monkeypatch, scope):
+    extra = {"release": lambda: ("--sbom", str(release_sbom(world))),
+             "kernel alone": lambda: ("--version", "6.12.120"),
+             "kernel alone's SBOM": lambda: ("--sbom", str(kernel_alone_sbom(world, monkeypatch)))}[scope]()
+    code, out = run(world, monkeypatch, *extra)
+    found = analyses(json.loads(out.read_text()))
+    assert found["CVE-2026-11"]["state"] == "in_triage" and "--consumer-builds-complete" in found["CVE-2026-11"]["detail"]
+    assert not [cid for cid, entry in found.items() if entry["state"] == "not_affected"
+                and entry["detail"].startswith(("None of", "The fix changes only headers"))]
+    code, out = run(world, monkeypatch, *extra, "--consumer-builds-complete")
+    assert analyses(json.loads(out.read_text()))["CVE-2026-11"]["state"] == "not_affected"
+
+
+def test_an_images_own_build_states_not_affected_as_before(world, monkeypatch):
+    code, out = run(world, monkeypatch, "--sbom", str(world["sbom"]), "--modules", str(world["root"]))
+    assert analyses(json.loads(out.read_text()))["CVE-2026-11"]["state"] == "not_affected"
+
+
 def run(world, monkeypatch, *extra):
     monkeypatch.setattr(triage, "line_series", lambda line: ((), world["patches"]))
     out = world["tmp"] / "out" / "kernel.vex.cdx.json"

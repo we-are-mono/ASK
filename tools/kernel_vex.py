@@ -22,6 +22,16 @@ resolved or not_affected, so either is claimed only on a positive basis:
   in_triage      anything else, the detail naming the compiled files that
                  make it applicable and the triage's first-pass path class
 
+BUILD may be several: each consumer compiles a line with its own
+configuration, none a superset of another, and code any of them compiles
+counts as compiled. The first is the build the version and the series are
+judged by; the others may be other stable releases of the line. A
+not_affected verdict from what they compiled holds only for the systems
+they are of: for an image's SBOM, its own build; for an ASK release's SBOM
+(sbom_ask.py) or a kernel alone (no SBOM, or the kernel-only one this
+writes, given back), every consumer's, which only --consumer-builds-complete
+claims. Without it such a verdict is in_triage, the detail saying why.
+
 A record names the mainline fix's files. One the tree lacks may have been
 renamed or split since the line's release, its code compiled under another
 name: the CVE is judged by the files of the line's own backports of the fix,
@@ -43,7 +53,8 @@ not the AMD CDX bus's drivers/cdx) or an override gives the reason it is
 another module; the reason goes into the detail of each statement on that
 directory. An SBOM listing kmod-* packages needs MODULES, and an image
 root's apk database lacking one of them is refused: the two must describe
-the same system.
+the same system. So does a Debian kernel package's (sbom_deb.py writes its
+image's module list beside the SBOM).
 
 Never code_not_reachable: the path classes are a first pass a person
 confirms, not a reachability proof. Never exploitable: a person decides it.
@@ -70,7 +81,13 @@ Each statement affects the SBOM's kernel component by its bom-ref, and the
 document carries that component's identity: Dependency-Track resolves an
 affects ref against the VEX's own components, then matches the project's
 components by identity (purl, CPE, or name and version). The source is the
-NVD, whose CPE ranges a tracker matches the kernel against.
+NVD, whose CPE ranges a tracker matches the kernel against. The kernel
+component is the one carrying the kernel's CPE at a version of the line: an
+ASK release's SBOM (sbom_ask.py) holds one per released line. Its kernel
+version is its CPE's, as a Debian-family image's kernel package
+(sbom_deb.py) carries its distribution's version; FINDINGS in `dtrack.py
+findings` form counts only that component's rows at its version, the
+release SBOM's kernels sharing one name.
 
 VERSION defaults to the SBOM kernel's, else to BUILD's; BUILD's release and
 the SBOM must agree with it. Without an SBOM a kernel-only one is written
@@ -97,27 +114,86 @@ from ask_orch import kernel_line  # noqa: E402
 # What identifies a component to Dependency-Track's VEX import, besides the
 # bom-ref the statements point at.
 IDENTITY = ("bom-ref", "type", "group", "name", "version", "purl", "cpe", "swid")
+# The mark compiled() puts on a not_affected verdict that rests on what the
+# builds given compiled, for document() to keep or withhold.
+BUILDS = "_from_builds"
 SHOWN = 6
 NVD = "https://nvd.nist.gov/vuln/detail/"
 
 
-def kernel_component(bom):
-    """The SBOM's kernel: the component carrying the kernel's CPE (`kernel`
-    among several, as in an SBOM sbom_openwrt.py did not write)."""
+def kernel_version(component):
+    """A kernel component's kernel version: its CPE's, which a Debian-family
+    image's kernel package carries beside the package's own version, else
+    the component's."""
+    fields = sbom_openwrt.cpe_fields(component.get("cpe"))
+    if fields and fields[3] not in ("", "*", "-"):
+        return fields[3]
+    return component.get("version")
+
+
+def on_line(version, line):
+    return isinstance(version, str) and (version == line or version.startswith(line + "."))
+
+
+def kernel_component(bom, line=None, ref=None):
+    """The SBOM's kernel: the component carrying the kernel's CPE, at a
+    version of `line` when given (an ASK release's SBOM holds one kernel per
+    line), the one whose bom-ref is `ref` when given (several kernels of one
+    line), `kernel` among several (as in an SBOM sbom_openwrt.py did not
+    write)."""
     components = [item for item in (bom.get("components") or []) if isinstance(item, dict)] \
         if isinstance(bom, dict) else []
     carrying = [item for item in components
                 if (sbom_openwrt.cpe_fields(item.get("cpe")) or ())[:3] == sbom_openwrt.KERNEL]
+    if line:
+        carrying = [item for item in carrying if on_line(kernel_version(item), line)]
+    if ref:
+        named = [item for item in carrying if item.get("bom-ref") == ref]
+        if not named:
+            raise SystemExit(f"--kernel {ref}: no component carrying the kernel's CPE"
+                             + (f" at a {line} version" if line else "") + " has that bom-ref ("
+                             + (", ".join(str(item.get("bom-ref")) for item in carrying) or "none") + ")")
+        carrying = named
     if len(carrying) > 1:
         carrying = [item for item in carrying if item.get("name") == "kernel"]
     if len(carrying) != 1:
-        raise SystemExit("the SBOM has no kernel component: none carries the kernel's CPE "
-                         "(cpe:/o:linux:linux_kernel), or several do and none is `kernel`")
+        which = f"no {line} kernel component" if line else "no kernel component"
+        raise SystemExit(f"the SBOM has {which}: none carries the kernel's CPE (cpe:/o:linux:linux_kernel)"
+                         + (f" at a {line} version" if line else "") + ", or several do and none is `kernel`")
     kernel = carrying[0]
     if not kernel.get("bom-ref") or not kernel.get("version"):
         raise SystemExit(f"the SBOM's kernel component has no bom-ref or version for a VEX to point at "
                          f"({kernel.get('name')}); write the SBOM with tools/sbom_openwrt.py")
     return kernel
+
+
+def shared_sbom(bom):
+    """Whether an SBOM is of a kernel no one image's build describes, every
+    consumer building it with its own configuration: an ASK release's
+    (sbom_ask.py), or a kernel alone, the one this writes without an SBOM
+    (kernel_sbom), uploaded again with a later VEX."""
+    metadata = (bom or {}).get("metadata") or {}
+    tools = metadata.get("tools") if isinstance(metadata.get("tools"), list) else []
+    return any(isinstance(entry, dict) and entry.get("name") in ("sbom_ask.py", "kernel_vex.py") for entry in tools)
+
+
+def kernel_cpe(version):
+    """The kernel's CPE, in the 2.3 form the SBOMs ASK writes carry."""
+    return f"cpe:2.3:o:linux:linux_kernel:{version}:*:*:*:*:*:*:*"
+
+
+def listed_findings(text, kernel):
+    """The CVE ids a tracker's findings name for the kernel component: in
+    `dtrack.py findings` output, the rows of that component at its version
+    (an ASK release's SBOM holds one kernel per line, under one name); in
+    any other text, every id."""
+    rows = text.splitlines()
+    header = rows[0].split("\t") if rows else []
+    if header[:3] != ["component", "version", "vulnerability"]:
+        return set(re.findall(r"\bCVE-\d{4}-\d+\b", text))
+    return {fields[2] for fields in (row.split("\t") for row in rows[1:])
+            if len(fields) > 2 and (fields[0], fields[1]) == (kernel.get("name"), kernel.get("version"))
+            and re.fullmatch(r"CVE-\d{4}-\d+", fields[2])}
 
 
 def kernel_sbom(version):
@@ -368,8 +444,10 @@ def judged(rec, build, line, version, history):
 
 
 def compiled(files, verdict, applies, deciding, build, rec):
-    """A CVE's analysis from what BUILD compiled of files its tree holds."""
-    where = f"the {build.release} build"
+    """A CVE's analysis from what BUILD compiled of files its tree holds.
+    A not_affected verdict rests on the builds given being every one that
+    ships the code; document() keeps it only where they are (BUILDS)."""
+    where = build.described
     headers = [name for name in files if name.endswith(".h") and name in build.headers]
     if applies and verdict.startswith("header-only"):
         count = max(build.headers[name] for name in deciding)
@@ -392,7 +470,7 @@ def compiled(files, verdict, applies, deciding, build, rec):
         modules = sorted({f"{build.uninstalled[name]}.ko" for name in deciding if name in build.uninstalled})
         if modules:
             detail += f" Built only into modules the image does not install: {shown(modules)}."
-        return {"state": "not_affected", "justification": "code_not_present", "detail": detail}
+        return {"state": "not_affected", "justification": "code_not_present", "detail": detail, BUILDS: True}
     return {"state": "in_triage", "detail": "The record names no source file to check the build against "
                                             f"({shown(files) or 'none'}); check by hand."}
 
@@ -424,10 +502,21 @@ def outside(rec, build, version, release, number, history):
                       f"{history.hint() if history else ''}. Check by hand."}
 
 
-def document(vulns, build, line, version, patch_dir, kernel, sbom=None, listed=(), history=None):
+def withheld(analysis_, build):
+    """A not_affected verdict from what the builds compiled, as in_triage:
+    the builds given may not be every one that ships the code."""
+    return {"state": "in_triage",
+            "detail": analysis_["detail"] + f" Not stated not_affected: {build.described} may not be every consumer "
+                                            "build of the line, and code another compiles would be hidden; pass "
+                                            "each (--build) and --consumer-builds-complete to state it."}
+
+
+def document(vulns, build, line, version, patch_dir, kernel, sbom=None, listed=(), history=None, complete=True):
     """The VEX: one statement per CVE whose records put `version` of the
     line in its affected range, and per listed CVE they place outside it,
-    each affecting the kernel component."""
+    each affecting the kernel component. Not `complete`, the builds given
+    may not be every consumer's, so no not_affected verdict rests on what
+    they compiled."""
     release = tuple(int(part) for part in line.split("."))
     number = triage.stable_tag("v" + version, release)
     held, lacking = backports(build, patch_dir)
@@ -438,8 +527,10 @@ def document(vulns, build, line, version, patch_dir, kernel, sbom=None, listed=(
     for cid in set(listed) - set(found):
         if cid in vulns.records:
             found[cid] = outside(vulns.records[cid], build, version, release, number, history)
-    for cid, analysis_ in found.items():
+    for cid, analysis_ in list(found.items()):
         analysis_["detail"] += declared_note(vulns.records[cid]["files"], build)
+        if analysis_.pop(BUILDS, False) and not complete:
+            found[cid] = withheld(analysis_, build)
     statements = [{"id": cid, "source": {"name": "NVD", "url": NVD + cid}, "analysis": found[cid],
                    "affects": [{"ref": kernel["bom-ref"]}]} for cid in sorted(found)]
     metadata = {"timestamp": stamp(), "tools": [{"vendor": "ASK", "name": "kernel_vex.py"}]}
@@ -502,11 +593,20 @@ def main(argv=None):
     parser.add_argument("--line", help="kernel line (default: ASK_LINE, else the newest)")
     parser.add_argument("--version", help="the kernel version, <line>.<n> (default: the SBOM kernel's, "
                                           "else BUILD's)")
-    parser.add_argument("--build", help="the built kernel tree (default: the line's Yocto build, where "
-                                        "production is built here)")
+    parser.add_argument("--build", action="append", default=[],
+                        help="a built kernel tree (default: the line's Yocto build, where production is built "
+                             "here); repeatable: the first is the one the version and series are judged by, and "
+                             "code any of them compiles counts as compiled")
+    parser.add_argument("--consumer-builds-complete", action="store_true",
+                        help="the builds given are every consumer build of the line: state not_affected from what "
+                             "they compile for an SBOM no one image's build describes (an ASK release's, a kernel "
+                             "alone)")
+    parser.add_argument("--kernel", metavar="BOM-REF", help="the kernel component, where the SBOM holds several of "
+                                                            "the line")
     parser.add_argument("--modules", help="the modules the image installs: its root, a lib/modules/<release> "
                                           "directory or a list (find /lib/modules/<release> -name '*.ko*' on the "
-                                          "system); required with an SBOM listing kmod-* packages")
+                                          "system, or the .modules.txt sbom_deb.py writes); required with an SBOM "
+                                          "listing kmod-* packages or a Debian kernel package")
     parser.add_argument("--tree", action="append", default=[], metavar="DIR[=KERNEL-PATH]",
                         help="an external module build whose modules the image installs (OpenWrt's backports); "
                              "a tree not laid out as the kernel is (mt76) names the kernel path it belongs under; "
@@ -537,7 +637,16 @@ def main(argv=None):
             sbom = json.loads(Path(args.sbom).read_text())
         except (OSError, ValueError) as error:
             raise SystemExit(f"{args.sbom}: {error}")
-        kernel = kernel_component(sbom)
+        kernel = kernel_component(sbom, line, args.kernel)
+    if kernel and str(kernel.get("purl", "")).startswith("pkg:deb/") and not args.modules:
+        raise SystemExit(f"the SBOM's kernel is the Debian package {kernel['name']}: pass --modules, what the image "
+                         "installs (the .modules.txt sbom_deb.py writes beside the SBOM), so code built only into "
+                         "modules the image lacks, or outside the kernel tree, is told apart")
+    # A not_affected verdict from compiled code holds for the systems the
+    # builds given are of. An image's SBOM is of the system its build made;
+    # a release's or a kernel alone is of every consumer's build of the line.
+    shared = sbom is None or shared_sbom(sbom)
+    complete = args.consumer_builds_complete or not shared
     out_of_tree = [name for value in args.out_of_tree for name in re.split(r"[\s,]+", value) if name]
     overrides = {}
     for value in args.out_of_tree_override:
@@ -547,10 +656,10 @@ def main(argv=None):
         overrides[name.strip()] = reason.strip()
     build = build_tree(line, args.build, args.modules, args.tree, out_of_tree, overrides)
     built = (re.match(r"\d+\.\d+\.\d+", build.release) or [None])[0]
-    version = args.version or (kernel or {}).get("version") or built
+    version = args.version or (kernel_version(kernel) if kernel else None) or built
     triage.stable_tag("v" + version, tuple(int(part) for part in line.split(".")))
-    if kernel and kernel["version"] != version:
-        raise SystemExit(f"the SBOM's kernel is {kernel['version']}, not {version}")
+    if kernel and kernel_version(kernel) != version:
+        raise SystemExit(f"the SBOM's kernel is {kernel_version(kernel)}, not {version}")
     if built != version:
         raise SystemExit(f"BUILD={build.path} is a {build.release} kernel, not {version}")
     kmods = kernel_modules(sbom)
@@ -574,10 +683,11 @@ def main(argv=None):
         print(f"wrote {out.parent / 'kernel.bom.cdx.json'} (the kernel alone)")
     listed = set()
     if args.findings:
-        listed = set(re.findall(r"\bCVE-\d{4}-\d+\b", triage.read(args.findings)))
+        listed = listed_findings(triage.read(args.findings), kernel)
         if not listed:
-            raise SystemExit(f"--findings {args.findings}: no CVE ids in it")
-    doc = document(vulns, build, line, version, patch_dir, kernel, sbom, listed, History(args.work, args.cached))
+            raise SystemExit(f"--findings {args.findings}: no CVE ids in it for {kernel['bom-ref']}")
+    doc = document(vulns, build, line, version, patch_dir, kernel, sbom, listed, History(args.work, args.cached),
+                   complete=complete)
     out.write_text(json.dumps(doc, indent=1) + "\n")
     states = collections.Counter(entry["analysis"]["state"] for entry in doc["vulnerabilities"])
     release = tuple(int(part) for part in line.split("."))
@@ -586,12 +696,16 @@ def main(argv=None):
               and triage.standing(vulns.records[cid], release, number)[0] != "affected"]
     outside_tree = sum(1 for entry in doc["vulnerabilities"]
                        if entry["analysis"]["detail"].startswith("Built outside the kernel tree"))
-    print(f"kernel {version} ({build.release} build at {triage.shown_path(build.path)}"
+    held_back = sum(1 for entry in doc["vulnerabilities"] if "Not stated not_affected" in entry["analysis"]["detail"])
+    print(f"kernel {version} ({', '.join(f'{each.release} build at {triage.shown_path(each.path)}' for each in build.builds)}"
           + (f", {len(build.uninstalled)} sources only in modules the image lacks" if args.modules else "")
           + (f", {len(build.elsewhere)} files from {len(args.tree)} external builds" if args.tree else "")
           + f"): {len(doc['vulnerabilities'])} CVEs stated: "
           + ", ".join(f"{states[state]} {state}" for state in ("resolved", "not_affected", "in_triage"))
           + (f" ({outside_tree} built outside the kernel tree)" if outside_tree else ""))
+    if held_back:
+        print(f"  {held_back} not stated not_affected, but in_triage: an SBOM no one image's build describes, "
+              "and --consumer-builds-complete not given (pass every consumer build of the line with it)")
     if listed:
         print(f"  {len(listed)} findings listed: {len(beyond)} outside the affected range, stated from the "
               f"records; {sum(1 for cid in listed if cid not in vulns.records)} without a kernel CNA record, "
