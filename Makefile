@@ -51,7 +51,7 @@ endef
 
 .PHONY: setup ask-image stage-image deploy-agent-wan deploy-agents ask-test test test-host test-dut test-startup test-release release-status test-env help
 .PHONY: kernel-series-prepare kernel-series-regen kernel-series-check kernel-stable-review kernel-cve-triage
-.PHONY: sbom-openwrt kernel-vex dtrack-upload dtrack-summary dtrack-findings
+.PHONY: sbom-openwrt sbom-deb sbom-ask kernel-vex dtrack-upload dtrack-summary dtrack-findings
 
 # Install the host tools the kas build needs: kas itself, BitBake's host
 # dependencies, and the en_US.UTF-8 locale BitBake requires. Debian 13
@@ -170,14 +170,15 @@ kernel-stable-review:
 	python3 "$(CURDIR)/tools/kernel_series.py" stable-review --line $(LINE) --to $(TO)
 
 # LINE's stable range FROM (default: its pin)..TO against the kernel CNA's CVE records
-# and CISA's KEV catalogue, filtered by what BUILD compiled (tools/kernel_cve_triage.py;
+# and CISA's KEV catalogue, filtered by what BUILD compiled: every consumer build of the
+# line available, space-separated, code any of them compiles applying (tools/kernel_cve_triage.py;
 # data and results under meta-ask/build/kernel-cve). The script exits 10 for RELEASE NOW,
 # which make reports as "Error 10"; a scheduled job runs the script for that exit code.
 kernel-cve-triage:
 	$(check-line)
 	@test -n "$(TO)" || { echo "TO=<stable tag> is required" >&2; exit 1; }
 	python3 "$(CURDIR)/tools/kernel_cve_triage.py" --line $(LINE) --to $(TO) \
-	    $(if $(FROM),--from $(FROM)) $(if $(BUILD),--build $(BUILD))
+	    $(if $(FROM),--from $(FROM)) $(foreach build,$(BUILD),--build "$(build)")
 
 # CVE tracking in Dependency-Track (docs/cve-tracking.md). OPENWRT_DIR, ASK_DTRACK_URL and
 # ASK_DTRACK_API_KEY_FILE (or ASK_DTRACK_API_KEY) come from .ask-test.mk or the environment;
@@ -195,17 +196,40 @@ sbom-openwrt:
 	    $(if $(MANIFEST),--manifest "$(MANIFEST)") $(if $(INSTALLED),--installed "$(INSTALLED)") \
 	    --output "$(or $(OUT),$(SBOM_DIR)/$(or $(NAME),openwrt-gateway)-$(VERSION).cdx.json)"
 
+# A Debian-family image's SBOM from its dpkg database, each package's purl in the namespace of its
+# origin (tools/sbom_deb.py): INPUT is a dpkg status file, a root directory, a disk image (.img,
+# .img.xz) or a live-build ISO; NAME and VERSION name the image (armbian-gateway, vyos-gateway);
+# DISTRO the suite where INPUT's os-release names none; PARTITION the disk image's root partition
+# where several hold a dpkg status.
+sbom-deb:
+	@test -n "$(INPUT)" || { echo "INPUT=<dpkg status, root, disk image or ISO> is required" >&2; exit 1; }
+	@test -n "$(NAME)" || { echo "NAME=<the image's project, e.g. armbian-gateway> is required" >&2; exit 1; }
+	@test -n "$(VERSION)" || { echo "VERSION=<the image's release> is required" >&2; exit 1; }
+	python3 "$(CURDIR)/tools/sbom_deb.py" "$(INPUT)" --name "$(NAME)" --version "$(VERSION)" \
+	    $(if $(DISTRO),--distro "$(DISTRO)") $(if $(PARTITION),--partition "$(PARTITION)") \
+	    --output "$(or $(OUT),$(SBOM_DIR)/$(NAME)-$(VERSION).cdx.json)"
+
+# One ASK release's SBOM, read from the repository at TAG (a mono-<version> tag or any commit;
+# default HEAD) (tools/sbom_ask.py): a kernel per released line, its series as its pedigree, and
+# cdx, ask_flowtable and ask-flowtable; OUT defaults to $(SBOM_DIR)/ask-<version>.cdx.json.
+sbom-ask:
+	python3 "$(CURDIR)/tools/sbom_ask.py" $(if $(TAG),--rev "$(TAG)") $(if $(OUT),--output "$(OUT)")
+
 # LINE's kernel CVE verdicts as a CycloneDX VEX for SBOM's kernel component (tools/kernel_vex.py):
-# KERNEL is the kernel's version (default: the SBOM's), BUILD the kernel tree it was compiled
-# in, MODULES what the image installs (its root), TREES the external module builds it installs
-# modules from (OpenWrt's backports; DIR=<kernel path> for one not laid out as the kernel),
-# OUT_OF_TREE the installed modules that hold no upstream kernel code, OUT_OF_TREE_OVERRIDE one
-# NAME=<why> for such a module whose name the kernel's Kbuild also lists, FINDINGS the ids a
-# tracker reports for the kernel.
+# KERNEL is the kernel's version (default: the SBOM's), KERNEL_REF the kernel component's bom-ref
+# where the SBOM holds several of the line, BUILD the kernel tree it was compiled in (space-
+# separated, several: the first judges the version and series, code any compiles counts),
+# CONSUMER_BUILDS_COMPLETE=1 that BUILD is every consumer build (needed for not_affected on an
+# ASK release's SBOM or a kernel alone), MODULES what the image installs (its root, or the
+# .modules.txt sbom-deb writes), TREES the external module builds it installs modules from
+# (OpenWrt's backports; DIR=<kernel path> for one not laid out as the kernel), OUT_OF_TREE the
+# installed modules that hold no upstream kernel code, OUT_OF_TREE_OVERRIDE one NAME=<why> for
+# such a module whose name the kernel's Kbuild also lists, FINDINGS the ids a tracker reports.
 kernel-vex:
 	$(check-line)
 	python3 "$(CURDIR)/tools/kernel_vex.py" --line $(LINE) $(if $(KERNEL),--version "$(KERNEL)") \
-	    $(if $(BUILD),--build "$(BUILD)") $(if $(MODULES),--modules "$(MODULES)") \
+	    $(if $(KERNEL_REF),--kernel "$(KERNEL_REF)") $(foreach build,$(BUILD),--build "$(build)") \
+	    $(if $(CONSUMER_BUILDS_COMPLETE),--consumer-builds-complete) $(if $(MODULES),--modules "$(MODULES)") \
 	    $(foreach tree,$(TREES),--tree "$(tree)") $(if $(OUT_OF_TREE),--out-of-tree "$(OUT_OF_TREE)") \
 	    $(if $(OUT_OF_TREE_OVERRIDE),--out-of-tree-override "$(OUT_OF_TREE_OVERRIDE)") \
 	    $(if $(SBOM),--sbom "$(SBOM)") $(if $(FINDINGS),--findings "$(FINDINGS)") $(if $(OUT),--output "$(OUT)")
@@ -247,12 +271,15 @@ help:
 	@echo "make test-env      - install pinned runner dependencies without deploying agents"
 	@echo "make kernel-series-prepare|regen|check - LINE's patch series as a git branch and back"
 	@echo "make kernel-stable-review TO=<tag> - upstream commits a stable bump brings to files LINE patches"
-	@echo "make kernel-cve-triage TO=<tag> [FROM=<tag>] [BUILD=<kernel build dir>] - CVE triage of LINE's"
-	@echo "                     stable range: release now, batch or skip (BUILD defaults: --help of the script)"
+	@echo "make kernel-cve-triage TO=<tag> [FROM=<tag>] [BUILD=\"<build> ...\"] - CVE triage of LINE's stable"
+	@echo "                     range against every consumer build: release now, batch or skip (--help of the script)"
 	@echo "make sbom-openwrt VERSION=<release> [MANIFEST=|INSTALLED=<file>] - an OpenWrt image's SBOM, one CPE"
 	@echo "                     per product (OPENWRT_DIR from .ask-test.mk)"
-	@echo "make kernel-vex [KERNEL=<version>] [BUILD=<kernel build dir>] [MODULES=] [TREES=] [OUT_OF_TREE=] [SBOM=]"
-	@echo "                     [FINDINGS=] - LINE's kernel CVE verdicts as a CycloneDX VEX"
+	@echo "make sbom-deb INPUT=<status|root|image|ISO> NAME= VERSION= [DISTRO=] [PARTITION=] - a Debian-family"
+	@echo "                     image's SBOM (Armbian, VyOS), each package's purl in its origin's namespace"
+	@echo "make sbom-ask [TAG=<mono-version>] - an ASK release's SBOM: a kernel per released line, cdx, ask-flowtable"
+	@echo "make kernel-vex [KERNEL=<version>] [BUILD=\"<build> ...\"] [CONSUMER_BUILDS_COMPLETE=1] [MODULES=] [TREES=]"
+	@echo "                     [OUT_OF_TREE=] [SBOM=] [KERNEL_REF=] [FINDINGS=] - LINE's kernel CVE verdicts as a VEX"
 	@echo "make dtrack-upload PROJECT= VERSION= SBOM= [VEX=] - upload to Dependency-Track, wait, summarize"
 	@echo "make dtrack-summary|dtrack-findings PROJECT= VERSION= - read a Dependency-Track project back"
 	@echo "make ask-test      - alias for make test; ASK_* settings remain supported"
