@@ -1,0 +1,114 @@
+Source-Makefile: feeds/packages/net/curl/Makefile
+Package: curl
+Version: 8.23.0-r1
+Section: net
+Category: Network
+License: MIT
+CPE-ID: cpe:/a:haxx:libcurl
+Description: A client-side URL transfer utility
+@@
+
+Package: libcurl
+Version: 8.23.0-r1
+Section: libs
+Category: Libraries
+License: MIT
+CPE-ID: cpe:/a:haxx:libcurl
+ABI-Version: 4
+Description: A client-side URL transfer library
+@@
+
+Source-Makefile: package/utils/bzip2/Makefile
+Package: libbz2
+Version: 1.0.8-r1
+Section: libs
+Category: Libraries
+License: bzip2-1.0.8
+CPE-ID: cpe:/a:bzip:bzip2
+ABI-Version: 1.0
+Description: 	bzip2 is a freely available, patent free, high-quality
+	data compressor. This packages provides libbz2 library.
+@@
+
+Source-Makefile: package/utils/e2fsprogs/Makefile
+Package: libcomerr
+Version: 1.47.3-r1
+Section: libs
+Category: Libraries
+License: GPL-2.0
+CPE-ID: cpe:/a:e2fsprogs_project:e2fsprogs
+ABI-Version: 0
+Description:   This package contains libcom_err, the common error description library
+  bundled with e2fsprogs.
+@@
+
+Package: libext2fs
+Version: 1.47.3-r1
+Section: libs
+Category: Libraries
+License: GPL-2.0
+CPE-ID: cpe:/a:e2fsprogs_project:e2fsprogs
+ABI-Version: 2
+Description:  libext2fs is a library which can access ext2, ext3 and ext4 filesystems.
+@@
+
+Source-Makefile: package/libs/ncurses/Makefile
+Package: libncurses
+Version: 6.4-r3
+Section: libs
+Category: Libraries
+License: MIT
+CPE-ID: cpe:/a:gnu:ncurses
+ABI-Version: 6
+Description: Terminal handling library (Unicode)
+@@
+
+Source-Makefile: package/libs/openssl/Makefile
+Package: libopenssl
+Version: 3.5.9-r1
+Section: libs
+Category: Libraries
+License: Apache-2.0
+CPE-ID: cpe:/a:openssl:openssl
+ABI-Version: 3
+Description: The OpenSSL Project is a collaborative effort to develop a robust,
+commercial-grade, full-featured, and Open Source toolkit implementing the
+Transport Layer Security (TLS) protocol as well as a full-strength
+general-purpose cryptography library.
+Package: a description line, not a package
+This package contains the OpenSSL shared libraries, needed by other programs.
+@@
+
+Source-Makefile: feeds/packages/utils/lm-sensors/Makefile
+Package: libsensors
+Version: 3.6.2-r6
+Section: libs
+Category: Libraries
+License: GPL-2.0-or-later LGPL-2.1-or-later
+CPE-ID: cpe:/a:lm_sensors:lm_sensors
+ABI-Version: 5
+Description:  lm-sensors libraries
+@@
+
+Source-Makefile: package/libs/sqlite3/Makefile
+Package: libsqlite3
+Version: 3.53.1-r1
+Section: libs
+Category: Libraries
+License: blessing
+CPE-ID: cpe:/a:sqlite:sqlite
+ABI-Version: 0
+Description:  SQLite is a small C library that implements a self-contained, embeddable,
+ zero-configuration SQL database engine.
+@@
+
+Source-Makefile: package/network/utils/iptables/Makefile
+Package: libxtables
+Version: 1.8.10-r3
+Section: libs
+Category: Libraries
+License: GPL-2.0
+CPE-ID: cpe:/a:netfilter:iptables
+ABI-Version: 12
+Description: IPv4/IPv6 firewall - shared xtables library
+@@
