@@ -204,6 +204,10 @@ tree already has changes nothing.
    that window fails as if the code were broken.
 7. **Run the OpenWrt WERROR gate** (below), then tag (Versions and tags,
    above).
+8. **Track** the release: its image's SBOM and its kernel's VEX, the
+   triage's verdicts per CVE, go to Dependency-Track
+   (`docs/cve-tracking.md`), where findings the NVD reports between releases
+   show up against what the release ships.
 
 Consumers follow the release: OpenWrt's `LINUX_VERSION-6.12`
 (`target/linux/generic/kernel-6.12`) moves to the new pin with it, since the

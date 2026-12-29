@@ -19,3 +19,12 @@ ASK_WAN_INJECT_IF ?=
 # Board port roles, independent of the orchestrator setup.
 ASK_TARGET_LAN_IF ?= eth3
 ASK_TARGET_WAN_IF ?= eth4
+
+# CVE tracking (docs/cve-tracking.md). Dependency-Track's base URL, without
+# /api, e.g. https://dtrack.example.com:8080, and a file holding its API key
+# (mode 600), e.g. $(HOME)/.config/dtrack-api-key. CI sets ASK_DTRACK_API_KEY
+# in the environment instead of the file.
+ASK_DTRACK_URL ?=
+ASK_DTRACK_API_KEY_FILE ?=
+# The OpenWrt tree make sbom-openwrt reads.
+OPENWRT_DIR ?=

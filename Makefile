@@ -51,6 +51,7 @@ endef
 
 .PHONY: setup ask-image stage-image deploy-agent-wan deploy-agents ask-test test test-host test-dut test-startup test-release release-status test-env help
 .PHONY: kernel-series-prepare kernel-series-regen kernel-series-check kernel-stable-review kernel-cve-triage
+.PHONY: sbom-openwrt kernel-vex dtrack-upload dtrack-summary dtrack-findings
 
 # Install the host tools the kas build needs: kas itself, BitBake's host
 # dependencies, and the en_US.UTF-8 locale BitBake requires. Debian 13
@@ -178,6 +179,55 @@ kernel-cve-triage:
 	python3 "$(CURDIR)/tools/kernel_cve_triage.py" --line $(LINE) --to $(TO) \
 	    $(if $(FROM),--from $(FROM)) $(if $(BUILD),--build $(BUILD))
 
+# CVE tracking in Dependency-Track (docs/cve-tracking.md). OPENWRT_DIR, ASK_DTRACK_URL and
+# ASK_DTRACK_API_KEY_FILE (or ASK_DTRACK_API_KEY) come from .ask-test.mk or the environment;
+# the ASK_* ones reach the script through the export above.
+SBOM_DIR := $(CURDIR)/meta-ask/build/sbom
+
+# An OpenWrt image's SBOM, each product's CPE kept once (tools/sbom_openwrt.py): from the
+# tree's build manifest, MANIFEST=<file> or INSTALLED=<apk list --installed --manifest
+# --quiet output>; NAME (default openwrt-gateway) and VERSION name the image.
+sbom-openwrt:
+	@test -n "$(OPENWRT_DIR)" || { echo "OPENWRT_DIR=<OpenWrt tree> is required (.ask-test.mk)" >&2; exit 1; }
+	@test -n "$(VERSION)" || { echo "VERSION=<the image's release> is required" >&2; exit 1; }
+	python3 "$(CURDIR)/tools/sbom_openwrt.py" --openwrt "$(OPENWRT_DIR)" \
+	    --name "$(or $(NAME),openwrt-gateway)" --version "$(VERSION)" \
+	    $(if $(MANIFEST),--manifest "$(MANIFEST)") $(if $(INSTALLED),--installed "$(INSTALLED)") \
+	    --output "$(or $(OUT),$(SBOM_DIR)/$(or $(NAME),openwrt-gateway)-$(VERSION).cdx.json)"
+
+# LINE's kernel CVE verdicts as a CycloneDX VEX for SBOM's kernel component (tools/kernel_vex.py):
+# KERNEL is the kernel's version (default: the SBOM's), BUILD the kernel tree it was compiled
+# in, MODULES what the image installs (its root), TREES the external module builds it installs
+# modules from (OpenWrt's backports; DIR=<kernel path> for one not laid out as the kernel),
+# OUT_OF_TREE the installed modules that hold no upstream kernel code, OUT_OF_TREE_OVERRIDE one
+# NAME=<why> for such a module whose name the kernel's Kbuild also lists, FINDINGS the ids a
+# tracker reports for the kernel.
+kernel-vex:
+	$(check-line)
+	python3 "$(CURDIR)/tools/kernel_vex.py" --line $(LINE) $(if $(KERNEL),--version "$(KERNEL)") \
+	    $(if $(BUILD),--build "$(BUILD)") $(if $(MODULES),--modules "$(MODULES)") \
+	    $(foreach tree,$(TREES),--tree "$(tree)") $(if $(OUT_OF_TREE),--out-of-tree "$(OUT_OF_TREE)") \
+	    $(if $(OUT_OF_TREE_OVERRIDE),--out-of-tree-override "$(OUT_OF_TREE_OVERRIDE)") \
+	    $(if $(SBOM),--sbom "$(SBOM)") $(if $(FINDINGS),--findings "$(FINDINGS)") $(if $(OUT),--output "$(OUT)")
+
+# Upload SBOM and/or VEX to the Dependency-Track project PROJECT at VERSION, wait for each to
+# be processed, and summarize its findings (tools/dtrack.py); LATEST=1 marks the version latest.
+dtrack-upload:
+	@test -n "$(PROJECT)" || { echo "PROJECT=<product, e.g. openwrt-gateway> is required" >&2; exit 1; }
+	@test -n "$(VERSION)" || { echo "VERSION=<release> is required" >&2; exit 1; }
+	@test -n "$(SBOM)$(VEX)" || { echo "SBOM=<file> and/or VEX=<file> is required" >&2; exit 1; }
+	python3 "$(CURDIR)/tools/dtrack.py" upload --project "$(PROJECT)" --version "$(VERSION)" \
+	    $(if $(SBOM),--sbom "$(SBOM)") $(if $(VEX),--vex "$(VEX)") $(if $(LATEST),--latest)
+
+# A Dependency-Track project's findings per component and analysis state, and its metrics; or
+# each finding as a row, COMPONENT's alone if given, into OUT (FINDINGS= of kernel-vex).
+dtrack-summary dtrack-findings:
+	@test -n "$(PROJECT)" || { echo "PROJECT=<product, e.g. openwrt-gateway> is required" >&2; exit 1; }
+	@test -n "$(VERSION)" || { echo "VERSION=<release> is required" >&2; exit 1; }
+	@test "$@" = dtrack-summary || test -n "$(OUT)" || { echo "OUT=<file> is required" >&2; exit 1; }
+	python3 "$(CURDIR)/tools/dtrack.py" $(@:dtrack-%=%) --project "$(PROJECT)" --version "$(VERSION)" \
+	    $(if $(filter dtrack-findings,$@),$(if $(COMPONENT),--component "$(COMPONENT)") > "$(OUT)")
+
 # ============================================================================
 #  Help
 # ============================================================================
@@ -199,4 +249,10 @@ help:
 	@echo "make kernel-stable-review TO=<tag> - upstream commits a stable bump brings to files LINE patches"
 	@echo "make kernel-cve-triage TO=<tag> [FROM=<tag>] [BUILD=<kernel build dir>] - CVE triage of LINE's"
 	@echo "                     stable range: release now, batch or skip (BUILD defaults: --help of the script)"
+	@echo "make sbom-openwrt VERSION=<release> [MANIFEST=|INSTALLED=<file>] - an OpenWrt image's SBOM, one CPE"
+	@echo "                     per product (OPENWRT_DIR from .ask-test.mk)"
+	@echo "make kernel-vex [KERNEL=<version>] [BUILD=<kernel build dir>] [MODULES=] [TREES=] [OUT_OF_TREE=] [SBOM=]"
+	@echo "                     [FINDINGS=] - LINE's kernel CVE verdicts as a CycloneDX VEX"
+	@echo "make dtrack-upload PROJECT= VERSION= SBOM= [VEX=] - upload to Dependency-Track, wait, summarize"
+	@echo "make dtrack-summary|dtrack-findings PROJECT= VERSION= - read a Dependency-Track project back"
 	@echo "make ask-test      - alias for make test; ASK_* settings remain supported"
