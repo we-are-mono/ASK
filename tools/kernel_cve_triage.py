@@ -74,13 +74,20 @@ RELEASE_NOW, BATCH, SKIP = "RELEASE NOW", "BATCH", "SKIP"
 # How long the CNA's review of a stable release's commits takes, about.
 CNA_LAG = datetime.timedelta(days=7)
 
-# A line whose production kernel this checkout does not build: its triage
-# filters against that build, which only BUILD can name. Every other line
-# defaults to its Yocto build, a KASAN/debug superset of production (it
-# overcounts what is compiled).
-PRODUCTION_BUILD = {
-    "6.12": "OpenWrt's build_dir/target-aarch64_generic_musl/linux-layerscape_armv8_64b/linux-6.12.<n>",
+# The kernel builds each line ships in. Every consumer compiles the line with
+# its own configuration, none a superset of another (OpenWrt's 6.12 compiles
+# bonding, dpaa2 and mptcp, which ASK's test image does not), so a triage
+# filters against every one available, each a --build: code any of them
+# compiles applies. A line listed here has no default build; the others
+# default to their Yocto build, ASK's KASAN test image alone, which the
+# report says is not every consumer's.
+CONSUMER_BUILDS = {
+    "6.12": "OpenWrt's build_dir/target-aarch64_generic_musl/linux-layerscape_armv8_64b/linux-6.12.<n> and "
+            "Armbian's cache/sources/linux-kernel-worktree/6.12__<family>__arm64",
+    "6.18": "VyOS's kernel tree as its build leaves it (include/config/kernel.release <version>-vyos), "
+            "beside the Yocto build",
 }
+PRODUCTION_BUILD = {"6.12": CONSUMER_BUILDS["6.12"]}
 YOCTO_BUILD = "work/*/linux-ask/*/build"
 
 REMOTE = "network: candidate remote"
@@ -774,6 +781,7 @@ class Build:
                         self.headers[name] = self.headers.get(name, 0) + 1
         self.dirs = {os.path.dirname(name) for name in self.sources}
         self.uninstalled = {name: module for name, module in self.uninstalled.items() if name not in self.sources}
+        self.builds, self.releases, self.described = [self], [self.release], f"the {self.release} build"
 
     def present(self, name):
         """Whether the kernel's source tree holds a file."""
@@ -828,6 +836,40 @@ class Build:
         if inside is not None:
             return inside
         return name if name.startswith("/") else os.path.normpath(name)
+
+
+class Builds:
+    """Several builds of one line, read as one: each consumer compiles the
+    line with its own configuration, so code any of them compiles (a
+    source, an #included file, a directory a new file would join) counts as
+    compiled, and a file is present where any tree holds it. The first is
+    the build the version and the series are judged against: its release,
+    the sources a series patch is credited from, the modules and external
+    trees it was read with; the others, of any stable release of the line,
+    count for what they compile. Code only in modules the first's image
+    leaves out stays out unless another build compiles it."""
+
+    def __init__(self, builds):
+        self.builds = list(builds)
+        first = self.builds[0]
+        self.path, self.release, self.source, self.kasan = first.path, first.release, first.source, first.kasan
+        self.sources, self.headers, self.elsewhere, self.overrides = {}, {}, {}, {}
+        for build in self.builds:
+            for name, objects in build.sources.items():
+                self.sources.setdefault(name, []).extend(objects)
+            for name, count in build.headers.items():
+                self.headers[name] = self.headers.get(name, 0) + count
+            for name, tree in build.elsewhere.items():
+                self.elsewhere.setdefault(name, tree)
+            self.overrides.update(build.overrides)
+        self.dirs = set().union(*(build.dirs for build in self.builds))
+        self.uninstalled = {name: module for name, module in first.uninstalled.items() if name not in self.sources}
+        self.releases = [build.release for build in self.builds]
+        self.described = (f"the {first.release} build and the {', '.join(self.releases[1:])} "
+                          f"build{'s' if len(self.builds) > 2 else ''} beside it")
+
+    def present(self, name):
+        return any(build.present(name) for build in self.builds)
 
 
 def applicability(files, build):
@@ -1086,11 +1128,17 @@ def report(result, context):
     kev = result["drivers"].get("KEV", [])
     with_cve = sum(1 for commit in result["commits"] if commit["cves"])
     out = [f"{context['line']} {context['from']}..{context['to']}"]
-    build = context["build"]
-    if build:
+    builds = context.get("builds") or ([context["build"]] if context["build"] else [])
+    for build in builds:
         out.append(f"  build      {build['path']} ({build['release']}, {build['sources']} compiled sources)"
-                   + (": KASAN/debug, a superset of production" if build["kasan"] else ""))
-    else:
+                   + (": KASAN/debug" if build["kasan"] else ""))
+    if len(builds) > 1:
+        out.append(f"             code any of these {len(builds)} builds compiles applies, "
+                   f"{context['build']['sources']} sources in all")
+    elif builds and context["line"] in CONSUMER_BUILDS:
+        out.append(f"             one build only: the line's consumers build it otherwise ({CONSUMER_BUILDS[context['line']]}); "
+                   "pass each with --build")
+    if not builds:
         out.append("  build      none: no compiled-file filter, every mapped CVE counts as applicable"
                    + (f"; production {context['line']} is {PRODUCTION_BUILD[context['line']]}, pass BUILD"
                       if context["line"] in PRODUCTION_BUILD else ""))
@@ -1181,10 +1229,14 @@ def since_last(out, result):
 
 
 def resolve_build(line, given, modules=None, trees=(), out_of_tree=(), overrides=None):
-    """BUILD as given, else the line's Yocto build; none for a line whose
-    production kernel is built elsewhere (PRODUCTION_BUILD)."""
-    if given:
-        return Build(given, line, modules, trees, out_of_tree, overrides)
+    """The builds given (a path or several), read as one where several: the
+    first with the modules and trees given, the others for what they
+    compile; else the line's Yocto build; none for a line whose production
+    kernel is built elsewhere (PRODUCTION_BUILD)."""
+    paths = [given] if isinstance(given, (str, os.PathLike)) else list(given or ())
+    if paths:
+        first = Build(paths[0], line, modules, trees, out_of_tree, overrides)
+        return Builds([first] + [Build(path, line) for path in paths[1:]]) if len(paths) > 1 else first
     if line in PRODUCTION_BUILD:
         return None
     found = sorted(kernel_line.tmpdir(line).glob(YOCTO_BUILD))
@@ -1196,16 +1248,19 @@ def resolve_build(line, given, modules=None, trees=(), out_of_tree=(), overrides
 
 
 def main(argv=None):
-    defaults = "\n".join(f"  {line}: {where}" for line, where in PRODUCTION_BUILD.items())
+    consumers = "\n".join(f"  {line}: {where}" for line, where in CONSUMER_BUILDS.items())
     parser = argparse.ArgumentParser(
         description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="BUILD defaults to the line's Yocto build, meta-ask/build/tmp-<line>/" + YOCTO_BUILD
-        + " (KASAN/debug: a superset of production), except where production is built elsewhere:\n"
-        + defaults + "\nExit: 0 SKIP or BATCH, 10 RELEASE NOW, anything else an error.")
+        epilog="Pass every consumer build of the line available, each a --build: code any of them compiles "
+        "applies. The consumers' builds:\n" + consumers + "\nWithout --build, the line's Yocto build, "
+        "meta-ask/build/tmp-<line>/" + YOCTO_BUILD + " (ASK's KASAN test image alone), except for "
+        + ", ".join(PRODUCTION_BUILD) + ", which has no default.\n"
+        "Exit: 0 SKIP or BATCH, 10 RELEASE NOW, anything else an error.")
     parser.add_argument("--line", default=None, help="kernel line (default: ASK_LINE, else the newest)")
     parser.add_argument("--to", required=True, help="the stable tag to triage up to (v<line>.<n>)")
     parser.add_argument("--from", dest="start", help="the stable tag to triage from (default: the line's pin)")
-    parser.add_argument("--build", help="a built kernel tree to filter against")
+    parser.add_argument("--build", action="append", default=[],
+                        help="a built kernel tree to filter against; repeatable, one per consumer build")
     parser.add_argument("--work", default=str(ROOT / "meta-ask" / "build" / "kernel-series"),
                         help="the git repository holding the stable tags")
     parser.add_argument("--data", default=str(DATA), help="where vulns.git, the KEV feed and results live")
@@ -1244,6 +1299,8 @@ def main(argv=None):
         "line": line, "from": start, "to": args.to, "generated": now.isoformat(timespec="seconds"),
         "build": build and {"path": shown_path(build.path), "release": build.release,
                             "kasan": build.kasan, "sources": len(build.sources)},
+        "builds": [{"path": shown_path(each.path), "release": each.release, "kasan": each.kasan,
+                    "sources": len(each.sources)} for each in (build.builds if build else [])],
         "vulns": head or "?", "kev": catalogue, "published": published is not None,
         "batches": vulns.batches, "age_days": (now - tag_date(repo, args.to)).days, "out": shown_path(out),
     }

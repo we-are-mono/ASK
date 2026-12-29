@@ -151,18 +151,25 @@ tree already has changes nothing.
 
    ```sh
    make kernel-cve-triage LINE=6.12 TO=v6.12.<n> \
-       BUILD=<openwrt>/build_dir/target-aarch64_generic_musl/linux-layerscape_armv8_64b/linux-6.12.<m>
-   make kernel-cve-triage LINE=6.18 TO=v6.18.<n>
+       BUILD="<openwrt>/build_dir/target-aarch64_generic_musl/linux-layerscape_armv8_64b/linux-6.12.<m> \
+              <armbian>/cache/sources/linux-kernel-worktree/6.12__<family>__arm64"
+   make kernel-cve-triage LINE=6.18 TO=v6.18.<n> \
+       BUILD="meta-ask/build/tmp-6.18/work/<machine>/linux-ask/<version>/build <VyOS kernel tree>"
    ```
 
    `tools/kernel_cve_triage.py` maps each commit from the line's pin (or
    `FROM`) to `TO` onto the kernel CNA's records (`vulns.git`), keeps the CVEs
-   whose fix touches a `.c` file `BUILD` compiled (and, to check, those naming
-   a file `BUILD`'s tree lacks, renamed or split since), classes them by the fixed
-   files' paths, and lists the missing fixes: CVEs whose records say `TO` is
-   affected, fixed on another branch only. `BUILD` is the production build:
-   OpenWrt's kernel tree for 6.12; for 6.18 it defaults to the Yocto build, a
-   KASAN/debug superset that overcounts. The verdict:
+   whose fix touches a `.c` file a `BUILD` compiled (and, to check, those
+   naming a file no `BUILD`'s tree holds, renamed or split since), classes
+   them by the fixed files' paths, and lists the missing fixes: CVEs whose
+   records say `TO` is affected, fixed on another branch only. `BUILD` is
+   every consumer build of the line available, as each compiles its own
+   configuration and none is a superset of another: for 6.12, OpenWrt's and
+   Armbian's kernel trees; for 6.18, VyOS's beside the Yocto build. Code any
+   of them compiles applies (VyOS's 6.18 compiles GRE, seg6 and bridge
+   conntrack, which the Yocto test image does not). Without `BUILD`, 6.12 is
+   refused and 6.18 takes the Yocto build alone, the report saying so. The
+   verdict:
 
    - **release now** (exit 10): an applicable candidate-remote CVE fixed in
      the range, an applicable entry in CISA's KEV catalogue, or an applicable

@@ -132,6 +132,36 @@ def test_only_code_the_build_compiled_applies(world):
     assert unfiltered["CVE-2026-4"]["applicable"] and unfiltered["CVE-2026-4"]["verdict"].startswith("unfiltered")
 
 
+@pytest.fixture
+def consumer(tmp_path):
+    """Another consumer's build of the line: it compiles ext4, which the
+    first build holds without compiling."""
+    other = tmp_path / "consumer-build"
+    kbuild(other, {"fs/ext4/inode.o": [], "net/core/gro.o": []}, "6.12.3")
+    return other
+
+
+def test_code_any_consumer_build_compiles_applies(world, consumer):
+    both = triage.resolve_build("6.12", [world["build"], consumer])
+    rows = mapped(triage.triage(triage.stable_commits(world["repo"], "v6.12.1", "v6.12.2"), triage.Vulns(world["vulns"]),
+                                triage.load_kev(world["kev"])[0], both, LINE, 2, triage.series_files(world["patches"]),
+                                (), triage.series_backports(world["patches"]), None))
+    assert (rows["CVE-2026-4"]["verdict"], rows["CVE-2026-4"]["applicable"]) == ("compiled", True)
+    assert both.release == "6.12.1" and both.releases == ["6.12.1", "6.12.3"]
+    assert "fs/ext4/inode.c" in both.sources and both.present("fs/ext4/inode.c")
+
+
+def test_the_triage_takes_every_consumer_build(world, consumer, monkeypatch, capsys):
+    monkeypatch.setattr(triage, "line_series", lambda line: ((), world["patches"]))
+    argv = ["--line", "6.12", "--from", "v6.12.1", "--to", "v6.12.2", "--build", str(world["build"]),
+            "--build", str(consumer), "--work", str(world["repo"]), "--data", str(world["data"]), "--cached"]
+    triage.main(argv)
+    report = capsys.readouterr().out
+    assert str(world["build"].name) in report and "consumer-build" in report
+    context = json.loads((world["data"] / "6.12-v6.12.2" / "triage.json").read_text())["context"]
+    assert [build["release"] for build in context["builds"]] == ["6.12.1", "6.12.3"]
+
+
 def test_an_out_of_tree_build_names_its_sources_by_absolute_path(world, tmp_path):
     source = tmp_path / "kernel-source"
     command = world["build"] / "net" / "core" / ".gro.o.cmd"
